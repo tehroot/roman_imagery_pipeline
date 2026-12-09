@@ -362,5 +362,18 @@ def report(program: Optional[int] = None, stage: str = "analyze"):
         typer.echo(json.dumps({"input": r[0], "status": r[1], "seconds": r[2], **json.loads(r[3])}, default=str))
 
 
+@app.command("cloud-worker")
+def cloud_worker(name: str = typer.Option(None, help="Worker name in the heartbeats (default: host name)")):
+    """Take cloud jobs from SQS and run them here (docs/cloud-design.md).
+
+    Environment: ROMAN_JOBS_TABLE, ROMAN_QUEUE_URL, ROMAN_BUCKET, and AWS credentials
+    (the worker IAM user)."""
+    from .cloud.aws import Cloud
+    from .cloud.worker import Worker
+
+    cfg, _ = _ctx()
+    Worker(cfg, Cloud(), name).run_forever()
+
+
 if __name__ == "__main__":
     app()

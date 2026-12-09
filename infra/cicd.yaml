@@ -1,0 +1,180 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Roman imagery pipeline: GitHub Actions access to AWS (stack roman-sky-cicd). GitHub OIDC
+  (no stored AWS keys). SiteDeployRole publishes the sky-map app to site/ and invalidates the
+  distribution. StackChangeSetRole packages the backend and creates change sets for the app
+  stack; it cannot execute them (an admin reviews and executes). Deploy after roman-sky.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    why: >
+      Deploy credentials live outside the app stack, so an app deploy can never change its own
+      deploy access. Only jobs of one repository in one GitHub environment can assume the roles.
+    must: >
+      No role here may execute change sets or create IAM resources (that would allow privilege
+      escalation from a workflow). The repo is public: keep role ARNs in GitHub secrets.
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Default: tehroot/roman_imagery_pipeline
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+  DeployEnvironment:
+    Type: String
+    Default: aws-production
+    Description: GitHub environment of the deploy jobs (set its branch/tag rules and reviewers in GitHub).
+  AppStackName:
+    Type: String
+    Default: roman-sky
+  DataBucketName:
+    Type: String
+    Description: BucketName output of the app stack.
+  DistributionId:
+    Type: String
+    Description: DistributionId output of the app stack.
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: false when the account already has the token.actions.githubusercontent.com provider.
+
+Conditions:
+  MakeProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: MakeProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  SiteDeployRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Release workflow uploads the app build to site/ and invalidates CloudFront.
+        must: Never write outside site/ (data/ holds worker output that a sync --delete would remove).
+    Properties:
+      Description: GitHub Actions - publish the sky-map app to site/
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - MakeProvider
+                - !Ref GitHubOidcProvider
+                - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:environment:${DeployEnvironment}"
+      ManagedPolicyArns: [!Ref SiteDeployPolicy]
+
+  SiteDeployPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Write the app build under site/ and invalidate the distribution
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListSiteOnly
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}"
+            Condition:
+              StringLike:
+                s3:prefix: ["site/*", "site"]
+          - Sid: WriteSite
+            Effect: Allow
+            Action: [s3:PutObject, s3:DeleteObject, s3:GetObject]
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}/site/*"
+          - Sid: Invalidate
+            Effect: Allow
+            Action: [cloudfront:CreateInvalidation, cloudfront:GetInvalidation]
+            Resource: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${DistributionId}"
+
+  StackChangeSetRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: CI packages the Lambda and creates a change set; an admin reviews and executes it.
+        must: >
+          No ExecuteChangeSet, CreateStack, UpdateStack or DeleteStack (explicit deny); no IAM
+          actions; no iam:PassRole. Change sets alone change no resources.
+    Properties:
+      Description: GitHub Actions - package the backend and create change sets (no execute)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - MakeProvider
+                - !Ref GitHubOidcProvider
+                - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:environment:${DeployEnvironment}"
+      ManagedPolicyArns: [!Ref StackChangeSetPolicy]
+
+  StackChangeSetPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Package to the artifact bucket and plan app stack changes; never execute
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PlanAppStack
+            Effect: Allow
+            Action:
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:ListChangeSets
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeEvents
+              - cloudformation:GetTemplate
+              - cloudformation:GetTemplateSummary
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
+          - Sid: SamTransform
+            Effect: Allow
+            Action: cloudformation:CreateChangeSet
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31"
+          - Sid: ValidateTemplate                                 # no resource-level permissions for this action
+            Effect: Allow
+            Action: cloudformation:ValidateTemplate
+            Resource: "*"
+          - Sid: UploadArtifacts
+            Effect: Allow
+            Action: [s3:PutObject, s3:GetObject]
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${AppStackName}-artifacts-${AWS::AccountId}/${AppStackName}/*"
+          - Sid: ListArtifacts
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${AppStackName}-artifacts-${AWS::AccountId}"
+          - Sid: NeverExecute
+            Effect: Deny
+            Action:
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:CreateStack
+              - cloudformation:UpdateStack
+              - cloudformation:DeleteStack
+              - iam:*
+            Resource: "*"
+
+Outputs:
+  SiteDeployRoleArn:
+    Value: !GetAtt SiteDeployRole.Arn
+  StackChangeSetRoleArn:
+    Value: !GetAtt StackChangeSetRole.Arn
+  DeployEnvironment:
+    Value: !Ref DeployEnvironment

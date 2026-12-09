@@ -18,3 +18,5 @@ skymap/skymap/
 deploy/local.env
 *.env.local
 .env.local
+# Build output (infra/build_lambda.py)
+build/

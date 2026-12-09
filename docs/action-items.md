@@ -53,7 +53,7 @@ service".
 
 | # | Item | Notes |
 |---|---|---|
-| 4.1 | Direct link C240 <-> big-dumb | Prepared in `deploy/direct-link/` (not applied): Cat6a C240 `eno1` (X550 10GBASE-T, unused) <-> big-dumb `eth0` (AQC113C, unused), addresses `RP_LINK_API` / `RP_LINK_GPU` from `deploy/local.env`, MTU 9000. Later ConnectX-5 Ex MCX556A-EDAT 100 GbE (big-dumb: free Gen4 x16 SLOT1/2/6/7, check clearance; C240: Gen3, riser slot to check; set ports to Ethernet with mlxconfig). Waits for the user to connect the cable. |
+| 4.1 | Direct link C240 <-> big-dumb | Done 2026-12-09: 10 Gb/s, MTU 9000, ssh 939 MB/s per stream (aes128-gcm), 1142 MB/s with 4 streams; the GPU tunnel and cell uploads use it (`deploy/direct-link/`). Later: ConnectX-5 Ex MCX556A-EDAT 100 GbE (big-dumb: free Gen4 x16 SLOT1/2/6/7, check clearance; C240: Gen3, riser slot to check; set ports to Ethernet with mlxconfig). |
 | 4.3 | NVMe cell cache on big-dumb | `/srv_big` has 44 GB free; the cell cache is limited to 30 GB. big-dumb has 3 free M.2 Gen4 slots: a 2-4 TB NVMe would hold the binning-1 cells of several programs. |
 | 4.4 | Transfer without ssh on the direct link | At 10-100 GbE, ssh encryption and the `tank` HDD read rate limit the upload; plain TCP/HTTP with parallel streams, and the C240 cell cache on NVMe. |
 | 4.2 | GPU priority scheduler and dashboard | The user idea: stop the chat LLM on demand when pipeline jobs need the A100s. |

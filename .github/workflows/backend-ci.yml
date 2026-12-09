@@ -1,0 +1,99 @@
+# Backend (pipeline, cloud API, AWS templates): tests, lint, template checks, Lambda build check.
+# Also called by backend-release.yml before a release is built.
+name: backend-ci
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'infra/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.python-version'
+      - '.github/workflows/backend-*.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'infra/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.python-version'
+      - '.github/workflows/backend-*.yml'
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.13"
+  CFN_LINT_VERSION: "1.62.0"
+  # cfn-guard 3.4.0 (SHA-256 from the GitHub release) and AWS Guard Rules Registry 1.0.2.
+  GUARD_URL: https://github.com/aws-cloudformation/cloudformation-guard/releases/download/3.4.0/cfn-guard-v3-x86_64-ubuntu-latest.tar.gz
+  GUARD_SHA256: 2abb404dfc4cd2d58fedbcc85231daaf85f33ab7d255ce329776e8a3080cf1c9
+  RULES_URL: https://github.com/aws-cloudformation/aws-guard-rules-registry/releases/download/1.0.2/ruleset-build-v1.0.2.zip
+  RULES_SHA256: dc21aaad601c673843c299191d864cd9b9db32475b1937d930d6069ddde73296
+
+jobs:
+  test:
+    name: Python tests and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --locked
+      - name: Lint (errors only)
+        run: uv run ruff check --select F,E9 src tests
+      - name: Tests
+        run: uv run pytest -q
+
+  infra:
+    name: Templates and Lambda package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Build the Lambda zip (reproducible)
+        run: python3 infra/build_lambda.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The Lambda imports with boto3 only (Python 3.13)
+        run: |
+          uv venv -q --python 3.13 /tmp/lambda-venv
+          uv pip install -q --python /tmp/lambda-venv/bin/python boto3
+          mkdir /tmp/lambda && cd /tmp/lambda && unzip -q "$GITHUB_WORKSPACE/build/lambda-api.zip"
+          /tmp/lambda-venv/bin/python -I -c '
+          import sys; sys.path.insert(0, ".")
+          import roman_pipeline.cloud.api as api
+          heavy = [m for m in ("numpy", "astropy", "PIL", "requests") if m in sys.modules]
+          assert not heavy, f"heavy modules in the Lambda: {heavy}"
+          r = api.handler({"rawPath": "/api/x", "requestContext": {"http": {"method": "GET"}}})
+          assert r["statusCode"] == 404, r
+          print("Lambda package imports with boto3 only")'
+      - name: cfn-lint
+        run: uvx "cfn-lint==${CFN_LINT_VERSION}" infra/template.yaml infra/cicd.yaml
+      - name: cfn-guard (Well-Architected Security Pillar)
+        run: |
+          curl -fsSL -o /tmp/guard.tgz "$GUARD_URL"
+          echo "${GUARD_SHA256}  /tmp/guard.tgz" | sha256sum -c -
+          tar xzf /tmp/guard.tgz -C /tmp
+          curl -fsSL -o /tmp/rules.zip "$RULES_URL"
+          echo "${RULES_SHA256}  /tmp/rules.zip" | sha256sum -c -
+          unzip -q /tmp/rules.zip -d /tmp/rules
+          for t in infra/template.yaml infra/cicd.yaml; do
+            /tmp/cfn-guard-v3-x86_64-ubuntu-latest/cfn-guard validate --show-summary fail \
+              --rules /tmp/rules/output/wa-Security-Pillar.guard --data "$t"
+            echo "cfn-guard: $t passed"
+          done

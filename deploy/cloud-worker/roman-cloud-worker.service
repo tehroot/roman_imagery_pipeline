@@ -1,0 +1,19 @@
+# Template, not installed. Install only with the user's go (infra/README.md, step 3).
+# Copy to /etc/systemd/system/ and replace REPLACE_WITH_RP_USER with RP_USER (deploy/local.env).
+# Absolute paths: in a system unit %h is root's home, not the home of User=.
+[Unit]
+Description=Roman pipeline: cloud job worker (SQS -> pipeline -> S3)
+After=network-online.target roman-gpu-tunnel.service
+Wants=network-online.target
+
+[Service]
+User=REPLACE_WITH_RP_USER
+WorkingDirectory=/home/REPLACE_WITH_RP_USER/roman_imagery_pipeline
+EnvironmentFile=/home/REPLACE_WITH_RP_USER/.config/roman-cloud-worker.env
+ExecStart=/home/REPLACE_WITH_RP_USER/roman_imagery_pipeline/.venv/bin/rp cloud-worker --name c240
+Restart=on-failure
+RestartSec=30
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

@@ -18,7 +18,7 @@ MAST (mast.stsci.edu)  --302-->  S3 presigned URL (roman-hlpp-arch-stor-*-ops, u
         +------------- C240 vector-store (API host) <-------+
                         /tank/roman (ZFS, quota 1 TB)
                         romancal L1->L2, imagery, CPU analysis
-                                   |  ssh, tar stream, 1 GbE (~108 MB/s)
+                                   |  ssh over a direct 10GBASE-T link (~940 MB/s, deploy/direct-link)
                                    v
                         big-dumb (GPU host), 2 x A100 80 GB
                         /srv_big/roman-gpu: CuPy venv, worker, scratch
@@ -365,6 +365,15 @@ definition in `src/roman_pipeline/profile_core.py`, used on the A100s and
 specified for the app shader in `docs/profiles.md`. Use `profile=<preset>` on
 `/skybox`, and `bands=true` for float16 bands for the shader. The `lsb` preset
 shows the shells and tidal structure of Fornax A (40' box, 12 s).
+
+## Cloud front (in development, not deployed)
+
+Public viewing and invite-only renders through AWS, with the compute at home:
+members submit jobs to an API Lambda; `rp cloud-worker` on the C240 takes them
+from SQS (outbound HTTPS only), runs the pipeline and uploads the results to S3
+behind CloudFront. Design: `docs/cloud-design.md`. AWS template and deploy
+steps: `infra/`. Code: `src/roman_pipeline/cloud/`. Tests run against simulated
+AWS (`tests/test_cloud.py`, moto). The local API on port 8770 is not changed.
 
 ## Sky map
 

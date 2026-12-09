@@ -1,0 +1,164 @@
+# Backend release: on a backend-v* tag, run CI, build the Lambda zip and the templates, publish a
+# GitHub Release, then (optional) create a change set for the AWS app stack from exactly that zip.
+# The change set is never executed here: an admin reviews and executes it (infra/README.md).
+name: backend-release
+
+on:
+  push:
+    tags: ['backend-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing backend-v* tag to build again
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  APP_STACK: roman-sky
+  AWS_REGION: us-east-1
+
+jobs:
+  ci:
+    uses: ./.github/workflows/backend-ci.yml
+
+  build:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check the tag name
+        run: |
+          case "$TAG" in backend-v[0-9]*) ;; *) echo "not a backend-v* tag: $TAG"; exit 1;; esac
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build the release files
+        run: |
+          python3 infra/build_lambda.py
+          mkdir dist
+          cp build/lambda-api.zip infra/template.yaml infra/cicd.yaml dist/
+          (cd dist && sha256sum * > SHA256SUMS)
+          { echo "### Release files"; echo '```'; cat dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-release
+          path: dist
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Backend $TAG" --verify-tag \
+              --notes "API Lambda package (lambda-api.zip) and the AWS templates. Check the files against SHA256SUMS."
+          fi
+
+  changeset:
+    name: Change set for the app stack (not executed)
+    needs: build
+    if: vars.BACKEND_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: aws-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-release
+          path: dist
+      - name: Use the released zip
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          mkdir -p build && cp dist/lambda-api.zip build/lambda-api.zip
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_STACK_CHANGESET_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Package (upload the zip to the artifact bucket)
+        env:
+          ARTIFACT_BUCKET: ${{ secrets.AWS_ARTIFACT_BUCKET }}
+        run: |
+          aws cloudformation package --template-file infra/template.yaml --s3-bucket "$ARTIFACT_BUCKET" \
+            --s3-prefix "$APP_STACK" --output-template-file packaged.yaml > /dev/null
+      - name: Create the change set
+        run: |
+          set -euo pipefail
+          if ! aws cloudformation describe-stacks --stack-name "$APP_STACK" > /dev/null 2>&1; then
+            echo "::error::Stack $APP_STACK does not exist. The first deploy is made by an admin (infra/README.md)."
+            exit 1
+          fi
+          # Keep every parameter the stack has; new parameters take their template defaults.
+          PARAMS=$(aws cloudformation describe-stacks --stack-name "$APP_STACK" \
+            --query 'Stacks[0].Parameters[].ParameterKey' --output text \
+            | tr '\t' '\n' | sed '/^$/d' | sed 's/.*/ParameterKey=&,UsePreviousValue=true/' | tr '\n' ' ')
+          CS="backend-${TAG//./-}-${GITHUB_RUN_ID}"
+          aws cloudformation create-change-set --stack-name "$APP_STACK" --change-set-name "$CS" \
+            --change-set-type UPDATE --template-body file://packaged.yaml \
+            --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND --parameters $PARAMS \
+            --description "GitHub ${GITHUB_REPOSITORY} ${TAG} run ${GITHUB_RUN_ID}" > /dev/null
+          if ! aws cloudformation wait change-set-create-complete --stack-name "$APP_STACK" --change-set-name "$CS"; then
+            REASON=$(aws cloudformation describe-change-set --stack-name "$APP_STACK" --change-set-name "$CS" \
+              --query StatusReason --output text)
+            if echo "$REASON" | grep -qiE "didn't contain changes|No updates are to be performed"; then
+              aws cloudformation delete-change-set --stack-name "$APP_STACK" --change-set-name "$CS"
+              echo "No changes against the deployed stack." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::Change set failed: $REASON"
+            exit 1
+          fi
+          # AWS pre-deployment validation results (FAIL blocks execution).
+          aws cloudformation describe-events --stack-name "$APP_STACK" --change-set-name "$CS" --output json \
+            > events.json
+          python3 - "$CS" <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          d = json.load(open("events.json"))
+          ev = [e for e in d.get("OperationEvents") or d.get("Events") or [] if e.get("EventType") == "VALIDATION_ERROR"]
+          print(f"### Change set `{sys.argv[1]}`\n")
+          print(f"Validation findings: {len(ev)}")
+          for e in ev:
+              print(f"- {e.get('ValidationStatus')} {e.get('ValidationName')} {e.get('LogicalResourceId')}: "
+                    f"{(e.get('ValidationStatusReason') or '')[:200]}")
+          EOF
+          # Logical names only: physical IDs and ARNs contain the account ID (the logs are public).
+          aws cloudformation describe-change-set --stack-name "$APP_STACK" --change-set-name "$CS" \
+            --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output text \
+            | awk 'BEGIN { print "\n| Action | Resource | Type | Replacement |\n|---|---|---|---|" }
+                   { printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo ""
+            echo "Review, then execute with the admin login:"
+            echo '```'
+            echo "aws cloudformation describe-change-set --stack-name $APP_STACK --change-set-name $CS --profile <admin>"
+            echo "aws cloudformation execute-change-set --stack-name $APP_STACK --change-set-name $CS --profile <admin>"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

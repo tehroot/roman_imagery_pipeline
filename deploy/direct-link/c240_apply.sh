@@ -5,6 +5,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../local.env"  # git-ignored: RP_* values (template: deploy/local.env.example)
 : "${RP_LINK_API:?}"
 TS=$(date +%Y%m%d-%H%M%S)
+# eno1 is up under the old DHCP stanza (dhcpcd, 169.254 address): take it down with that stanza.
+ifdown eno1 2>/dev/null || true
 cp /etc/network/interfaces /etc/network/interfaces.bak-direct-$TS
 # Replace the old DHCP hotplug stanza for eno1 (no DHCP server on a direct link).
 sed -i -e '/^allow-hotplug eno1$/d' -e '/^iface eno1 inet dhcp$/d' /etc/network/interfaces

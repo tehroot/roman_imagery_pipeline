@@ -1,0 +1,458 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Roman imagery pipeline, cloud front (docs/cloud-design.md): public site and render cache
+  (S3 + CloudFront), invite-only login (Cognito), member job API (HTTP API + Lambda),
+  job table (DynamoDB) and queue (SQS) for the home worker. No compute for renders here.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  CognitoDomainPrefix:
+    Type: String
+    Description: Prefix of the Cognito hosted login domain (globally unique, lower case).
+    AllowedPattern: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+  SiteDomain:
+    Type: String
+    Default: ""
+    Description: Custom site name on CloudFront (e.g. roman.example.com); empty = the cloudfront.net name.
+  AuthDomain:
+    Type: String
+    Default: ""
+    Description: >
+      Custom login domain (e.g. auth.roman.example.com). Its parent must resolve to an IP address,
+      so set it only after the SiteDomain CNAME exists (second deploy).
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: ACM certificate in us-east-1 that covers SiteDomain and AuthDomain (DNS-validated).
+  CallbackUrls:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173/"
+    Description: >
+      Login redirect URLs of the sky-map app. After the first deploy add the SiteUrl output and
+      deploy again (a reference to the distribution here would make a circular dependency).
+  BudgetEmail:
+    Type: String
+    Default: ""
+    Description: E-mail for the monthly cost alarm (empty = no alarm).
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 30
+  JobsPerDay:
+    Type: Number
+    Default: 50
+  MaxBudgetGb:
+    Type: Number
+    Default: 20
+
+Conditions:
+  HasBudgetEmail: !Not [!Equals [!Ref BudgetEmail, ""]]
+  HasSiteDomain: !And [!Not [!Equals [!Ref SiteDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
+  HasAuthDomain: !And [!Not [!Equals [!Ref AuthDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+
+Resources:
+  # --- storage and site ------------------------------------------------------------
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >
+          One private bucket: site/ (app build), data/ (public renders and catalog via CloudFront),
+          members/ (member exports, presigned URLs only). Renders are reproducible, so no Retain.
+        must: Stay private; only CloudFront (OAC) reads site/ and data/.
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_LOGGING_ENABLED   # only reader is CloudFront (OAC); CloudTrail records bucket changes
+    Properties:
+      VersioningConfiguration: {Status: Enabled}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - Id: member-exports-30-days
+            Status: Enabled
+            Prefix: members/exports/
+            ExpirationInDays: 30
+          - Id: abort-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 7}
+          - Id: old-versions-7-days            # the catalog is rewritten after every render
+            Status: Enabled
+            NoncurrentVersionExpiration: {NoncurrentDays: 7}
+      CorsConfiguration:            # presigned member downloads read from the S3 domain
+        CorsRules:
+          - AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ["*"]
+            MaxAge: 3600
+
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_SSL_REQUESTS_ONLY  # statement TlsOnly denies non-TLS; the 2022 rule wants an exact literal
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Statement:
+          - Sid: CloudFrontReadsSiteAndPublicData   # not members/
+            Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource:
+              - !Sub "${DataBucket.Arn}/site/*"
+              - !Sub "${DataBucket.Arn}/data/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt DataBucket.Arn, !Sub "${DataBucket.Arn}/*"]
+            Condition: {Bool: {aws:SecureTransport: "false"}}
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Roman imagery pipeline
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        DefaultRootObject: index.html
+        Aliases: !If [HasSiteDomain, [!Ref SiteDomain], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasSiteDomain
+          - AcmCertificateArn: !Ref CertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: site
+            DomainName: !GetAtt DataBucket.RegionalDomainName
+            OriginPath: /site
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            S3OriginConfig: {OriginAccessIdentity: ""}
+          - Id: data
+            DomainName: !GetAtt DataBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            S3OriginConfig: {OriginAccessIdentity: ""}
+          - Id: api
+            DomainName: !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+            CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
+        # Everything else, the app's own ./data/*.json included, comes from the site build (site/):
+        # a site deploy (s3 sync --delete into site/) can never remove worker output.
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # Managed-CachingOptimized
+        CacheBehaviors:
+          - PathPattern: /data/catalog/*                             # worker output (S3 data/catalog/)
+            TargetOriginId: data
+            ViewerProtocolPolicy: redirect-to-https
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          - PathPattern: /data/skybox/*                             # worker output (S3 data/skybox/)
+            TargetOriginId: data
+            ViewerProtocolPolicy: redirect-to-https
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          - PathPattern: /data/hips/*                             # worker output (S3 data/hips/)
+            TargetOriginId: data
+            ViewerProtocolPolicy: redirect-to-https
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: !Ref ApiCachePolicy                          # forwards Authorization; no caching
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+
+  ApiCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub "${AWS::StackName}-api"
+        Comment: >
+          Sends the Authorization header to the API. A header can only be forwarded through the
+          cache key, and a cache key needs MaxTTL > 0; the API answers Cache-Control no-store.
+        MinTTL: 0
+        DefaultTTL: 0
+        MaxTTL: 1
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: false
+          HeadersConfig: {HeaderBehavior: whitelist, Headers: [Authorization]}
+          QueryStringsConfig: {QueryStringBehavior: all}
+          CookiesConfig: {CookieBehavior: none}
+
+  # --- login --------------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}     # invite only: the whitelist
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      MfaConfiguration: OPTIONAL
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      Policies:
+        PasswordPolicy: {MinimumLength: 12, RequireLowercase: true, RequireUppercase: true, RequireNumbers: true}
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{Name: verified_email, Priority: 1}]
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  AuthCustomDomain:                  # in addition to the prefix domain, which stays as a fallback
+    Type: AWS::Cognito::UserPoolDomain
+    Condition: HasAuthDomain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Login page under the project's own name (DNS at Cloudflare, CNAME to the output target).
+        must: Create only after the SiteDomain CNAME resolves (Cognito checks the parent domain).
+    Properties:
+      Domain: !Ref AuthDomain
+      UserPoolId: !Ref UserPool
+      CustomDomainConfig: {CertificateArn: !Ref CertificateArn}
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: sky-map
+      GenerateSecret: false                                       # browser app: code flow with PKCE
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs: !Ref CallbackUrls
+      LogoutURLs: !Ref CallbackUrls
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits: {AccessToken: hours, IdToken: hours, RefreshToken: days}
+
+  MembersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {UserPoolId: !Ref UserPool, GroupName: members, Description: May submit render jobs}
+
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {UserPoolId: !Ref UserPool, GroupName: admins, Description: Higher limits; sees all jobs}
+
+  # --- jobs -------------------------------------------------------------------------------------
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: id, AttributeType: S}
+        - {AttributeName: owner, AttributeType: S}
+        - {AttributeName: created, AttributeType: N}
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+      GlobalSecondaryIndexes:
+        - IndexName: owner-created
+          KeySchema: [{AttributeName: owner, KeyType: HASH}, {AttributeName: created, KeyType: RANGE}]
+          Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+
+  JobsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  JobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 300
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  # --- API ----------------------------------------------------------------------------------------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings: {ThrottlingBurstLimit: 20, ThrottlingRateLimit: 10}
+      Auth:
+        DefaultAuthorizer: Cognito
+        Authorizers:
+          Cognito:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience: [!Ref UserPoolClient]
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Member job API; checks the request, counts the quota, writes the job, sends the queue message.
+        must: No pipeline imports (Lambda has boto3 only); permissions only through ApiPolicy.
+      guard:
+        SuppressedRules:
+          - LAMBDA_INSIDE_VPC  # calls only AWS APIs; a VPC would need paid endpoints for no gain
+    Properties:
+      Description: Member job API (roman_pipeline.cloud.api)
+      CodeUri: ../build/lambda-api.zip   # python infra/build_lambda.py (reproducible, cloud code only)
+      Handler: roman_pipeline.cloud.api.handler
+      # No reserved concurrency: a new account can have a limit of 5, and AWS keeps at least
+      # 10 unreserved, so any reservation fails there. The HTTP API throttle limits the load.
+      Environment:
+        Variables:
+          ROMAN_JOBS_TABLE: !Ref JobsTable
+          ROMAN_QUEUE_URL: !Ref JobsQueue
+          ROMAN_BUCKET: !Ref DataBucket
+          JOBS_PER_DAY: !Ref JobsPerDay
+          MAX_BUDGET_GB: !Ref MaxBudgetGb
+      Policies:
+        - !Ref ApiPolicy          # a managed policy: SAM attaches it by ARN, nothing inline
+      Events:
+        Submit: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /api/jobs}}
+        List: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /api/jobs}}
+        Get: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/api/jobs/{id}"}}
+        Cancel: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/api/jobs/{id}/cancel"}}
+        Health:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /api/health, Auth: {Authorizer: NONE}}
+
+  ApiPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Roman job API Lambda - job table, queue send, presigned reads of member exports
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query]
+            Resource: [!GetAtt JobsTable.Arn, !Sub "${JobsTable.Arn}/index/*"]
+          - Effect: Allow
+            Action: sqs:SendMessage
+            Resource: !GetAtt JobsQueue.Arn
+          - Effect: Allow                                       # presigned URLs for member exports
+            Action: s3:GetObject
+            Resource: !Sub "${DataBucket.Arn}/members/*"
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_LOG_GROUP_ENCRYPTED  # encrypted at rest by default; no secrets in these logs
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ApiFunction}"
+      RetentionInDays: 14
+
+  # --- home worker credentials (the access key is made by hand, never in this template) ---------
+  WorkerUser:
+    Type: AWS::IAM::User
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The home worker (C240) pulls jobs and uploads results with outbound HTTPS only.
+        must: >
+          No access key in this template (made by hand, stored only on the C240). Least privilege:
+          this queue, this table, data/ and members/ only.
+
+  WorkerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Roman home worker - receive jobs, update job items, upload results
+      Users: [!Ref WorkerUser]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
+            Resource: !GetAtt JobsQueue.Arn
+          - Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem]
+            Resource: !GetAtt JobsTable.Arn
+          - Effect: Allow
+            Action: [s3:PutObject, s3:GetObject]
+            Resource: [!Sub "${DataBucket.Arn}/data/*", !Sub "${DataBucket.Arn}/members/*"]
+          - Effect: Allow                                       # HEAD of a missing object gives 404, not 403
+            Action: s3:ListBucket
+            Resource: !GetAtt DataBucket.Arn
+
+  # --- cost guard -------------------------------------------------------------------------------
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudgetEmail
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AWS::StackName}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref MonthlyBudgetUsd, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+
+Outputs:
+  SiteUrl:
+    Value: !If [HasSiteDomain, !Sub "https://${SiteDomain}/", !Sub "https://${Distribution.DomainName}/"]
+  CloudFrontDomain:
+    Description: CNAME target for SiteDomain (Cloudflare, proxy off).
+    Value: !GetAtt Distribution.DomainName
+  AuthCnameTarget:
+    Condition: HasAuthDomain
+    Description: CNAME target for AuthDomain (Cloudflare, proxy off).
+    Value: !GetAtt AuthCustomDomain.CloudFrontDistribution
+  DistributionId:
+    Value: !Ref Distribution
+  BucketName:
+    Value: !Ref DataBucket
+  QueueUrl:
+    Value: !Ref JobsQueue
+  JobsTableName:
+    Value: !Ref JobsTable
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  LoginDomain:
+    Value: !If [HasAuthDomain, !Sub "https://${AuthDomain}",
+                !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com"]
+  WorkerUserName:
+    Value: !Ref WorkerUser

@@ -489,11 +489,12 @@ def load_box(cfg: Config, man: Manifest, plan: dict, prog: Progress, pedestals: 
     return arrays, spec_cells, extra
 
 
-def render_box(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress | None = None) -> dict:
+def render_box(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress | None = None,
+               max_fetch_gb: float = MAX_FETCH_GB) -> dict:
     prog = prog or Progress()
     req = req.normalised()
     t0 = time.time()
-    plan = plan_box(cfg, man, req, prog)
+    plan = plan_box(cfg, man, req, prog, max_fetch_gb=max_fetch_gb)
     req = plan["req"]
     if plan["empty"]:
         prog.set("empty", plan["empty"])

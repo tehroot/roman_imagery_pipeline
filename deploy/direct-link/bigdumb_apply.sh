@@ -12,8 +12,11 @@ iface eth0 inet static
     address $RP_LINK_GPU
     mtu 9000
 IF
-# NetworkManager can take the port when the cable comes in first: hand it to ifupdown.
+# NetworkManager can take the port when the cable comes in first: hand it to ifupdown, also after a reboot.
 nmcli device set eth0 managed no 2>/dev/null || true
+printf '%s\n' '# Direct link to the C240 (ifupdown, interfaces.d/direct-c240).' '[keyfile]' \
+    'unmanaged-devices=interface-name:eth0' > /etc/NetworkManager/conf.d/99-direct-c240-unmanaged.conf
+nmcli general reload conf 2>/dev/null || true
 ifup eth0
 ip -br addr show eth0
 cat /sys/class/net/eth0/speed
