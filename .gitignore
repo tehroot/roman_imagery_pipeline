@@ -9,7 +9,9 @@ skymap/.build.log
 # Generated files (user decision 2026-12-09: not tracked)
 skymap/app/node_modules/
 skymap/app/dist/
-skymap/app/public/data/
+skymap/app/public/data/*
+# Fixed sky files (d3-celestial constellations, black HiPS base): no script makes them, so git holds them
+!skymap/app/public/data/sky/
 skymap/__pycache__/
 skymap/skymap/
 # Real host addresses and user (template: deploy/local.env.example)

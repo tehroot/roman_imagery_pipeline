@@ -146,7 +146,8 @@ function traceSummary(ev) {
 async function setVariant(page, want) {
   for (const [id, on] of Object.entries(want)) {
     const cur = await page.$eval(`#${id}`, (e) => e.checked).catch(() => null)
-    if (cur !== null && cur !== on) await page.click(`#${id}`)
+    // element.click(): the check boxes can be in a hidden sidebar tab, where a mouse click cannot reach them
+    if (cur !== null && cur !== on) await page.$eval(`#${id}`, (e) => e.click())
   }
   await sleep(300)
 }
@@ -271,7 +272,7 @@ async function main() {
       if (only && !only.has(sc.id)) continue
       const r = await runScenario(page, cdp, sc)
       rows.push(r)
-      process.stderr.write(`${v.padEnd(7)} ${r.id.padEnd(15)} p50 ${r.p50} p95 ${r.p95} max ${r.max} >33ms ${r.over33}% long ${r.long_ms} ms busy ${r.cpu.busy_ms} ms\n`)
+      process.stderr.write(`${v.padEnd(7)} ${r.id.padEnd(15)} p50 ${r.p50} p95 ${r.p95} max ${r.max} >33ms ${r.over33}% long ${r.long_ms} ms busy ${r.cpu.busy_ms} ms polys ${(r.polys ?? []).map((p) => `${p.fov}°:${p.polygons}`).join(' ')}\n`)
     }
     const skyPerf = await page.evaluate(() => window.__skyPerf)
     out.variants[v] = { load_ms, skyPerf, scenarios: rows }

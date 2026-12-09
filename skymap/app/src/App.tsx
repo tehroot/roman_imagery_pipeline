@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import SkyView, { CLEAN_FOV, COLORS, productUrl, sepDeg, type GotoTarget, type InitialView, type ViewState } from './SkyView'
+import SkyView, { CELL_LINE_FOV, CLEAN_FOV, COLORS, DENSE_FOV, productUrl, sepDeg, type GotoTarget, type InitialView, type ViewState } from './SkyView'
 import * as cat from './objects'
 import * as skybox from './skybox'
 import * as batchLib from './batch'
@@ -2199,11 +2199,11 @@ function LayerControls(p: {
     ['overlapMoc', 'Overlap coverage map', COLORS.overlap],
     ['romanFoot', 'Roman visit footprints', COLORS.roman],
     ['jwstFoot', 'JWST visit footprints', COLORS.jwst],
-    ['jwstAllTime', 'Include JWST visits before 2026-09-01', COLORS.jwst],
-    ['overlapFoot', 'Overlap regions', COLORS.overlap],
+    ['jwstAllTime', `Include JWST visits before 2026-09-01 (outlines below ${DENSE_FOV}°)`, COLORS.jwst],
+    ['overlapFoot', `Overlap regions (outlines below ${DENSE_FOV}°)`, COLORS.overlap],
     ['schedule', 'JWST schedule markers', COLORS.now],
     ['constellations', 'Constellation lines and names', 'rgb(175, 195, 240)'],
-    ['renderable', 'Roman skycells you can render', COLORS.render],
+    ['renderable', `Roman skycells you can render (outlines below ${CELL_LINE_FOV}°)`, COLORS.render],
     ['objects', 'Catalogued objects below 3° (OpenNGC, bright stars)', COLORS.object],
   ]
   return (

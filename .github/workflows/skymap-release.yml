@@ -1,0 +1,178 @@
+# Sky map web app release and deploy.
+#
+# Push a tag skymap-v<major>.<minor>.<patch> (for example skymap-v0.1.0, or skymap-v0.2.0-rc.1 for a pre-release).
+#   build   - lint, type check, build, checks, archives (.tar.gz, .zip, SHA256SUMS) as a workflow artifact
+#   release - GitHub Release with the archives
+#   deploy  - the build to s3://<bucket>/site/ and a CloudFront invalidation (only when the repository variable
+#             SKYMAP_DEPLOY is "true"; GitHub environment aws-production, see skymap/README.md "Release and deploy")
+# A manual run (Actions > skymap-release > Run workflow) runs the build job only.
+#
+# The archives hold the app only. The footprint data files (skymap/app/public/data/*.json, made by
+# skymap/build_footprints.py) are not in git and not in the release: they go to site/data/ in S3 separately,
+# and the deploy never deletes them.
+name: skymap-release
+
+on:
+  push:
+    tags: ['skymap-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skymap-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      name: ${{ steps.v.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: skymap/app/package-lock.json
+
+      - name: Version
+        id: v
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            if ! [[ "$tag" =~ ^skymap-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+              echo "::error::Tag $tag is not skymap-v<major>.<minor>.<patch>[-<pre>]"
+              exit 1
+            fi
+            version="${tag#skymap-v}"
+          else
+            version="0.0.0-dev.${GITHUB_RUN_NUMBER}+${GITHUB_SHA::7}"
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "name=roman-skymap-${version//+/_}" >> "$GITHUB_OUTPUT"
+
+      - name: Install
+        working-directory: skymap/app
+        run: npm ci
+      - name: Lint
+        working-directory: skymap/app
+        run: npm run lint
+      - name: Type check and build
+        working-directory: skymap/app
+        run: npm run build
+      - name: No footprint data and no private network addresses in the build
+        working-directory: skymap/app
+        run: |
+          if ls dist/data/*.json >/dev/null 2>&1; then
+            echo "::error::dist/data holds footprint data files; the release is the app only"
+            exit 1
+          fi
+          ../../.github/scripts/skymap-scan-dist.sh dist
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          NAME: ${{ steps.v.outputs.name }}
+        run: |
+          cd skymap/app
+          printf '{"version":"%s","commit":"%s","built":"%s"}\n' "$VERSION" "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > dist/version.json
+          mkdir -p "$RUNNER_TEMP/out"
+          rm -rf "$RUNNER_TEMP/$NAME" && cp -R dist "$RUNNER_TEMP/$NAME"
+          cd "$RUNNER_TEMP"
+          tar -czf "out/$NAME.tar.gz" "$NAME"
+          zip -qr "out/$NAME.zip" "$NAME"
+          cd out && sha256sum "$NAME.tar.gz" "$NAME.zip" > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.v.outputs.name }}
+          path: ${{ runner.temp }}/out
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: out
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          cat > notes.md <<EOF
+          Sky map web app $VERSION: static build of skymap/app at ${GITHUB_SHA::7}.
+
+          - The archives hold the app only. Put the footprint data files (made by \`skymap/build_footprints.py\`) in \`data/\` next to \`index.html\`. Without them the app shows an error.
+          - Live tiles, renders and object search need the render API at \`./skybox-api/\` and the HiPS server at \`./roman-hips/\` on the same host (a reverse proxy).
+          - Check the files: \`sha256sum -c SHA256SUMS\`.
+          EOF
+          pre=""
+          if [ "$PRERELEASE" = true ]; then pre="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Sky map $VERSION" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag \
+            $pre
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' && vars.SKYMAP_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The AWS role trusts only this environment (sub repo:<owner>/<repo>:environment:aws-production).
+    # Its branch and tag rules and reviewers are set in the repository settings.
+    environment: aws-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: out
+      - name: Unpack and check
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+        run: |
+          cd out && sha256sum -c SHA256SUMS && tar -xzf "$NAME.tar.gz" && mv "$NAME" ../site
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_SITE_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Upload to S3
+        env:
+          BUCKET: ${{ secrets.AWS_SITE_BUCKET }}
+        run: |
+          # 1. Hashed files: cache for a year. Old ones stay, so open pages can still load their chunks.
+          aws s3 sync site/assets "s3://$BUCKET/site/assets" --cache-control "public,max-age=31536000,immutable" --no-progress
+          # 2. All else: the browser checks each time. --delete removes files gone from the build, except
+          #    the hashed files and the footprint data (data/*.json), which this build does not hold.
+          #    In these filters "*" also matches "/", and the last matching filter wins: data/sky/ stays in.
+          aws s3 sync site "s3://$BUCKET/site" --delete --exclude "assets/*" --exclude "data/*.json" --include "data/sky/*" --cache-control "no-cache" --no-progress
+      - name: CloudFront invalidation
+        env:
+          DISTRIBUTION: ${{ secrets.AWS_DISTRIBUTION_ID }}
+        run: |
+          id=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/*" --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION" --id "$id"
+          echo "Invalidation $id complete."

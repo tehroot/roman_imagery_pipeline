@@ -1,0 +1,11 @@
+creator_did          = ivo://local/skymap/black
+obs_title            = Black sky
+obs_description      = Uniform black base layer: the sky map uses it when the background sky images are off.
+dataproduct_type     = image
+hips_version         = 1.4
+hips_tile_format     = jpeg
+hips_tile_width      = 512
+hips_order           = 0
+hips_order_min       = 0
+hips_frame           = equatorial
+moc_sky_fraction     = 1

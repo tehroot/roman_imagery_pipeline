@@ -160,7 +160,7 @@ export function needRefresh(last: CoverState | null, ra: number, dec: number, vi
     last &&
     last.detail === detail &&
     sepDeg(ra, dec, last.ra, last.dec) + viewR <= last.coverR && // still inside the covered circle
-    viewR >= last.viewR / 3 // not zoomed in so far that most loaded items are off screen
+    viewR >= last.viewR / 1.5 // not zoomed in so far that many loaded items are off screen (each costs draw time)
   )
     return null
   return { ra, dec, viewR, coverR: viewR * COVER, detail }

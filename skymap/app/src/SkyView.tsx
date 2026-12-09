@@ -1,6 +1,7 @@
 import A from 'aladin-lite'
 import { useEffect, useRef, useState, type MutableRefObject, type PointerEvent as RPointerEvent } from 'react'
 import { buildOutlines, hullRing, needRefresh, selectOutlines, sepDeg, type CoverState, type Outline } from './footprints'
+import { packRings, ringContains } from './healpix'
 import { ellipseRing, objectsNear, typeText, type CatObject } from './objects'
 import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, type RenderJob, type SkyboxWcs } from './skybox'
 import type { Box, Region } from './batch'
@@ -37,8 +38,30 @@ const OBJ_MAX_FOV = 3
 /** Dynamic Roman tiles show below this field of view (degrees); their coarsest order is 4 (3.7 deg tiles). */
 const DYN_MAX_FOV = 10
 
-/** Skycell outlines show at and below this field of view (degrees); above it, one marker per field. */
+/** Skycell render states show at and below this field of view (degrees); above it, one marker per field. */
 const CELL_MAX_FOV = 15
+
+/**
+ * Dense outline layers (the overlap regions, the JWST visits before 2026-09-01) draw their outlines only at and
+ * below this field of view (degrees). Above it, their coverage maps (WebGL) show them. Aladin draws outlines on a
+ * 2D canvas, at about 10 ms per 1,000 outlines on screen (measured 2026-12-09, LMC at 10 deg: 4,666 outlines,
+ * 47 ms per frame; one batched path was not faster). With 5 deg the LMC still drew 4,560 outlines at 39-49 ms;
+ * with 3 deg, 3-6 ms above it and 15 ms at 2.5 deg. A click still finds the item from the app data.
+ */
+export const DENSE_FOV = 3
+
+/**
+ * Skycell outlines show at and below this field of view (degrees); from there to CELL_MAX_FOV, one state map per
+ * render state. Not DENSE_FOV: below CLEAN_FOV the outlines hide over the live tiles (on by default), so with
+ * 3 deg they would not show at all.
+ */
+export const CELL_LINE_FOV = 5
+
+/**
+ * HEALPix order of the skycell state maps: 1.7' pixels, about 9 px at 5 deg on 1600 px. Order 12 took 3.3 times
+ * longer to build (1.4 s in Node for the 53,158 skycells) and gave Aladin 4 times more pixels to read.
+ */
+const CELL_MOC_ORDER = 11
 
 /** Smallest field of view (degrees): 10 arcsec, about 6 screen pixels per 0.055 arcsec coadd pixel on 1200 px. */
 const MIN_FOV = 10 / 3600
@@ -196,12 +219,20 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
   const buildPolygons = useRef<(() => void) | null>(null)
   const refreshPolys = useRef<((force?: boolean) => void) | null>(null)
   const refreshCells = useRef<((force?: boolean) => void) | null>(null)
+  const applyLayers = useRef<() => void>(() => {})
+  const cellWorker = useRef<Worker | null>(null)
+  const cellMocReq = useRef(0)
+  // click lookup from the app data, for layers whose outlines are hidden at the current scale
+  const pickCell = useRef<(ra: number, dec: number) => Selection | null>(() => null)
+  const pickDense = useRef<(ra: number, dec: number) => Selection | null>(() => null)
   // catalogued objects in the view: fetched 400 ms after the view stops moving
   const [viewObjects, setViewObjects] = useState<CatObject[]>([])
   const objTimer = useRef<number | undefined>(undefined)
   const objAbort = useRef<AbortController | null>(null)
   const objectsOnRef = useRef(layers.objects)
   objectsOnRef.current = layers.objects
+  const layersRef = useRef(layers)
+  layersRef.current = layers
   const scheduleObjects = useRef(() => {})
   scheduleObjects.current = () => {
     window.clearTimeout(objTimer.current)
@@ -223,7 +254,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     }, 400)
   }
   // window.__skyPolys in the console: polygons in the overlays now, last refresh time, LOD
-  const polyStats = useRef<{ polygons: number; refreshMs: number; detail: boolean; refreshes: number; fov?: number; stepMs?: Record<string, number>; buildMs?: Record<string, number> }>({
+  const polyStats = useRef<{ polygons: number; refreshed?: number; refreshMs: number; detail: boolean; refreshes: number; fov?: number; stepMs?: Record<string, number>; buildMs?: Record<string, number> }>({
     polygons: 0,
     refreshMs: 0,
     detail: false,
@@ -320,7 +351,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
 
       const mk = (json: object, color: string, name: string, opacity: number) => {
         if (!json || Object.keys(json).length === 0) return null
-        const moc = A.MOCFromJSON(json, { color, opacity, lineWidth: 1, fill: true, edge: true, name })
+        // the success callback (3rd argument): the layer state skips a MOC until it is ready (see applyLayers)
+        const moc = A.MOCFromJSON(json, { color, opacity, lineWidth: 1, fill: true, edge: true, name }, () => applyLayers.current())
         aladin.addMOC(moc)
         return moc
       }
@@ -390,7 +422,9 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         perfLast = performance.now()
         // Draw order is add order: Roman (many large fields) at the bottom, JWST above it.
         // Roman repeats many fields hundreds of times: thin outlines keep the stack readable.
-        const groups: Record<string, { overlay: Any; make: (o: O) => Any; coarse: () => O[]; detail: () => O[] }> = {}
+        // Each group keeps its own cover state: a hidden group (for example the overlap above DENSE_FOV) is not
+        // refreshed, and it refreshes when it shows again.
+        const groups: Record<string, { overlay: Any; make: (o: O) => Any; coarse: () => O[]; detail: () => O[]; cover?: CoverState | null }> = {}
         groups.roman = {
           overlay: overlay('Roman visits', COLORS.roman),
           make: poly(COLORS.roman, false, 0.3),
@@ -401,17 +435,21 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         groups.jwstAll = { overlay: overlay('JWST visits, all time, near Roman', COLORS.jwst), make: poly(COLORS.jwst), coarse: ja, detail: ja }
         groups.overlap = { overlay: overlay('Roman x JWST overlap', COLORS.overlap, 2), make: poly(COLORS.overlap, true), coarse: ov, detail: ov }
         mark('poly_prepare')
-        let cover: CoverState | null = null
         refreshPolys.current = (force = false) => {
           const [ra, dec] = aladin.getRaDec()
           const [fx, fy] = aladin.getFov()
           if (fx > POLY_MAX_FOV && !force) return // outlines are hidden there; keep the last contents
-          const next = needRefresh(force ? null : cover, ra, dec, 0.5 * Math.hypot(fx, fy), fx)
-          if (!next) return
           const t = performance.now()
           let n = 0
+          let any: CoverState | null = null
           const stepMs: Record<string, number> = {}
           for (const [name, g] of Object.entries(groups)) {
+            if (!(shown.current[name] ?? true)) continue
+            // the zoom event comes before the layer effect hides the dense groups: do not fill them above their limit
+            if ((name === 'overlap' || name === 'jwstAll') && fx > DENSE_FOV) continue
+            const next = needRefresh(force ? null : (g.cover ?? null), ra, dec, 0.5 * Math.hypot(fx, fy), fx)
+            if (!next) continue
+            any = next
             const t1 = performance.now()
             const os = next.detail ? g.detail() : g.coarse()
             const t2 = performance.now()
@@ -424,10 +462,16 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
             stepMs[name] = Math.round(performance.now() - t1)
             stepMs[`${name}_select`] = Math.round(t3 - t2)
             stepMs[`${name}_add`] = Math.round(performance.now() - t3)
+            g.cover = next
           }
-          cover = next
+          if (!any) return
+          const next = any
+          // outlines in the shown overlays now (the refreshed groups plus the unchanged ones)
+          let total = 0
+          for (const [name, g] of Object.entries(groups)) if (shown.current[name] ?? true) total += g.overlay.overlayItems?.length ?? 0
           polyStats.current = {
-            polygons: n,
+            polygons: total,
+            refreshed: n,
             refreshMs: Math.round(performance.now() - t),
             detail: next.detail,
             refreshes: polyStats.current.refreshes + 1,
@@ -440,10 +484,27 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
           ;(w.__skyPolysLog ??= []).push(polyStats.current) // every refresh, for the profiler
           if (w.__skyPolysLog.length > 100) w.__skyPolysLog.shift()
         }
-        refreshPolys.current(true)
-        mark('poly_refresh')
         Object.assign(objs.current, { jwstRecent: groups.jwstRecent.overlay, jwstAll: groups.jwstAll.overlay, roman: groups.roman.overlay, overlap: groups.overlap.overlay })
         for (const k of ['jwstRecent', 'jwstAll', 'roman', 'overlap']) shown.current[k] = true
+        // click lookup above DENSE_FOV: the overlap first (it draws on top), then the JWST visits before 2026-09-01
+        pickDense.current = (ra: number, dec: number) => {
+          const L = layersRef.current
+          const pools = [L.overlapFoot ? ov() : [], L.jwstFoot && L.jwstAllTime ? ja() : []]
+          for (const pool of pools) {
+            let best: O | null = null
+            for (const x of pool) if (sepDeg(ra, dec, x.ra, x.dec) < x.radius && (!best || x.radius < best.radius) && ringContains(x.ring, ra, dec)) best = x
+            if (best) return { ...best.sels[0], count: best.sels.length } as Selection
+          }
+          return null
+        }
+        // the dense groups start empty above DENSE_FOV; the layer effect shows and fills them below it
+        if (aladin.getFov()[0] > DENSE_FOV)
+          for (const k of ['jwstAll', 'overlap']) {
+            groups[k].overlay.hide()
+            shown.current[k] = false
+          }
+        refreshPolys.current(true)
+        mark('poly_refresh')
       }
       mark('moc_overlap')
 
@@ -484,13 +545,34 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       aladin.addOverlay(rb)
       objs.current.renderBoxes = rb
 
+      let hitAt = -1e9 // time of the last click on a drawn outline or marker
       aladin.on('footprintClicked', (f: Any) => {
+        hitAt = performance.now()
         const s = f?.__sel ?? f?.shapes?.[0]?.__sel ?? f?.source?.__sel
         if (s) selectRef.current(s)
       })
       aladin.on('objectClicked', (o: Any) => {
         const s = o?.data?.__sel
-        if (s) selectRef.current(s)
+        if (s) {
+          hitAt = performance.now()
+          selectRef.current(s)
+        }
+      })
+      // Above DENSE_FOV (skycells: CELL_LINE_FOV) the layers show as maps, which take no clicks: find the item under the
+      // pointer in the app data. A click on a drawn outline or marker (Aladin's events above) wins.
+      aladin.on('click', (e: { ra: number; dec: number; isDragging?: boolean }) => {
+        if (e?.isDragging || e?.ra == null) return
+        const t = performance.now()
+        window.setTimeout(() => {
+          if (Math.abs(hitAt - t) < 50) return
+          const f = aladin.getFov()[0]
+          if (f > POLY_MAX_FOV) return
+          const L = layersRef.current
+          const s =
+            (f > DENSE_FOV ? pickDense.current(e.ra, e.dec) : null) ??
+            (L.renderable && f > CELL_LINE_FOV && f <= CELL_MAX_FOV ? pickCell.current(e.ra, e.dec) : null)
+          if (s) selectRef.current(s)
+        }, 0)
       })
       // The panel shows the field of view; it re-renders at most every 200 ms, plus once at the end of a zoom.
       let fovSent = 0
@@ -572,40 +654,53 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       }
       return
     }
-    const o = objs.current
-    // Over shown imagery at small fields, the coverage fills would tint the image: hide them.
-    const clean = imageryClean && layers.imagery && (imageryInView || !!dynUrl) && fov < CLEAN_FOV
-    // show()/hide() only on a change: each call makes Aladin process the whole layer again
-    const vis = (k: string, on: boolean) => {
-      const x = o[k]
-      if (!x) return
-      const cur = shown.current[k] ?? true
-      if (cur === on) return
-      if (on) x.show()
-      else x.hide()
-      if (x.overlayItems) setItemsShowing(x, on) // graphic overlays only; catalogs check their own state
-      shown.current[k] = on
+    // a function in a ref: the skycell state maps are made later (idle time) and apply it when they are added
+    applyLayers.current = () => {
+      const o = objs.current
+      // Over shown imagery at small fields, the coverage fills would tint the image: hide them.
+      const clean = imageryClean && layers.imagery && (imageryInView || !!dynUrl) && fov < CLEAN_FOV
+      // show()/hide() only on a change: each call makes Aladin process the whole layer again
+      const vis = (k: string, on: boolean) => {
+        const x = o[k]
+        // A MOC is ready only after a promise step of addMOC. show()/hide() before that sends parameters for a MOC
+        // the WASM core does not have yet: the core panics and every later Aladin call fails ("recursive use of an
+        // object", seen 2026-12-09). Such a MOC applies the layer state from its successCallback.
+        if (!x || x.ready === false) return
+        const cur = shown.current[k] ?? true
+        if (cur === on) return
+        if (on) x.show()
+        else x.hide()
+        if (x.overlayItems) setItemsShowing(x, on) // graphic overlays only; catalogs check their own state
+        shown.current[k] = on
+      }
+      vis('romanMoc', layers.romanMoc && !clean)
+      vis('jwstMoc', layers.jwstMoc && !clean)
+      vis('overlapMoc', layers.overlapMoc && !clean)
+      vis('roman', layers.romanFoot && detail)
+      vis('jwstRecent', layers.jwstFoot && detail)
+      // dense layers: outlines only at and below DENSE_FOV; above it the JWST and overlap coverage maps show them
+      vis('jwstAll', layers.jwstFoot && layers.jwstAllTime && fov <= DENSE_FOV)
+      vis('overlap', layers.overlapFoot && fov <= DENSE_FOV)
+      for (const k of ['schedPast', 'schedNext', 'schedNow', 'schedFirstNext']) vis(k, layers.schedule)
+      // constellation figures help at wide fields; below 3 degrees they only add lines
+      vis('constLines', layers.constellations && fov > 3)
+      vis('constNames', layers.constellations && fov > 3)
+      vis('imageryOutline', layers.imagery)
+      vis('imageryMarks', layers.imagery && fov > 2)
+      // over a shown pipeline image the skycell outlines would cover it: the same rule as the coverage fills
+      // skycells: outlines at and below CELL_LINE_FOV, state maps (WebGL) from there to CELL_MAX_FOV
+      const cellLines = layers.renderable && fov <= CELL_LINE_FOV && !clean
+      const cellMaps = layers.renderable && fov > CELL_LINE_FOV && fov <= CELL_MAX_FOV && !clean
+      for (const k of ['cellReady', 'cellDownload', 'cellOther']) vis(k, cellLines)
+      for (const k of ['cellMocReady', 'cellMocDownload', 'cellMocOther']) vis(k, cellMaps)
+      vis('fieldMarks', layers.renderable && fov > 3)
+      vis('objMarks', layers.objects && fov <= OBJ_MAX_FOV)
+      vis('objEllipses', layers.objects && fov <= OBJ_MAX_FOV)
+      // a group that just turned on can hold the outlines of an old view: refresh (no-op when they still cover it)
+      refreshPolys.current?.()
+      refreshCells.current?.()
     }
-    vis('romanMoc', layers.romanMoc && !clean)
-    vis('jwstMoc', layers.jwstMoc && !clean)
-    vis('overlapMoc', layers.overlapMoc && !clean)
-    vis('roman', layers.romanFoot && detail)
-    vis('jwstRecent', layers.jwstFoot && detail)
-    vis('jwstAll', layers.jwstFoot && layers.jwstAllTime && detail)
-    vis('overlap', layers.overlapFoot && detail)
-    for (const k of ['schedPast', 'schedNext', 'schedNow', 'schedFirstNext']) vis(k, layers.schedule)
-    // constellation figures help at wide fields; below 3 degrees they only add lines
-    vis('constLines', layers.constellations && fov > 3)
-    vis('constNames', layers.constellations && fov > 3)
-    vis('imageryOutline', layers.imagery)
-    vis('imageryMarks', layers.imagery && fov > 2)
-    // over a shown pipeline image the skycell outlines would cover it: the same rule as the coverage fills
-    vis('cellReady', layers.renderable && fov <= CELL_MAX_FOV && !clean)
-    vis('cellDownload', layers.renderable && fov <= CELL_MAX_FOV && !clean)
-    vis('cellOther', layers.renderable && fov <= CELL_MAX_FOV && !clean)
-    vis('fieldMarks', layers.renderable && fov > 3)
-    vis('objMarks', layers.objects && fov <= OBJ_MAX_FOV)
-    vis('objEllipses', layers.objects && fov <= OBJ_MAX_FOV)
+    applyLayers.current()
     mark('effect_layers')
   }, [ready, layers, fov, building, imageryInView, imageryClean, dynUrl])
 
@@ -706,8 +801,12 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     refreshCells.current = (force = false) => {
       const [ra, dec] = aladin.getRaDec()
       const [fx, fy] = aladin.getFov()
-      if (fx > CELL_MAX_FOV && !force) return
-      const next = needRefresh(force ? null : cover, ra, dec, 0.5 * Math.hypot(fx, fy), Math.min(fx, CELL_MAX_FOV))
+      // outlines only at and below CELL_LINE_FOV (the state maps show the cells above it)
+      if (fx > CELL_LINE_FOV || !(shown.current.cellReady ?? true)) {
+        if (force) cover = null // new cell lists: fill at the next zoom below CELL_LINE_FOV
+        return
+      }
+      const next = needRefresh(force ? null : cover, ra, dec, 0.5 * Math.hypot(fx, fy), fx)
       if (!next) return
       for (const k of Object.keys(sets) as (keyof typeof sets)[]) {
         o[k].removeAll()
@@ -717,10 +816,57 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       cover = next
     }
     refreshCells.current(true)
+    // State maps for CELL_LINE_FOV..CELL_MAX_FOV: one coverage map (MOC, WebGL) per state, made in a worker (the
+    // 53,158 skycells took 8.3 s on the main thread). A new cell list (after a MAST download) replaces them.
+    const mocStyle: Record<string, { set: O[]; color: string; opacity: number; name: string }> = {
+      cellMocOther: { set: sets.cellOther, color: 'rgb(170, 180, 200)', opacity: 0.18, name: 'Roman skycells: other filters (map)' },
+      cellMocDownload: { set: sets.cellDownload, color: COLORS.render, opacity: 0.22, name: 'Roman skycells: download needed (map)' },
+      cellMocReady: { set: sets.cellReady, color: COLORS.render, opacity: 0.55, name: 'Roman skycells: ready (map)' },
+    }
+    // the worker answers with the maps of the newest request only
+    const id = ++cellMocReq.current
+    const worker = (cellWorker.current ??= new Worker(new URL('./cellMoc.worker.ts', import.meta.url), { type: 'module' }))
+    const t0 = performance.now()
+    const sets2 = Object.fromEntries(Object.entries(mocStyle).map(([k, st]) => [k, packRings(st.set)]))
+    worker.onmessage = (e: MessageEvent<{ id: number; ms: number; mocs: Record<string, Record<string, number[]>> }>) => {
+      if (e.data.id !== cellMocReq.current) return
+      const t1 = performance.now()
+      for (const [k, st] of Object.entries(mocStyle)) {
+        const old = o[k]
+        // remove an old map only when Aladin has it (see the MOC note in applyLayers)
+        if (old?.ready === false) old.successCallback = () => aladin.removeLayer(old)
+        else if (old) aladin.removeLayer(old)
+        o[k] = null
+        delete shown.current[k]
+        const json = e.data.mocs[k]
+        if (!json || !Object.keys(json).length) continue
+        const m = A.MOCFromJSON(
+          json,
+          { color: st.color, opacity: st.opacity, lineWidth: 1, fill: true, edge: true, name: st.name },
+          // success callback: the new map starts shown; apply the layer state (hidden outside
+          // CELL_LINE_FOV..CELL_MAX_FOV) once Aladin has it
+          () => {
+            if (o[k] !== m) return
+            ;(window as unknown as { __skyCellMoc: unknown }).__skyCellMoc = { workerMs: e.data.ms, mainMs, totalMs: Math.round(performance.now() - t0) }
+            applyLayers.current()
+          },
+        )
+        o[k] = m
+        aladin.addMOC(m)
+      }
+      const mainMs = Math.round(performance.now() - t1)
+    }
+    worker.postMessage({ id, order: CELL_MOC_ORDER, sets: sets2 }, Object.values(sets2).map((b) => b.buffer))
     o.fieldMarks.removeAll()
     o.fieldMarks.addSources(
       fields.map((f) => A.source(f.ra, f.dec, { label: `Roman ${f.program}`, __sel: { kind: 'skycell', item: [...f.cells].sort((a, b) => Number(b.ready) - Number(a.ready))[0] } })),
     )
+    // click lookup above CELL_LINE_FOV, where the outlines are hidden
+    pickCell.current = (ra: number, dec: number) => {
+      for (const set of [sets.cellReady, sets.cellDownload, sets.cellOther])
+        for (const x of set) if (sepDeg(ra, dec, x.ra, x.dec) < x.radius && ringContains(x.ring, ra, dec)) return x.sels[0]
+      return null
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, cells, fields])
 

@@ -7,7 +7,9 @@ The sky view is Aladin Lite v3. Its core is Rust compiled to WebAssembly, and it
 draws with WebGL2. It shows real sky images (HiPS surveys from CDS) at all zoom
 levels. The coverage of each telescope is a HEALPix coverage map (MOC), which
 Aladin draws on the GPU. The detailed visit footprints are canvas polygons. They
-show only when the field of view is less than 25°.
+show only when the field of view is less than 25°. The dense outline layers have
+lower limits (see "Per-layer zoom limits" under Performance): the overlap regions
+and the JWST visits before 2026-09-01 below 3°, the skycells below 5°.
 
 ## Orientation
 
@@ -384,6 +386,66 @@ The build is a static folder. Any web server can serve it (`base` is `./`).
 The browser must reach `alasky.cds.unistra.fr` (or a CDS mirror) for the sky
 images, and the browser must support WebGL2.
 
+## Release and deploy (GitHub Actions)
+
+| Workflow | Starts on | Does |
+|---|---|---|
+| `.github/workflows/skymap-ci.yml` | Push to `main` and pull requests that change `skymap/app/` | `npm ci`, oxlint, `tsc -b` and `vite build`, address scan |
+| `.github/workflows/skymap-release.yml` | Tag `skymap-v<major>.<minor>.<patch>[-<pre>]`; manual run builds only | The same checks, then a GitHub Release with `roman-skymap-<version>.tar.gz`, `.zip` and `SHA256SUMS`; then the AWS deploy if it is on |
+
+Make a release:
+
+```bash
+git tag skymap-v0.1.0 && git push origin skymap-v0.1.0
+```
+
+- A tag with a suffix (`skymap-v0.2.0-rc.1`) makes a pre-release.
+- The build has `version.json` (version, commit, build time) next to `index.html`.
+- The release holds the app only (user decision 2026-12-09). The footprint data
+  (`public/data/*.json`) is not in git and not in the release. The fixed sky
+  files (`public/data/sky/`: constellations, black HiPS base) are in git,
+  because no script makes them.
+- The job stops if the build holds footprint data or a private network address
+  (`.github/scripts/skymap-scan-dist.sh`). The scan prints the file and line
+  only, never the address, because the Actions log of a public repo is public.
+
+### AWS deploy
+
+The `deploy` job copies the build to `s3://<bucket>/site/` and invalidates
+CloudFront. The stack `roman-sky-cicd` (`infra/cicd.yaml`) gives the AWS role.
+The role trusts only the GitHub environment `aws-production`.
+
+To turn it on, after both stacks are deployed:
+
+1. In the repository settings, make the environment `aws-production`. Allow
+   only `main` and tags `skymap-v*`. Add yourself as a required reviewer if
+   each deploy must wait for your approval.
+2. Add environment secrets (not variables: they hold the account ID):
+   `AWS_SITE_DEPLOY_ROLE_ARN` (output `SiteDeployRoleArn`), `AWS_SITE_BUCKET`
+   (output `BucketName`), `AWS_DISTRIBUTION_ID` (output `DistributionId`).
+3. Add the repository variable `SKYMAP_DEPLOY` = `true`. Without it the
+   deploy job is skipped and only the GitHub Release is made.
+
+Upload order and cache:
+
+- `assets/` (hashed names) first, with a cache time of one year. Old hashed
+  files stay in S3, so a page that is already open can still load its chunks.
+- Then all other files, with `no-cache` and `--delete`. The delete never
+  removes `assets/*` or the footprint data `data/*.json`.
+- CloudFront serves `/data/catalog/`, `/data/skybox/` and `/data/hips/` from
+  the worker's `data/` prefix. Put no app files at those paths.
+
+Upload the footprint data from the Mac with your own AWS login, after each run
+of `build_footprints.py`:
+
+```bash
+aws s3 sync skymap/app/public/data/ "s3://$BUCKET/site/data/" --exclude "sky/*" --cache-control no-cache
+aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/data/*"
+```
+
+CloudFront accepts `*` only at the end of an invalidation path, so the path is
+`/data/*`.
+
 ## Performance
 
 Navigation profiler: `npm run profile` (with `npm run dev` running). It drives
@@ -412,6 +474,54 @@ Findings on 2026-12-09 (Apple M2 Pro, 1600 x 1000):
   hulls on a quiet machine).
 - The coverage maps (MOC) cost almost nothing: Aladin draws them on the GPU.
 
+### Per-layer zoom limits (2026-12-09, later)
+
+Measured in the LMC: Aladin's canvas outlines cost about 10 ms per frame for each
+1,000 outlines on the screen (about 6,000 corner points). At 10° the map held
+4,666 outlines and drew them in 47 ms; at 14°, 7,437 outlines in 53 ms. One
+batched `Path2D` per layer, with one projection call for all points (3 to 5 ms
+for 45,000 points), was not faster (25 to 37 ms): the 2D canvas line drawing is
+the cost. The largest layers at 10° were the skycells (1,674), the overlap
+regions (1,501) and the JWST visits before 2026-09-01 (1,035).
+
+| Layer | Outlines | Above the limit |
+|---|---|---|
+| Roman visits, JWST visits since 2026-09-01 | below 25° | coverage maps |
+| Overlap regions, JWST visits before 2026-09-01 (`DENSE_FOV`) | at and below 3° | the overlap and JWST coverage maps |
+| Roman skycells (`CELL_LINE_FOV`) | at and below 5° | 5° to 15°: one state map per render state (ready, download, other filters); above 15°: one marker per field |
+
+- A click where a layer shows only as a map finds the item in the app data
+  (point in polygon) and opens it. A click on a drawn outline or marker wins.
+- The skycell state maps are HEALPix order 11 (1.7′, about 9 px at 5° on
+  1600 px), built in a Web Worker (`src/cellMoc.worker.ts`, `src/healpix.ts`):
+  the 53,158 skycells take 0.2 s in Node and 3.5 to 6 s in the app on this Mac
+  under memory pressure, off the main thread. Making the maps in Aladin costs
+  150 to 450 ms on the main thread. Full groups of 4 pixels merge into their
+  parent (1.27 million order-12 pixels became about 26,000 MOC cells at order 11).
+  `ang2pixNest` matches astropy_healpix except for points within 1e-6° of a pixel edge.
+- With 5° for all dense layers, the LMC drew 4,560 outlines at 4° to 5°
+  (39 to 49 ms per frame). With 3° (5° for the skycells): 3 to 15 ms per frame
+  at every scale from 10° to 2.5°.
+- The outlines refresh after a 1.5 times zoom in (was 3 times): a zoom in from
+  20° to 10° kept the 8,630 outlines of the 20° view.
+- Aladin adds a MOC in a promise step; `show()` or `hide()` before it is ready
+  makes the WASM core panic, and every later Aladin call fails with "recursive use
+  of an object detected which would lead to unsafe aliasing in rust". The app
+  changes a MOC only after its success callback (the 3rd argument of
+  `A.MOCFromJSON`; an option key of that name is ignored).
+
+Same run, all layers vs no outlines (frames over 33 ms; before the change in brackets):
+
+| Scenario | All layers | No outlines |
+|---|---|---|
+| LMC pan at 10° | 6.6 % (52.1 %) | 3.5 % |
+| LMC pan at 2° | 10.6 % (8.5 %) | 5.7 % |
+| LMC zoom out 0.3° → 60° | 11.9 % (36.1 %) | 9.8 % |
+| LMC zoom in 60° → 0.3° | 32.6 % (45.3 %) | 24.2 % |
+
+The zoom in includes the one-time outline builds (the Roman hulls took 4.3 s in
+this run, with 13.7 of 15 GB swap in use).
+
 Same run, all layers, legacy vs now (median frame, total long tasks):
 
 | Scenario | Legacy | Now |
@@ -438,7 +548,8 @@ Start-up, measured earlier in headless Chrome (Apple M2 Pro):
 
 - The Aladin layer menu is off. It rebuilt on each added layer and cost 3.5 s.
 - Console: `window.__skyPerf` (start-up), `window.__skyPolys` (outlines in the
-  overlays now, last refresh), `window.__skyOutlineBuildMs`, `window.aladin`.
+  overlays now, last refresh), `window.__skyOutlineBuildMs`, `window.__skyCellMoc`
+  (skycell state maps: worker, main thread and total ms), `window.aladin`.
 
 ## Why this is not a claude.ai artifact
 
@@ -489,4 +600,5 @@ therefore a normal static web app.
 | `app/src/App.tsx` | The panel tabs, the render bar and the region plan card on the map, the batch queue |
 | `app/src/batch.ts` | Region batches: skycells in a box, tile plans (per skycell or grid), concurrency, file list |
 | `app/src/skybox.ts` | Client of the render API: jobs, profiles, skycell list, live-tile layers |
+| `app/src/healpix.ts`, `app/src/cellMoc.worker.ts` | HEALPix pixel numbers and MOCs in the browser; the worker that builds the skycell state maps |
 | `../src/roman_pipeline/hips.py` | HiPS tile sets from pipeline images (runs on the C240) |
