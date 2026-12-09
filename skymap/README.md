@@ -1,0 +1,492 @@
+# Roman and JWST Sky
+
+A React web app that shows where the Nancy Grace Roman Space Telescope and the
+James Webb Space Telescope point, and where their footprints overlap.
+
+The sky view is Aladin Lite v3. Its core is Rust compiled to WebAssembly, and it
+draws with WebGL2. It shows real sky images (HiPS surveys from CDS) at all zoom
+levels. The coverage of each telescope is a HEALPix coverage map (MOC), which
+Aladin draws on the GPU. The detailed visit footprints are canvas polygons. They
+show only when the field of view is less than 25°.
+
+## Orientation
+
+- **The sky follows the zoom.** The base layer is the Mellinger color all-sky
+  photo mosaic (about 26 arcsec per pixel): at wide fields you see the real
+  Milky Way and the bright stars. Between 40° and 8° the detail image (DSS2
+  color by default; 2MASS, Pan-STARRS or AllWISE as options) fades in. Below
+  8° only the detail image shows. The panel toggle "Wide-field sky when zoomed
+  out" turns the blend off.
+- **Constellation lines and names** show above 3°. The data comes from
+  d3-celestial (O. Frohn, BSD-3-Clause); the license is in
+  `app/public/data/sky/`.
+- **The start view** is a 70° globe (orthographic projection) centered on the
+  JWST pointing: the current visit, else the next visit on the schedule.
+- **Buttons on the map:** "JWST pointing" and "Roman latest" move the view to a
+  30° field around that target. "Whole sky" shows an Aitoff map in Galactic
+  coordinates, so the Milky Way runs along the middle of the map.
+- **Roman programs in the panel:** a click on "Roman <program>" moves the view
+  to the largest sky field of that program (the field with the most visits)
+  and selects its newest visit. The open list shows every sky field of the
+  program (visits within 3° of each other make one field), then the JWST
+  programs that overlap it.
+- **Labels** mark the JWST pointing ("JWST now" or "JWST next") and the latest
+  Roman sky visit.
+- At whole-sky scale Aladin draws the coverage maps with coarse HEALPix cells,
+  so a coverage patch looks larger than the real footprint. Zoom in for the
+  true outline.
+
+## What the app shows
+
+| Layer | Content | Source |
+|---|---|---|
+| Roman coverage, Roman visit footprints | Union of the 18 detector footprints of each Roman visit (sky exposures only: `WFI_IMAGE`, `WFI_SPECTRAL`) | MAST Roman mission search |
+| Roman latest | The newest Roman sky visit in MAST | MAST Roman mission search |
+| JWST coverage, JWST visit footprints | All JWST visits since 2026-09-01, plus all-time JWST visits within 30 arcmin of each Roman field | MAST JWST mission search |
+| JWST now and next | The visits of the current and the previous weekly schedule | STScI weekly observing schedule |
+| Overlap | Intersection of each Roman visit with each JWST visit | Computed by `build_footprints.py` |
+
+## Result on 2026-12-09 (data built 01:48 UTC)
+
+The footprints overlap. The numbers come from `app/public/data/meta.json`.
+
+| Quantity | Value |
+|---|---|
+| Roman detector images in MAST | 438,869 (all commissioning, 48 programs with sky exposures) |
+| Roman sky visits | 6,417, coverage 248.2 deg² |
+| JWST visits in the data set | 3,818 (1,097 since 2026-09-01), coverage 3.43 deg² |
+| Roman visits that overlap JWST | 3,676 |
+| JWST visits that overlap Roman | 2,836 (339 JWST programs) |
+| Overlapping visit pairs | 896,311 |
+| Shared sky (HEALPix order 12) | 2.08 deg² in 75 one-degree fields |
+| Overlap regions with a JWST visit since 2026-09-01 | 471 |
+
+The largest shared fields:
+
+- LMC calibration field (RA 80.5°, Dec −69.5°): Roman 1006, 1008, 1018, 1028,
+  1029, 1041; JWST calibration programs (`LMC-CAL-FIELD`,
+  `LMC-ASTROMETRIC-FIELD`). Roman 1018 alone has 864 visits there.
+- COSMOS (RA 150.1°, Dec +2.2°): Roman 1049 and 1095; 336 JWST targets.
+- Orion Nebula (RA 84°, Dec −5°): Roman 1028 and 1083; 162 JWST targets.
+- Galactic Center (RA 266.5°, Dec −29°): Roman 1054 (early GBTDS); more than 100
+  JWST targets.
+- North ecliptic pole, NEXUS field (RA 268.5°, Dec +65°): Roman 1012, 1015,
+  1028, 1033, 1034, 1042, 1096; JWST 9263 (NEXUS) observed the field on
+  2026-09-27 and 2026-11-26, between the Roman visits of 2026-10-01 to
+  2026-12-06.
+
+## Pipeline imagery on the map
+
+The app shows the images of the local pipeline (`src/roman_pipeline`) as HiPS
+layers. Aladin draws them at the true sky position, at all zoom levels, above
+the detail survey. The panel section "Roman imagery from the pipeline" lists
+the products, with a show box, an opacity slider and a "go to" button. Each
+product also has an outline (pale yellow) and, at wide fields, a marker.
+
+Data flow:
+
+```
+gpu_mosaic (C240 + big-dumb)  ->  products/mosaics/<prog>/dzi/<name>.json   (sidecar: wcs block)
+                                                         <name>_valid.png    (coverage mask, display order)
+                                                         <name>_files/       (Deep Zoom tiles)
+python -m roman_pipeline.hips mosaic <sidecar>  ->  products/hips/<name>/   (HiPS: properties, Norder*/, Moc.fits, Moc.json, hips.json)
+                                                    products/hips/index.json (all hips.json records)
+app  ->  ./roman-hips/index.json, ./roman-hips/<name>/...
+```
+
+- Tiles: 512 x 512 px, lossy WebP with alpha. Pixels outside the mosaic
+  coverage are transparent, so the background survey shows there.
+- Deepest order: the finest HiPS order whose pixel is not more than 1.25 times
+  finer than the image pixel. Binning 2 (0.11″/px) gives order 12
+  (0.1006″/px). Lower orders sample the image binned by 2, 4, ... down to
+  order 0.
+- `Moc.fits` gives the coverage. Aladin reads it and then requests only the
+  covered tiles. Aladin still asks for `Norder3/Allsky.webp` and some order 0
+  tiles outside the coverage; these 404 responses are normal.
+- The colours are a display stretch (Lupton asinh). They are not photometric.
+- When a shown image is in the view and the field of view is below 3°, the app
+  hides the coverage fills (MOC layers), so they do not tint the image. The
+  visit outlines stay. The panel toggle turns this off.
+- Without a product index, the app works as before and the panel says where it
+  looked for `index.json`.
+
+Checks on 2026-12-09 (program 1060, 052m38, F213/F158/F062, binning 2):
+
+| Item | Result |
+|---|---|
+| Build time on the C240 | 81 s: load 33 s, pyramid 6 s, 3,445 tiles 42 s (48 processes) |
+| Size | 37 MB (0.51 deg² of coverage) |
+| WCS | the sidecar wcs block equals an independent rebuild from the skycell cache |
+| Position | the NGC 1316 nucleus is at its SIMBAD position within about 3″ |
+| Orientation | NGC 1317 is 6′ north and a little east of NGC 1316, as in the catalog |
+
+Build the HiPS on the C240 (a long run: use a `systemd-run` unit):
+
+```bash
+cd ~/roman_imagery_pipeline
+.venv/bin/python -m roman_pipeline.hips mosaic /tank/roman/products/mosaics/01060/dzi/r01060_052m38_F213_F158_F062_b2.json
+.venv/bin/python -m roman_pipeline.hips index     # index.json again, after a manual change
+```
+
+Serve the products to the app. The dev and preview servers forward
+`/roman-hips/` to `ROMAN_HIPS_PROXY` (default `http://127.0.0.1:8765`). For a
+test, run a static server on the C240 that listens on localhost only, and an
+ssh tunnel from the Mac. Open `http://127.0.0.1:5174/#product=<name>` to start
+on one product, or `#ra=<deg>&dec=<deg>&fov=<deg>` for a position:
+
+```bash
+set -a; . deploy/local.env; set +a     # RP_JUMP, RP_USER, RP_API_HOST (git-ignored; see deploy/local.env.example)
+ssh -J "$RP_JUMP" "$RP_USER@$RP_API_HOST" 'cd /tank/roman/products/hips && python3 -m http.server 8765 --bind 127.0.0.1'   # terminal 1
+ssh -J "$RP_JUMP" -N -L 8765:127.0.0.1:8765 "$RP_USER@$RP_API_HOST"                                                         # terminal 2
+cd skymap/app && npm run dev                                                                                                 # terminal 3
+```
+
+The proxy targets come from the shell environment or from `skymap/app/.env.local`
+(git-ignored; copy `.env.local.example`). `SKYBOX_API_PROXY` is the render API
+(default `http://127.0.0.1:8770`); `ROMAN_HIPS_PROXY` is the HiPS server (default
+`http://127.0.0.1:8765`). Restart the dev server after a change to `.env.local`.
+
+For a static build that loads the products from another URL, set
+`VITE_ROMAN_HIPS_URL` at build time. That server must send CORS headers
+(`Access-Control-Allow-Origin`), because Aladin loads the tiles into WebGL.
+
+Tests: `tests/test_hips.py` checks the tile geometry against reproject's HiPS
+tile headers and astropy.wcs (reproject is not a project dependency):
+
+```bash
+PYTHONPATH=src uv run --no-project --with numpy --with pillow --with astropy \
+    --with astropy-healpix --with reproject --with pytest python -m pytest tests/test_hips.py
+```
+
+## Panel and map controls
+
+The panel has five tabs. A hidden tab stays mounted, so its data and scroll
+position stay. The app keeps the last tab in `localStorage` (`skymap.tab`).
+
+| Tab | Content |
+|---|---|
+| Find | Object search, recommended datasets, Roman data you can render |
+| Imagery | Pipeline mosaics, live tiles, opacity |
+| Renders | Region batches and single renders, with links to the PNG and JSON files |
+| Coverage | JWST and Roman pointing now, the overlap summary |
+| Layers | Layer toggles, detail survey, projection, data sources |
+
+The render settings are on the map, in the bar at the bottom: filters, profile,
+MAST download, "Render view" and "Select region". While jobs run, the bar shows
+the count; a click opens the Renders tab.
+
+## JWST renders and the compare view
+
+The render API also renders public JWST L3 images (`telescope=jwst`, pipeline
+session, 2026-12-09). The output grid depends only on the box and the scale, so
+a Roman render and a JWST render of the same box are pixel-aligned.
+
+- Render bar, "Data": Roman, JWST, or Roman + JWST. With Roman + JWST, "Render
+  view" sends two jobs with the same box and scale (a pair). Of a pair, only the
+  Roman image shows on the map at first; the Renders tab can show the other.
+- JWST filters: "Automatic" (the API chooses 3 broad near-infrared filters that
+  cover the box, red first, else 1), three NIRCam colour sets, or one filter.
+  The Renders tab shows the filters the API used.
+- "JWST in view" lists the public JWST images in the view (`GET
+  /jwst/coverage`): per filter the covered fraction, the number of images and
+  the deepest exposure. A click on a filter selects it. The first call in a new
+  area runs a MAST search (16 to 30 s); later calls take about 3 s.
+- When both renders of a pair are done, "Compare with JWST" opens the compare
+  view over the map: Swipe (a slider), Blink (800 ms) or Side by side.
+- JWST jobs run one at a time in a batch. A new area takes about 40 s per
+  render (range reads from MAST); a cached area 3 to 5 s.
+- Limits: the JWST depth changes between programs, so shallow areas show noise
+  in that filter's colour. NIRCam wisps and claws show at the core stretch.
+  There is no JWST HiPS layer yet.
+- Measured 2026-12-09, COSMOS (RA 150.1°, Dec +2.2°), 2.2′ × 1.9′ at 0.12″/px:
+  Roman 19.4 s, JWST 37.9 s (F444W / F200W / F090W, programs 1810, 1837, 5893).
+  The stars are at the same pixels in both PNGs.
+
+## Render a region (batch)
+
+"Select region" turns the next drag on the map into a box (Esc cancels). The
+app finds the Roman skycells whose centres are in the box (`src/batch.ts`) and
+shows a plan card: skycells ready, skycells that need a MAST download, the
+number of renders, the pixel size and a time estimate. The planned tiles show
+as dotted white boxes.
+
+- Split: one render per skycell (the native unit of the L3 data, 0.055″/px,
+  about 5,000 × 5,000 px), or a 10′, 20′ or 30′ grid on the tangent plane at
+  the box centre. A grid keeps only the tiles that touch a usable skycell. A
+  30′ tile is capped at 8,192 px a side (0.22″/px).
+- Usable skycells: with MAST download on, all skycells with every chosen
+  filter known; with it off, only the ready skycells.
+- Limit: 400 renders per batch (the limit of the planned `POST /batch`). With
+  Roman + JWST, each tile is 2 renders.
+- JWST only: the Roman skycells do not apply, so the tiles are a grid over the
+  whole box (10′, 20′ or 30′). Tiles without public JWST images end as "no
+  data".
+- The app sends one `POST /batch` per telescope (a Roman + JWST batch is two
+  server batches with the same tiles, so each pair stays pixel-aligned). The
+  Roman skycell split sends the skycell names; the server takes each skycell's
+  exact box. The server owns the queue: one work item at a time, 2 tiles in
+  parallel, a per-file download lock, and a download budget per batch (100 GB).
+  After the budget, the remaining tiles render from local data only; the
+  Renders tab says so.
+- The app follows each batch with `GET /batch/{id}?wait=60` and updates the
+  tile rows. Cancel sends `DELETE /batch/{id}`: queued tiles stop, running
+  tiles finish.
+- POST bodies take `filters` and `formats` as a JSON list or a comma string
+  (fixed on the API 2026-12-09; before, a comma string failed with "give 1 or
+  3 filters"). The app sends lists.
+- The batch images stay hidden on the map by default. Each is a full-resolution
+  PNG in GPU memory; "Show images" shows at most 40. The live tiles show the
+  same data at all scales.
+- "File list" saves a JSON file with each tile's box, status, PNG URL and
+  provenance (JSON) URL.
+- The skycell list (4 MB) reloads 5 s after a tile that downloaded coadds
+  (`jobs[].downloaded > 0`), not after each tile.
+- "Stitch" on a finished batch sends `POST /export {batch}`: one seamless
+  image of the batch area (one projection and one stretch, no seams).
+- Measured 2026-12-09, 4 ready skycells of program 1060 near NGC 1316, no
+  download, 0.055″/px: the batch 20.4 s through `POST /batch` (25.1 s before,
+  one job at a time from the browser); Stitch 87.2 s for 9,954 × 9,953 px
+  (TIFF 115 MB, PNG 71 MB).
+
+## Stitched exports and composites
+
+- The plan card of a region also has "One stitched image": `POST /export` for
+  the drawn box, at 0.055″ to 0.88″ per pixel. The card shows the size in
+  pixels and checks the API limits (65,536 px a side, 2.2 Gpx). The PNG and the
+  FITS file exist only up to 16,384 px a side; above that the export is a
+  tiled TIFF only. "FITS too" adds a FITS file with one extension per filter.
+- With "Roman + JWST", the export is one image: JWST over Roman at 60 %
+  opacity (the export `overlay`).
+- The Renders tab lists the exports: stage and time left while they run, then
+  the TIFF, PNG, FITS and meta.json links with their sizes. "Show on map" puts
+  the PNG on the map with the WCS from meta.json (the same convention as a
+  render). Measured: a 10.4′ × 8.0′ box at 0.88″/px (709 × 545 px) in 22 s;
+  at 0.055″/px (11,345 × 8,727 px, PNG 54 MB) in 76 s; both show at the
+  correct position.
+- Aladin cannot show the TIFF. The TIFF is a tiled pyramidal BigTIFF, RGBA,
+  row 0 = north; its WCS is in meta.json (`wcs_display`) and in the TIFF
+  ImageDescription.
+- Compare view, "Overlay": JWST over Roman with an opacity slider (in the
+  browser). "Save as PNG" sends `POST /composite {base, top, opacity}` with the
+  two render keys and links the PNG (1.5 s for 1,100 × 950 px).
+- "Mixed filters" in the render bar (`telescope=mix`): one image from filters
+  of both telescopes, each filter from its own telescope, for example
+  F444W, F158, F062.
+
+## Render Roman here (skybox)
+
+The pipeline has a render API on the C240 (`src/roman_pipeline/server.py`,
+port 8770, owned by the pipeline session; the dev server reaches it at `SKYBOX_API_PROXY`). It renders an RA/Dec
+box from the Roman L3 coadds on demand; the GPU part runs on big-dumb. The app
+(`src/skybox.ts`, "Render view" in the map's render bar):
+
+- The box is the current view (at most 60′ per side), one output pixel per
+  screen pixel, never finer than the native 0.055″, each side at most 8,192 px.
+- Profile: `core`, `lens`, `ratio`, `lsb` or `detection` (from `GET /profiles`).
+  The pipeline's `docs/profiles.md` defines them.
+- "Download missing coadds from MAST": the API fetches coadds that are not on
+  the C240 (at most 60 coadds or 25 GB per box, else the job fails).
+- While the job runs, a dashed green box marks it on the map, and the panel
+  shows the stage. When it ends, the PNG shows as an image layer. The panel
+  links the PNG and its JSON (request, profile, WCS: the provenance).
+- Measured 2026-12-09: a 4.4′ × 3.8′ box on NGC 1316 at 0.24″/px in 2.3 s; a box
+  with no Roman data ends in about 2 s with the API's reason.
+- The PNG overlay uses the API WCS as delivered: Aladin takes PNG row 0 as the
+  top. A test with a box 1′ north of the NGC 1316 nucleus put the nucleus on its
+  catalogue position; the flipped WCS put it 2′ too far north.
+- Set `VITE_SKYBOX_URL` at build time for another API address. The API's CORS
+  rules allow `localhost`, `127.0.0.1` and the origins of the local work network.
+
+## Background surveys
+
+The app gives Aladin direct HiPS URLs on `alasky.cds.unistra.fr`
+(`SURVEY_HIPS` in `SkyView.tsx`), not survey IDs. With an ID, Aladin first asks a
+MocServer mirror for the URL, and the mirror `alaskybis.cds.unistra.fr` does not
+answer from this network (checked 2026-12-09): then the sky does not load.
+
+## Roman image layers in Aladin: rules (from a fixed bug, 2026-12-09)
+
+Around the Roman image layers, Aladin 3.9.5 erased the background survey (DSS)
+and, with the sky off, showed grey and transparent bands (36 to 45 % of a 1.4°
+view, measured with a red page background behind the canvas). The cause was the
+app: it created the HiPS layers with `maxOrder`, `minOrder` and `cooFrame`
+options. Aladin then left the layer's sky fraction unset and drew it as an
+all-sky layer. Rules now in the code:
+
+- Create a HiPS layer with `name` and `imgFormat` only. Aladin reads the orders,
+  the frame and the sky fraction (`moc_sky_fraction`) from `properties`.
+- Never remove an image layer and add the same URL again (Aladin draws holes
+  after that); hide a layer with opacity 0.
+- `hips.py` writes no orders below 4, no Allsky preview and no placeholder
+  tiles, and every tile pixel has alpha ≥ 1. These changes were made during the
+  search; they are kept because they match the pipeline's dynamic layers.
+- With the sky off, the base layer is a uniform black survey
+  (`public/data/sky/black-hips`, 108 KB) and the ground behind the canvas is
+  black.
+
+## Object search and recommended datasets
+
+- "Find an object" (top of the panel) sends the name to the render API
+  (`GET /resolve`): NGC/IC numbers, Messier numbers, common names (Fornax A),
+  Harris globular clusters (47 Tuc), HR/HD stars. One match opens directly;
+  several matches show as a list. The card gives type, other names, catalogue
+  size and magnitude, and the Roman skycells that overlap the object.
+  "Render this object" renders a box of 1.6 times the catalogue size (2′ to 60′).
+- Catalogued objects in the view (`GET /objects`) show below 3° as labelled
+  markers with their catalogue ellipses (layer "Catalogued objects"). The
+  skycell card lists the objects of that skycell (`GET /skycell/<name>/objects`).
+- "Recommended datasets" lists the 18 STScI commissioning datasets (A to R,
+  `GET /datasets`), grouped by category, with "go to". STScI notes that the
+  mosaics on its pages are illustrations; MAST has the L3 skycells.
+- Catalogues: OpenNGC (CC-BY-SA 4.0), Yale Bright Star Catalogue, Harris (2010).
+  The extent is the catalogue ellipse, not the real outline; OpenNGC has major
+  objects only.
+- The app sends API calls through the dev server's proxy `/skybox-api`, so they
+  do not wait behind live-tile requests to the same server (browsers open at
+  most 6 connections per server; a search waited 14.9 s before this change).
+
+## Live Roman tiles (dynamic HiPS)
+
+The render API serves dynamic HiPS layers (`GET /hips`): tiles rendered on
+demand from all Roman L3 data on the pipeline server, one layer per display
+profile (`core`, `lens`, `ratio`, `lsb`, `detection`, and one-filter `lsb`).
+The panel switch "Live tiles from all Roman data on the pipeline server" (on by
+default) shows the chosen profile below 10°, down to the native 0.055″ pixel.
+While it is on, the static mosaics are hidden. The first view of a field takes
+about half a minute (the server computes the field values once); later tiles
+take less than a second.
+
+## Make the data
+
+Run from the project root. The first run takes about 10 minutes. Later runs ask
+MAST only for Roman exposures that are newer than the cache.
+
+```bash
+uv run --with mocpy --with shapely python -I skymap/build_footprints.py
+```
+
+- The script writes the data files to `skymap/app/public/data/`.
+- The cache is in `skymap/.cache/` (Roman rows per detector, APT target lists).
+- Use `--refresh` to query all Roman rows again.
+- Use `--no-horizons` to skip the JPL Horizons positions of moving targets.
+
+## Run the app
+
+```bash
+cd skymap/app
+npm install
+npm run dev        # development server at http://127.0.0.1:5174/
+npm run build      # static build in skymap/app/dist/
+npm run preview    # serve the build at http://127.0.0.1:4174/
+```
+
+The build is a static folder. Any web server can serve it (`base` is `./`).
+The browser must reach `alasky.cds.unistra.fr` (or a CDS mirror) for the sky
+images, and the browser must support WebGL2.
+
+## Performance
+
+Navigation profiler: `npm run profile` (with `npm run dev` running). It drives
+headless Chrome (real GPU through ANGLE Metal) with wheel zoom and drag pan in
+8 scenarios, for 5 layer variants, and writes `skymap/.profile/nav-*.json`.
+Options: `--only <ids>`, `--variants legacy,all,nopoly,nomoc,bare`,
+`--trace on` (what runs inside each long task), `--cpu on` (CDP CPU profile;
+slow with the large Aladin WASM module). The `legacy` variant opens the app with
+`?outlines=all`, the outline handling from before 2026-12-09, for a fair
+comparison in the same run.
+
+Findings on 2026-12-09 (Apple M2 Pro, 1600 x 1000):
+
+- Aladin Lite 3.9.5 draws graphic overlays on a 2D canvas. For each polygon in
+  each frame it converts every vertex with a call into WASM, also off screen.
+  Mouse-move hit testing also loops over all polygons. The old app loaded all
+  120,000 outlines (97,555 of them Roman detector outlines): 133 to 200 ms per
+  frame in the LMC.
+- Now (`src/footprints.ts`): identical outlines (5″) draw once (in the LMC,
+  30,591 Roman detector outlines are 2,401 distinct ones); the overlays hold only
+  outlines within 1.6 view radii; above 1.5° a Roman visit is one convex outline.
+  Overlay draw in the LMC: 8 to 13 ms per frame (before: 21 to 70 ms).
+- A zoom event re-rendered the whole panel in React. The panel now gets the
+  field of view at most every 200 ms, and the heavy sections are memo components.
+- The outline sets build in idle time after start-up (about 80 ms for the Roman
+  hulls on a quiet machine).
+- The coverage maps (MOC) cost almost nothing: Aladin draws them on the GPU.
+
+Same run, all layers, legacy vs now (median frame, total long tasks):
+
+| Scenario | Legacy | Now |
+|---|---|---|
+| LMC zoom in 60° → 0.3° | 166.7 ms, 38.1 s | 16.7 ms, 20.4 s |
+| LMC pan at 2° | 133.3 ms, 14.8 s | 16.7 ms, 2.1 s |
+| LMC pan at 10° | 200 ms, 21.9 s | 16.7 ms, 1.5 s |
+| COSMOS zoom in 30° → 0.2° | 133.4 ms, 27.7 s | 16.7 ms, 5.3 s |
+| Imagery zoom in 3° → 0.03° | 183.4 ms, 25.8 s | 16.7 ms, 2.5 s |
+
+Caveat: the profiler shares the CPU, GPU and memory with the desktop. On
+2026-12-09 the Mac had 18.1 of 18.4 GB swap in use, and the same JavaScript task
+ran 40 to 70 times slower in some runs than in others. Compare variants of one
+run; do not compare absolute numbers between runs.
+
+Start-up, measured earlier in headless Chrome (Apple M2 Pro):
+
+| Step | Time |
+|---|---|
+| Data download (24 MB, about 4.5 MB with gzip) | 2.4 s from `vite preview` |
+| Panel visible | about 3 s |
+| Aladin Lite start (WebGL context, shader compile) | 3.3 to 4.7 s, inside Aladin |
+| Coverage maps (MOC), markers | less than 0.5 s |
+
+- The Aladin layer menu is off. It rebuilt on each added layer and cost 3.5 s.
+- Console: `window.__skyPerf` (start-up), `window.__skyPolys` (outlines in the
+  overlays now, last refresh), `window.__skyOutlineBuildMs`, `window.aladin`.
+
+## Why this is not a claude.ai artifact
+
+The artifact sandbox allows images and requests only from the files of the
+artifact. Aladin Lite loads the HiPS sky images and the survey records from the
+CDS servers at run time. In an artifact, the sky images do not load. The app is
+therefore a normal static web app.
+
+## Limits of the data
+
+- **No live pointing telemetry is public** for either telescope.
+- **JWST now** comes from the weekly schedule. The schedule is a plan. A visit
+  can fail, move or be skipped. The schedule gives no coordinates. The app takes
+  the coordinates of each target from the public APT file of the program. For a
+  moving target (solar system), it takes the position from JPL Horizons, with
+  JWST (id `-170`) as the observer. A gap between visits shows as "between
+  visits": that time is a slew or an activity that the schedule does not list.
+- **Roman** publishes no public observing schedule. The newest Roman exposure in
+  MAST is the best public proxy for its pointing. The MAST latency for Roman L1
+  data is about 24 hours.
+- **JWST in MAST** has a latency of a few hours (on 2026-12-08 the newest
+  exposure was less than 3 hours old). Proprietary JWST data still has public
+  footprints.
+- **All-time JWST coverage** is complete only near Roman fields. Elsewhere the
+  app shows only JWST visits since 2026-09-01.
+- The overlap area in the summary comes from HEALPix order-12 maps (cell size
+  about 0.86 arcmin). The area of each pair comes from the polygon intersection
+  in a tangent plane.
+- 82,957 of the 304,230 JWST rows have no footprint: their `s_region` value is
+  `0.0`. Of these, 79,228 are NIRSpec (74,469 `NRS_MSASPEC`, 2,806 `NRS_IFU`),
+  2,929 are MIRI (mostly `MIR_MRS`). JWST spectroscopy is therefore
+  under-represented, and the overlap numbers are a lower limit.
+- Many Roman visits repeat the same fields (for example 864 visits of program
+  1018). One overlap region in the app is the part of one JWST visit that the
+  Roman visits of one field cover. One region can stand for hundreds of visit
+  pairs.
+- All Roman data in MAST is commissioning data at this time (program category
+  `COM`). Science operations start on 2027-01-01.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `build_footprints.py` | Queries MAST, aggregates footprints, computes overlaps and MOCs, writes the data files |
+| `jwst_schedule.py` | Downloads and parses the JWST weekly schedule; resolves target coordinates |
+| `app/` | The Vite, React and TypeScript web app |
+| `app/src/SkyView.tsx` | The Aladin Lite component: layers, markers, selection |
+| `app/src/App.tsx` | The panel tabs, the render bar and the region plan card on the map, the batch queue |
+| `app/src/batch.ts` | Region batches: skycells in a box, tile plans (per skycell or grid), concurrency, file list |
+| `app/src/skybox.ts` | Client of the render API: jobs, profiles, skycell list, live-tile layers |
+| `../src/roman_pipeline/hips.py` | HiPS tile sets from pipeline images (runs on the C240) |

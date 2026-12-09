@@ -1,0 +1,39 @@
+[project]
+name = "roman-pipeline"
+version = "0.1.0"
+description = "Roman WFI pipeline: MAST ingest, romancal L1->L2, imagery, CPU and GPU analysis"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "astroquery>=0.4.12",
+    "fastapi>=0.166.0",
+    "matplotlib>=3.11.2",
+    "pandas>=3.1.2",
+    "photutils>=3.1",
+    "pillow>=13.0.0",
+    "pyarrow>=26.0.1",
+    "pyyaml>=6.0.4",
+    "requests>=2.34.2",
+    "roman-datamodels==1.2.0",
+    "romancal==1.2.0",
+    "sep>=1.4.1",
+    "tifffile>=2026.11.26",
+    "typer>=0.29.3",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[project.scripts]
+rp = "roman_pipeline.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 120

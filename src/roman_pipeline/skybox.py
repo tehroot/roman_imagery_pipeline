@@ -1,0 +1,579 @@
+"""Skybox: render an RA/Dec box from L3 skycells on demand.
+
+Flow for one request (box centre, size, pixel scale, filters):
+1. Select the skycells whose footprint (s_region in the manifest) overlaps
+   the box, for each filter.
+2. If a filter has no local skycell there and `fetch` is on, search MAST
+   for skycells around the box, register them and download their _coadd.
+3. Bin each skycell to the output scale (cache: <root>/cache/binned<b>/).
+4. Send the binned cells and their TAN parameters to the GPU render daemon
+   on big-dumb (ssh tunnel, 127.0.0.1:8771).
+5. Write <root>/products/skybox/<key>.png (RGBA; alpha = coverage) and
+   <key>.json (WCS, corners, timing). The key is a hash of the request and
+   of the input files, so a repeated request returns the stored result.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import logging
+import math
+import re
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import requests
+
+from .config import Config
+from .manifest import Manifest
+
+log = logging.getLogger(__name__)
+
+L3_SCALE_ARCSEC = 0.055
+SKYCELL_PX = 5000
+TRIM_PX = 100            # overlap border of a skycell, full-resolution px
+MAX_SIDE_PX = 8192
+MAX_CELLS = 400
+MAX_FETCH_FILES = 60     # per request
+MAX_FETCH_GB = 25.0      # per request; the tank/roman quota is 1 TB
+DAEMON_URL = "http://127.0.0.1:8771"
+DEFAULT_FILTERS = ("F213", "F158", "F062")
+TELESCOPES = ("roman", "jwst", "mix")   # mix: each filter from its own telescope (by filter name)
+BALANCES = ("flux", "noise", "photon", "white")
+
+
+@dataclass
+class BoxRequest:
+    ra: float                      # box centre, deg
+    dec: float
+    width_arcmin: float = 10.0
+    height_arcmin: float = 10.0
+    scale_arcsec: float = 0.11     # output pixel
+    filters: tuple[str, ...] | None = None   # None: DEFAULT_FILTERS for Roman, automatic for JWST
+    program: int | None = None     # restrict to one program
+    balance: str = "flux"
+    black_sigma: float = 1.0
+    q: float = 8.0
+    stretch_sigma: float = 40.0
+    match: bool = True
+    fetch: bool = True             # download missing skycells from MAST
+    profile: str | dict | None = None   # preset name or profile JSON (profile_core); overrides balance
+    bands: bool = False            # also return display-ready float16 bands (for the WebGL shader)
+    interp: str = "bilinear"       # or "nearest": exact coadd pixel values (no smoothing between pixels)
+    telescope: str = "roman"       # "jwst": JWST L3 i2d mosaics on the same output grid (jwst.py);
+                                   # "mix": Roman and JWST filters in one image, e.g. F444W,F158,F062
+
+    def normalised(self, max_side: int = MAX_SIDE_PX) -> "BoxRequest":
+        r = BoxRequest(**asdict(self))
+        r.ra = float(self.ra) % 360.0
+        r.telescope = (self.telescope or "roman").lower()
+        if r.telescope not in TELESCOPES:
+            raise ValueError(f"telescope must be one of {', '.join(TELESCOPES)}")
+        if self.filters is None:  # the default of the telescope; JWST: chosen from the data
+            if r.telescope == "mix":
+                raise ValueError("telescope=mix needs filters, e.g. F444W,F158,F062")
+            r.filters = DEFAULT_FILTERS if r.telescope == "roman" else ()
+        if isinstance(r.filters, str):  # "F213,F158,F062" (POST bodies may send a comma string)
+            r.filters = r.filters.split(",")
+        r.filters = tuple(f.strip().upper() for f in r.filters if f.strip())
+        if not (-90 <= r.dec <= 90):
+            raise ValueError("dec out of range")
+        if len(r.filters) not in (1, 3) and not (r.telescope == "jwst" and not r.filters):
+            raise ValueError("give 1 or 3 filters" + (" (or none for JWST: automatic choice)"
+                                                      if r.telescope == "jwst" else ""))
+        from .profile_core import FILTER_WL, JWST_FILTER_WL
+
+        known = (JWST_FILTER_WL if r.telescope == "jwst" else FILTER_WL if r.telescope == "mix"
+                 else {k: v for k, v in FILTER_WL.items() if k not in JWST_FILTER_WL})
+        bad = [f for f in r.filters if f not in known]
+        if bad:
+            raise ValueError(f"unknown {r.telescope.upper()} filter(s) {', '.join(bad)}")
+        w = round(r.width_arcmin * 60 / r.scale_arcsec)
+        h = round(r.height_arcmin * 60 / r.scale_arcsec)
+        if w < 16 or h < 16 or w > max_side or h > max_side:
+            raise ValueError(f"output {w} x {h} px; each side must be 16..{max_side} px")
+        if r.balance not in BALANCES:
+            raise ValueError(f"balance must be one of {', '.join(BALANCES)}")
+        if r.interp not in ("bilinear", "nearest"):
+            raise ValueError("interp must be bilinear or nearest")
+        if r.profile is not None and r.filters:  # JWST automatic filters: resolved after the choice
+            from .profile_core import resolve
+
+            r.profile = resolve(r.profile, list(r.filters))
+        return r
+
+    @property
+    def size_px(self) -> tuple[int, int]:
+        return round(self.width_arcmin * 60 / self.scale_arcsec), round(self.height_arcmin * 60 / self.scale_arcsec)
+
+
+@dataclass
+class Progress:
+    stage: str = "queued"
+    detail: str = ""
+    t0: float = field(default_factory=time.time)
+
+    def set(self, stage: str, detail: str = "") -> None:
+        self.stage, self.detail = stage, detail
+        log.info("skybox %s %s", stage, detail)
+
+
+# --- geometry --------------------------------------------------------------
+
+_POLY = re.compile(r"POLYGON\s+(?:ICRS\s+)?([-\d.eE\s]+)", re.I)
+
+
+def parse_s_region(s: str | None) -> np.ndarray | None:
+    if not s:
+        return None
+    m = _POLY.search(s)
+    if not m:
+        return None
+    v = np.array(m.group(1).split(), float)
+    return v.reshape(-1, 2) if v.size >= 6 and v.size % 2 == 0 else None
+
+
+def tan_project(ra: np.ndarray, dec: np.ndarray, ra0: float, dec0: float) -> tuple[np.ndarray, np.ndarray]:
+    """Gnomonic projection in arcmin; xi positive to the east."""
+    r, d, r0, d0 = map(np.radians, (ra, dec, ra0, dec0))
+    cosc = np.sin(d0) * np.sin(d) + np.cos(d0) * np.cos(d) * np.cos(r - r0)
+    xi = np.cos(d) * np.sin(r - r0) / cosc
+    eta = (np.cos(d0) * np.sin(d) - np.sin(d0) * np.cos(d) * np.cos(r - r0)) / cosc
+    xi = np.where(cosc > 0, xi, np.inf)
+    return np.degrees(xi) * 60, np.degrees(eta) * 60
+
+
+def overlaps_box(poly: np.ndarray, req: BoxRequest) -> bool:
+    xi, eta = tan_project(poly[:, 0], poly[:, 1], req.ra, req.dec)
+    if not np.all(np.isfinite(xi)):
+        return False
+    hw, hh = req.width_arcmin / 2, req.height_arcmin / 2
+    return xi.max() >= -hw and xi.min() <= hw and eta.max() >= -hh and eta.min() <= hh
+
+
+def output_wcs(req: BoxRequest) -> dict:
+    W, H = req.size_px
+    s = req.scale_arcsec / 3600
+    lon = lambda xi, eta: tan_inverse_deg(xi, eta, req.ra, req.dec)  # noqa: E731
+    cx, cy = (W - 1) / 2, (H - 1) / 2
+    # Corners in display order (PNG row 0 = north): top-left, top-right, bottom-right, bottom-left.
+    corners = []
+    for x, y in ((0, H - 1), (W - 1, H - 1), (W - 1, 0), (0, 0)):
+        corners.append(list(lon(-(x - cx) * s, (y - cy) * s)))
+    return {
+        "ctype": ["RA---TAN", "DEC--TAN"], "crval": [req.ra, req.dec],
+        "crpix": [cx + 1, cy + 1], "cdelt": [s, s], "pc": [[-1.0, 0.0], [0.0, 1.0]],
+        "naxis": [W, H],
+        "orientation": "WCS for row 0 = south (FITS). The PNG is flipped: PNG row 0 = north, east is left.",
+        "corners_display_order": corners,
+    }
+
+
+def tan_inverse_deg(xi_deg: float, eta_deg: float, ra0: float, dec0: float) -> tuple[float, float]:
+    xi, eta = math.radians(xi_deg), math.radians(eta_deg)
+    r0, d0 = math.radians(ra0), math.radians(dec0)
+    rho = math.hypot(xi, eta)
+    c = math.atan(rho)
+    dec = math.asin(math.cos(c) * math.sin(d0) + (eta * math.sin(c) * math.cos(d0) / rho if rho else 0))
+    ra = r0 + math.atan2(xi * math.sin(c), rho * math.cos(d0) * math.cos(c) - eta * math.sin(d0) * math.sin(c))
+    return math.degrees(ra) % 360, math.degrees(dec)
+
+
+# --- data selection --------------------------------------------------------
+
+def local_cells(man: Manifest, req: BoxRequest) -> dict[str, list]:
+    """Local skycell _coadd files that overlap the box, per filter."""
+    w = ["f.suffix='coadd'", "f.status='done'", "d.category='skycell'"]
+    p: list = []
+    w.append(f"upper(d.optical_element) IN ({','.join('?' * len(req.filters))})")
+    p += list(req.filters)
+    if req.program is not None:
+        w.append("d.program=?")
+        p.append(req.program)
+    # Coarse prefilter on the dataset centre (a skycell is 4.6' on a side).
+    rad = math.hypot(req.width_arcmin, req.height_arcmin) / 2 / 60 + 0.1
+    w.append("d.dec BETWEEN ? AND ?")
+    p += [req.dec - rad, req.dec + rad]
+    rows = man.db.execute(
+        "SELECT f.local_path, f.dataset, d.optical_element, d.skycell, d.s_region, d.program, d.ra, d.dec, "
+        "d.exposure_time FROM files f JOIN datasets d ON d.name=f.dataset WHERE " + " AND ".join(w), p).fetchall()
+    # One dataset per (skycell, filter): several programs and visits cover the same
+    # skycell (the LMC calibration field has thousands). Keep the deepest one.
+    best: dict[tuple, dict] = {}
+    for r in rows:
+        poly = parse_s_region(r["s_region"])
+        if poly is None or not overlaps_box(poly, req):
+            continue
+        k = (r["skycell"], r["optical_element"].upper())
+        if k not in best or (r["exposure_time"] or 0) > (best[k]["exposure_time"] or 0):
+            best[k] = dict(r)
+    out: dict[str, list] = {f: [] for f in req.filters}
+    for (_, f), r in best.items():
+        out[f].append(r)
+    return out
+
+
+def fetch_missing(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress, max_files: int = MAX_FETCH_FILES,
+                  max_gb: float = MAX_FETCH_GB) -> dict:
+    """Search MAST around the box; register and download the overlapping _coadd files."""
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+
+    from . import mast
+    from .fetch import fetch
+
+    radius = math.hypot(req.width_arcmin, req.height_arcmin) / 2 + 4.0  # + skycell half-diagonal
+    prog.set("mast_search", f"radius {radius:.1f} arcmin")
+    m = mast._missions()
+    crit = {"dataset_category": "skycell"}
+    if req.program is not None:
+        crit["program"] = str(req.program)
+    t = m.query_region(SkyCoord(req.ra * u.deg, req.dec * u.deg), radius=radius * u.arcmin, limit=5000, **crit)
+    if len(t) == 0:
+        return {"mast_datasets": 0}
+    t = t[[str(f).upper() in req.filters for f in t["optical_element"]]]
+    keep = [i for i, r in enumerate(t) if (pg := parse_s_region(str(r["s_region"]))) is not None
+            and overlaps_box(pg, req)]
+    t = t[keep]
+    if len(t) == 0:
+        return {"mast_datasets": 0}
+    # One dataset per (skycell, filter): the deepest (largest exposure_time).
+    best: dict[tuple, int] = {}
+    for i, r in enumerate(t):
+        sky = mast.dataset_row(r)["skycell"]
+        k = (sky, str(r["optical_element"]).upper())
+        et = float(r["exposure_time"]) if "exposure_time" in t.colnames and r["exposure_time"] else 0.0
+        if k not in best or et > best[k][1]:
+            best[k] = (i, et)
+    n_all = len(t)
+    t = t[sorted(i for i, _ in best.values())]
+    prog.set("mast_register", f"{len(t)} skycell datasets ({n_all} before one-per-skycell)")
+    mast.register(man, t, suffixes={"skycell": ("coadd",)})
+    names = [str(n) for n in t["fileSetName"]]
+    q = ",".join("?" * len(names))
+    where = f"f.status!='done' AND f.suffix='coadd' AND f.dataset IN ({q})"
+    todo = man.files(where, names)
+    gb = sum(r["size"] or 0 for r in todo) / 1e9
+    if len(todo) > max_files or gb > max_gb:
+        raise ValueError(f"this box needs {len(todo)} new coadds ({gb:.1f} GB) from MAST; the limit per "
+                         f"request is {max_files} files and {max_gb:.0f} GB. Use a smaller box, or "
+                         f"fetch=false to render only local data.")
+    prog.set("download", f"{len(todo)} coadds, {gb:.1f} GB")
+    res = fetch(cfg, man, where, names)
+    return {"mast_datasets": len(t), "mast_datasets_before_dedup": n_all, "download": res, "download_gb": round(gb, 2)}
+
+
+def binning_for(scale_arcsec: float) -> int:
+    return max(1, min(32, int(round(scale_arcsec / L3_SCALE_ARCSEC))))
+
+
+def cell_wcs(meta: dict, path: str, cache_json: Path | None = None) -> dict:
+    """Add the TAN parameters to a cache entry that lacks them, and store them."""
+    if "pixel_scale_ref" in meta:
+        return meta
+    import roman_datamodels as rdm
+
+    from .gpu_imaging import _wcs_meta, atomic_write
+
+    with rdm.open(path) as mdl:
+        meta = {**meta, **_wcs_meta(mdl.meta.wcsinfo)}
+    if cache_json is not None and cache_json.exists():
+        stored = json.loads(cache_json.read_text())
+        stored.update({k: meta[k] for k in ("ra_ref", "dec_ref", "pixel_scale_ref", "rotation_matrix")})
+        atomic_write(cache_json, lambda fh: fh.write(json.dumps(stored).encode()))
+    return meta
+
+
+def box_in_cell(req: BoxRequest, crval: list, crpix0: list, cdelt_deg: float, pc: list,
+                shape: tuple[int, int], margin: int = 4) -> tuple[int, int, int, int] | None:
+    """Pixel bounds (x0, x1, y0, y1) of the output box inside one cell, or None."""
+    hw, hh = req.width_arcmin / 120, req.height_arcmin / 120  # half sides, deg
+    t = np.linspace(-1, 1, 33)
+    xi = np.concatenate([t * hw, np.full(33, hw), t * hw, np.full(33, -hw)])
+    eta = np.concatenate([np.full(33, -hh), t * hh, np.full(33, hh), t * hh])
+    pts = [tan_inverse_deg(a, b, req.ra, req.dec) for a, b in zip(xi, eta)]
+    ra = np.array([p[0] for p in pts])
+    dec = np.array([p[1] for p in pts])
+    cxi, ceta = tan_project(ra, dec, crval[0], crval[1])  # arcmin
+    if not np.all(np.isfinite(cxi)):
+        return None
+    pinv = np.linalg.inv(np.array(pc, float))
+    d = cdelt_deg * 60
+    u = pinv[0, 0] * cxi / d + pinv[0, 1] * ceta / d + crpix0[0]
+    v = pinv[1, 0] * cxi / d + pinv[1, 1] * ceta / d + crpix0[1]
+    h, w = shape
+    x0, x1 = max(0, int(np.floor(u.min())) - margin), min(w, int(np.ceil(u.max())) + margin + 1)
+    y0, y1 = max(0, int(np.floor(v.min())) - margin), min(h, int(np.ceil(v.max())) + margin + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, x1, y0, y1
+
+
+def prepare_cells(cfg: Config, cells: dict[str, list], b: int, prog: Progress,
+                  req: BoxRequest) -> tuple[dict, list]:
+    """Bin the cells (cached) and build the spec entries for the daemon."""
+    import os
+    import tempfile
+
+    from .gpu_imaging import _load_bin
+    from .pool import run_pool
+
+    tmp = Path(tempfile.mkdtemp(prefix="skybox-", dir=cfg.root / "tmp"))
+    jobs = []
+    for filt, rows in cells.items():
+        for r in rows:
+            key = f"{filt}__{r['skycell']}"
+            jobs.append((key, (r["local_path"], b, str(tmp / f"{key}.npy"), str(cfg.root / "cache" / f"binned{b}"))))
+    prog.set("bin", f"{len(jobs)} skycells at binning {b}")
+    arrays, spec_cells = {}, []
+    metas = {}
+    for key, meta, err in run_pool(_load_bin, jobs, min(32, max(1, len(jobs))), maxtasksperchild=16):
+        if err:
+            raise RuntimeError(f"{key}: {err.splitlines()[0]}")
+        metas[key] = meta
+    paths = {k: a[0] for k, a in jobs}
+    cache_dir = cfg.root / "cache" / f"binned{b}"
+    i = 0
+    for key, meta in sorted(metas.items()):
+        meta = cell_wcs(meta, paths[key], cache_dir / (Path(paths[key]).name.rsplit(".", 1)[0] + ".json"))
+        filt, name = key.split("__")
+        full = np.load(tmp / f"{key}.npy", mmap_mode="r")
+        # Binned pixel j has its centre at full-resolution b*j + (b-1)/2; x_ref is 0-based.
+        crpix0 = [(meta["x_ref"] - (b - 1) / 2) / b, (meta["y_ref"] - (b - 1) / 2) / b]
+        cdelt = meta["pixel_scale_ref"] * b
+        bounds = box_in_cell(req, [meta["ra_ref"], meta["dec_ref"]], crpix0, cdelt, meta["rotation_matrix"],
+                             full.shape)
+        if bounds is not None:
+            x0, x1, y0, y1 = bounds
+            h, w = full.shape
+            tr = TRIM_PX / b
+            arrays[f"cell_{i}"] = np.ascontiguousarray(full[y0:y1, x0:x1])
+            spec_cells.append({
+                "i": i, "filter": filt, "name": name, "crval": [meta["ra_ref"], meta["dec_ref"]],
+                "crpix0": [crpix0[0] - x0, crpix0[1] - y0], "cdelt": cdelt, "pc": meta["rotation_matrix"],
+                # Core of the uncropped cell, in the cropped pixel frame: [xmin, xmax, ymin, ymax].
+                "core": [tr - x0, w - 1 - tr - x0, tr - y0, h - 1 - tr - y0],
+            })
+            i += 1
+        del full
+        os.unlink(tmp / f"{key}.npy")
+    tmp.rmdir()
+    return arrays, spec_cells
+
+
+# --- the render call ---------------------------------------------------------
+
+def request_key(req: BoxRequest, cells: dict[str, list]) -> str:
+    files = sorted((r["local_path"], Path(r["local_path"]).stat().st_mtime) for rows in cells.values() for r in rows)
+    h = hashlib.sha1(json.dumps([asdict(req), files], sort_keys=True, default=str).encode()).hexdigest()
+    return h[:16]
+
+
+def daemon_health(timeout: float = 3.0) -> dict:
+    try:
+        return requests.get(f"{DAEMON_URL}/health", timeout=timeout).json()
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)}
+
+
+def split_filters(filters) -> tuple[tuple, tuple]:
+    """(Roman filters, JWST filters) by name."""
+    from .profile_core import JWST_FILTER_WL
+
+    return (tuple(f for f in filters if f not in JWST_FILTER_WL), tuple(f for f in filters if f in JWST_FILTER_WL))
+
+
+def plan_box(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress, max_fetch_files: int = MAX_FETCH_FILES,
+             max_fetch_gb: float = MAX_FETCH_GB) -> dict:
+    """Data selection for a normalised request (and the downloads, if fetch): no pixel work.
+
+    Returns {"req", "key", "roman": {...} | None, "jwst": selection | None, "empty": reason | None}.
+    For JWST with automatic filters, req.filters is set here.
+    """
+    from dataclasses import replace
+
+    from .profile_core import resolve
+
+    roman_f, jwst_f = split_filters(req.filters)
+    use_roman = req.telescope == "roman" or (req.telescope == "mix" and roman_f)
+    use_jwst = req.telescope == "jwst" or (req.telescope == "mix" and jwst_f)
+    out: dict = {"roman": None, "jwst": None, "empty": None}
+    reasons = []
+    if use_roman:
+        sub = replace(req, filters=roman_f)
+        prog.set("select")
+        cells = local_cells(man, sub)
+        fetched = None
+        if req.fetch and any(not v for v in cells.values()):
+            fetched = fetch_missing(cfg, man, sub, prog, max_fetch_files, max_fetch_gb)
+            cells = local_cells(man, sub)
+        n_cells = sum(len(v) for v in cells.values())
+        if n_cells > MAX_CELLS:
+            raise ValueError(f"{n_cells} skycells; the limit is {MAX_CELLS}. Use a smaller box or a coarser scale.")
+        if n_cells:
+            out["roman"] = {"sub": sub, "cells": cells, "fetch": fetched}
+        else:
+            reasons.append("no Roman L3 skycell overlaps this box")
+            out["roman_fetch"] = fetched
+    if use_jwst:
+        from . import jwst
+
+        sub = replace(req, filters=jwst_f if req.telescope == "mix" else req.filters)
+        sel = jwst.select(cfg, man, sub, prog, max_gb=max_fetch_gb)
+        if sel["filters"] and any(sel["plans"].get(f) for f in sel["filters"]):
+            out["jwst"] = sel
+            if req.telescope == "jwst" and not req.filters:
+                req.filters = tuple(sel["filters"])
+                if req.profile is not None:
+                    req.profile = resolve(req.profile, list(req.filters))
+        else:
+            reasons.append("no public JWST L3 image overlaps this box" if req.fetch else
+                           "no local JWST data for this box (fetch=false)")
+            out["jwst_info"] = sel["info"]
+    if out["roman"] is None and out["jwst"] is None:
+        out["empty"] = "; ".join(reasons) or "no data"
+    out["req"] = req
+    if out["empty"] is None:
+        from . import jwst
+
+        files = sorted((r["local_path"], Path(r["local_path"]).stat().st_mtime)
+                       for rows in (out["roman"] or {}).get("cells", {}).values() for r in rows)
+        used = sorted((f, it["row"]["filename"], it["b"], list(it["bounds"]))
+                      for f, v in (out["jwst"] or {}).get("plans", {}).items() for it in v)
+        out["key"] = hashlib.sha1(json.dumps([asdict(req), files, used, jwst.CUTOUT_VERSION], sort_keys=True,
+                                             default=str).encode()).hexdigest()[:16]
+    return out
+
+
+def load_box(cfg: Config, man: Manifest, plan: dict, prog: Progress, pedestals: dict | None = None
+             ) -> tuple[dict, list, dict]:
+    """Pixel data of a plan: (daemon arrays, spec cells, result fields)."""
+    arrays, spec_cells = {}, []
+    extra: dict = {"cells": {}, "binning": {}, "programs": {}}
+
+    def add(arrs: dict, cells: list) -> None:
+        for c in cells:
+            j = len(spec_cells)
+            arrays[f"cell_{j}"] = arrs[f"cell_{c['i']}"]
+            spec_cells.append({**c, "i": j})
+
+    if plan["roman"]:
+        rp = plan["roman"]
+        b = binning_for(plan["req"].scale_arcsec)
+        arrs, cells = prepare_cells(cfg, rp["cells"], b, prog, rp["sub"])
+        add(arrs, cells)
+        extra["binning"]["roman"] = b
+        extra["cells"].update({f: sorted(c["skycell"] for c in v) for f, v in rp["cells"].items()})
+        extra["programs"]["roman"] = sorted({int(c["program"]) for v in rp["cells"].values() for c in v})
+        extra["fetch"] = rp["fetch"]
+    if plan["jwst"]:
+        from . import jwst
+
+        sel = plan["jwst"]
+        arrs, cells, reads = jwst.load(cfg, man, sel, prog, pedestals=pedestals)
+        add(arrs, cells)
+        rows = [it["row"] for v in sel["plans"].values() for it in v]
+        extra["binning"]["jwst"] = {fn: r["binning"] for fn, r in reads.items()}
+        extra["cells"].update({f: [it["row"]["obs_id"] for it in v] for f, v in sel["plans"].items()})
+        extra["programs"]["jwst"] = sorted({int(r["proposal_id"]) for r in rows if r["proposal_id"] is not None})
+        extra["jwst"] = {**sel["info"], "reads": reads}
+    # The Roman-only result keeps its old field types (binning: int, programs: list).
+    tel = plan["req"].telescope
+    if tel in ("roman", "jwst"):
+        extra["binning"] = extra["binning"].get(tel)
+        extra["programs"] = extra["programs"].get(tel, [])
+    return arrays, spec_cells, extra
+
+
+def render_box(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress | None = None) -> dict:
+    prog = prog or Progress()
+    req = req.normalised()
+    t0 = time.time()
+    plan = plan_box(cfg, man, req, prog)
+    req = plan["req"]
+    if plan["empty"]:
+        prog.set("empty", plan["empty"])
+        return {"status": "empty", "reason": plan["empty"], "request": asdict(req),
+                "fetch": plan.get("roman_fetch"), "jwst": plan.get("jwst_info")}
+    stored = _stored(cfg, plan["key"], prog)
+    if stored:
+        return stored
+    t_sel = time.time() - t0
+    arrays, spec_cells, extra = load_box(cfg, man, plan, prog)
+    t_bin = time.time() - t0 - t_sel
+    units = {"roman": "MJy/sr, sky-matched between skycells, small holes filled",
+             "jwst": "MJy/sr (JWST i2d), sky-matched between products, small holes filled",
+             "mix": "MJy/sr (Roman L3 and JWST i2d), sky-matched, small holes filled"}[req.telescope]
+    return _render_and_store(cfg, req, plan["key"], arrays, spec_cells, extra, t0, t_sel, t_bin, prog, units)
+
+
+def daemon_render(spec: dict, arrays: dict, timeout: float = 900) -> tuple[np.lib.npyio.NpzFile, dict]:
+    """POST one render to the GPU daemon; returns (npz result, info)."""
+    buf = io.BytesIO()
+    np.savez(buf, spec=np.frombuffer(json.dumps(spec).encode(), np.uint8), **arrays)
+    r = requests.post(f"{DAEMON_URL}/render", data=buf.getvalue(), timeout=timeout,
+                      headers={"Content-Type": "application/octet-stream"})
+    if r.status_code != 200:
+        raise RuntimeError(f"GPU daemon {r.status_code}: {r.text[:2000]}")
+    res = np.load(io.BytesIO(r.content))
+    return res, json.loads(bytes(res["info"]).decode())
+
+
+def _stored(cfg: Config, key: str, prog: Progress) -> dict | None:
+    out_dir = cfg.products_dir / "skybox"
+    png, js = out_dir / f"{key}.png", out_dir / f"{key}.json"
+    if png.exists() and js.exists():
+        info = json.loads(js.read_text())
+        info["cached"] = True
+        prog.set("done", "stored result")
+        return info
+    return None
+
+
+def _render_and_store(cfg: Config, req: BoxRequest, key: str, arrays: dict, spec_cells: list, extra: dict,
+                      t0: float, t_sel: float, t_bin: float, prog: Progress, units: str) -> dict:
+    out_dir = cfg.products_dir / "skybox"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png, js = out_dir / f"{key}.png", out_dir / f"{key}.json"
+    W, H = req.size_px
+    spec = {"out": {"ra": req.ra, "dec": req.dec, "width": W, "height": H, "scale": req.scale_arcsec / 3600},
+            "filters": list(req.filters), "cells": spec_cells, "balance": req.balance,
+            "black_sigma": req.black_sigma, "q": req.q, "stretch_sigma": req.stretch_sigma, "match": req.match,
+            "profile": req.profile, "return_display_bands": req.bands, "interp": req.interp,
+            # Exact pixel inspection: with nearest, do not fill holes (no invented values).
+            "fill_holes": req.interp != "nearest"}
+    buf = io.BytesIO()
+    np.savez(buf, spec=np.frombuffer(json.dumps(spec).encode(), np.uint8), **arrays)
+    body = buf.getvalue()
+    prog.set("gpu", f"{len(spec_cells)} cells, {len(body) / 1e6:.0f} MB to big-dumb")
+    t1 = time.time()
+    r = requests.post(f"{DAEMON_URL}/render", data=body, timeout=600,
+                      headers={"Content-Type": "application/octet-stream"})
+    if r.status_code != 200:
+        raise RuntimeError(f"GPU daemon {r.status_code}: {r.text[:2000]}")
+    t_gpu = time.time() - t1
+    res = np.load(io.BytesIO(r.content))
+    png.write_bytes(bytes(res["png"]))
+    gpu_info = json.loads(bytes(res["info"]).decode())
+    bands_info = None
+    if "display_bands" in res.files:
+        arr = res["display_bands"]
+        bpath = out_dir / f"{key}_bands.bin"
+        bpath.write_bytes(arr.astype("<f2").tobytes())
+        bands_info = {"file": bpath.name, "dtype": "float16", "byte_order": "little",
+                      "shape": list(arr.shape), "filters": list(req.filters),
+                      "layout": "band-major; row 0 = north; column 0 = east (left); NaN = no data",
+                      "units": units + (", PSF-matched" if req.profile and req.profile.get("psf_match") else ""),
+                      "stats": gpu_info.get("display_stats")}
+    info = {"status": "done", "key": key, "png": png.name, "telescope": req.telescope, "request": asdict(req),
+            "wcs": output_wcs(req), **extra, "gpu": gpu_info, "bands": bands_info, "profile": req.profile,
+            "timing": {"select_s": round(t_sel, 2), "bin_s": round(t_bin, 2), "upload_mb": round(len(body) / 1e6, 1),
+                       "gpu_roundtrip_s": round(t_gpu, 2), "total_s": round(time.time() - t0, 2)},
+            "cached": False}
+    js.write_text(json.dumps(info, indent=2, default=str))
+    prog.set("done", f"{info['timing']['total_s']} s")
+    return info

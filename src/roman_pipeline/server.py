@@ -1,0 +1,564 @@
+"""Skybox HTTP API on the C240 (port 8770).
+
+Endpoints:
+  GET  /health                     API state and GPU daemon state
+  GET  /coverage?ra&dec&w&h        local skycells in a box, per filter (no download)
+  POST /skybox   (JSON BoxRequest) start a render; answers at once
+       -> {"status": "done", ...result} for a stored result, else {"job": id, "status": "queued"}
+  GET  /skybox?ra&dec&w&h&scale&filters&program&wait
+       same as POST; with wait=<s> it waits up to s seconds for the result
+  GET  /skybox.png?...             waits (up to 300 s) and returns the PNG itself
+  GET  /jobs/{id}                  job state: queued, select, mast_search, download, bin, gpu, done, error
+  GET  /files/{name}               a stored result (.png or .json)
+
+Box parameters: ra, dec (deg, centre); w, h (arcmin, default 10); scale
+(arcsec/px, default 0.11; native L3 is 0.055); filters (comma list, 1 or 3,
+default F213,F158,F062); program (optional); balance (flux|noise);
+black_sigma; fetch (download missing skycells from MAST, default true).
+
+Run: uvicorn roman_pipeline.server:app --host 0.0.0.0 --port 8770
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import logging
+from pathlib import Path
+import threading
+import time
+import traceback
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+
+from .config import load_config
+from .manifest import Manifest
+from .skybox import BoxRequest, Progress, daemon_health, local_cells, render_box
+
+log = logging.getLogger("roman_pipeline.server")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+CFG = load_config()
+app = FastAPI(title="Roman skybox API", version="0.1")
+# The sky-map app runs on WORK hosts (Vite dev 5174, preview 4174) or on localhost.
+# /renderable can be several MB of JSON. Images and exports (GB) are sent as they are.
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES  # noqa: E402
+
+app.add_middleware(GZipMiddleware, minimum_size=4096,
+                   exclude_content_types=(*DEFAULT_EXCLUDED_CONTENT_TYPES, "image/png", "image/tiff", "image/webp",
+                                          "application/fits", "application/octet-stream"))
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.30\.0\.\d{1,3})(:\d+)?$",
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["*"],
+)
+
+JOBS: dict[str, dict] = {}
+POOL = ThreadPoolExecutor(max_workers=2)   # renders in parallel; the GPU daemon serialises the GPU part
+_LOCAL = threading.local()
+
+
+def _man() -> Manifest:
+    # sqlite connections must stay in their thread.
+    if not hasattr(_LOCAL, "man"):
+        _LOCAL.man = Manifest(CFG.manifest_path)
+    return _LOCAL.man
+
+
+def _req(ra: float, dec: float, w: float, h: float, scale: float, filters: str | None, program: int | None,
+         balance: str, black_sigma: float, fetch: bool, profile: str | None = None,
+         profile_json: str | None = None, bands: bool = False, interp: str = "bilinear",
+         telescope: str = "roman") -> BoxRequest:
+    try:
+        prof = json.loads(profile_json) if profile_json else profile
+        fl = tuple(f.strip() for f in filters.split(",") if f.strip()) if filters else None
+        return BoxRequest(ra=ra, dec=dec, width_arcmin=w, height_arcmin=h, scale_arcsec=scale, filters=fl,
+                          program=program, balance=balance, black_sigma=black_sigma, fetch=fetch,
+                          profile=prof, bands=bands, interp=interp, telescope=telescope).normalised()
+    except (ValueError, TypeError, json.JSONDecodeError) as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _run(job_id: str, req: BoxRequest) -> None:
+    job = JOBS[job_id]
+    job["status"] = "running"
+    prog: Progress = job["progress"]
+    try:
+        job["result"] = render_box(CFG, _man(), req, prog)
+        job["status"] = job["result"].get("status", "done")
+        if prog.stage != job["status"]:  # the stage always ends equal to the final status
+            prog.set(job["status"])
+    except Exception as e:  # noqa: BLE001
+        job["status"] = "error"
+        job["error"] = str(e)
+        job["trace"] = traceback.format_exc()[-2000:]
+        prog.set("error", str(e)[:200])
+    job["finished"] = time.time()
+
+
+def _start(req: BoxRequest) -> dict:
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {"id": job_id, "status": "queued", "request": asdict(req), "progress": Progress(),
+                    "created": time.time()}
+    POOL.submit(_run, job_id, req)
+    return _job_view(job_id)
+
+
+def _job_view(job_id: str) -> dict:
+    j = JOBS.get(job_id)
+    if j is None:
+        raise HTTPException(404, "unknown job")
+    p: Progress = j["progress"]
+    v = {"job": job_id, "status": j["status"], "stage": p.stage, "detail": p.detail,
+         "elapsed_s": round(time.time() - j["created"], 1), "request": j["request"]}
+    if "result" in j:
+        v["result"] = j["result"]
+        if j["result"].get("png"):
+            v["png_url"] = f"/files/{j['result']['png']}"
+        if j["result"].get("bands"):
+            v["bands_url"] = f"/files/{j['result']['bands']['file']}"
+    if "error" in j:
+        v["error"] = j["error"]
+    return v
+
+
+def _wait(job_id: str, timeout: float) -> dict:
+    end = time.time() + timeout
+    while time.time() < end and JOBS[job_id]["status"] in ("queued", "running"):
+        time.sleep(0.25)
+    return _job_view(job_id)
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "root": str(CFG.root), "jobs": len(JOBS), "gpu_daemon": daemon_health()}
+
+
+@app.get("/coverage")
+def coverage(ra: float, dec: float, w: float = 10.0, h: float = 10.0, filters: str = "F213,F158,F062",
+             program: int | None = None):
+    req = _req(ra, dec, w, h, 0.11, filters, program, "flux", 1.0, False)
+    cells = local_cells(_man(), req)
+    return {"request": asdict(req), "local_skycells": {f: sorted(c["skycell"] for c in v) for f, v in cells.items()}}
+
+
+@app.get("/jwst/coverage")
+def jwst_coverage(ra: float, dec: float, w: float = 10.0, h: float = 10.0, program: int | None = None,
+                  search: bool = True):
+    """Public JWST L3 images (i2d) that overlap a box, per filter, and the automatic filter choice.
+
+    search=true runs the MAST search first (about 16 s; a search circle is reused for 7 days)."""
+    from . import jwst
+
+    req = _req(ra, dec, w, h, 0.11, None, program, "flux", 1.0, False, telescope="jwst")
+    man = _man()
+    q = jwst.query(man, req.ra, req.dec, max(3.0, math.hypot(w, h) / 2 + 1.0)) if search else None
+    c = jwst.candidates(man, req)
+    out, cover = {}, {}
+    for f, rows in sorted(c["by_filter"].items()):
+        chosen, cover[f] = jwst.choose_products(req, rows)
+        out[f] = {"coverage": round(cover[f], 3), "products": [
+            {"filename": r["filename"], "obs_id": r["obs_id"], "program": r["proposal_id"],
+             "instrument": r["instrument"], "target": r["target"], "t_exptime": r["t_exptime"],
+             "size": r["size"], "local": bool(r["local_path"]), "chosen": any(r is x for x in chosen)}
+            for r in sorted(rows, key=lambda r: -(r["t_exptime"] or 0))]}
+    return {"request": {"ra": req.ra, "dec": req.dec, "w": w, "h": h, "program": program}, "search": q,
+            "filters": out, "auto_filters": list(jwst.auto_filters(cover)),
+            "exclusive_access_products": c["exclusive_access"]}
+
+
+@app.post("/skybox")
+def skybox_post(body: dict):
+    try:
+        req = BoxRequest(**{k: (tuple(v) if k == "filters" and v is not None and not isinstance(v, str) else v)
+                            for k, v in body.items()}).normalised()
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e)) from e
+    return _start(req)
+
+
+_RENDERABLE_CACHE: dict = {}   # (filters, cone, mast) -> (version, json bytes, gzip bytes)
+_RENDERABLE_LOCK = threading.Lock()
+
+
+def _data_version(man: Manifest) -> str:
+    """Fingerprint of everything /renderable reads (milliseconds)."""
+    q = man.db.execute
+    parts = [
+        q("SELECT count(*), max(fetched_at) FROM files WHERE suffix='coadd' AND status='done'").fetchone(),
+        q("SELECT count(*) FROM datasets WHERE category='skycell'").fetchone(),
+        q("SELECT count(*), max(refreshed_at) FROM inventory_runs").fetchone(),
+    ]
+    try:
+        parts.append(q("SELECT value FROM objects_meta WHERE key='associated_at'").fetchone())
+    except Exception:  # noqa: BLE001 - objects not built yet
+        parts.append(None)
+    return json.dumps([tuple(p) if p else None for p in parts])
+
+
+def _renderable_bytes(fl: list[str] | None, cone, mast: bool) -> tuple[bytes, bytes]:
+    import gzip
+
+    from .renderable import renderable
+
+    man = _man()
+    key = (tuple(fl) if fl else None, cone, mast)
+    ver = _data_version(man)
+    hit = _RENDERABLE_CACHE.get(key)
+    if hit and hit[0] == ver:
+        return hit[1], hit[2]
+    with _RENDERABLE_LOCK:  # one computation per key and version
+        hit = _RENDERABLE_CACHE.get(key)
+        if hit and hit[0] == ver:
+            return hit[1], hit[2]
+        body = json.dumps(renderable(man, fl, cone, include_mast=mast), separators=(",", ":")).encode()
+        gz = gzip.compress(body, compresslevel=6)
+        if len(_RENDERABLE_CACHE) > 32:
+            _RENDERABLE_CACHE.clear()
+        _RENDERABLE_CACHE[key] = (ver, body, gz)
+        return body, gz
+
+
+@app.get("/renderable")
+def renderable_get(request: Request, filters: str | None = None, ra: float | None = None, dec: float | None = None,
+                   radius: float | None = Query(None, gt=0, le=180), mast: bool = True):
+    """L3 skycells per (program, skycell) with a status per filter: local | registered | mast.
+    With filters=F213,F158,F062 each entry also has ready (all local) and renderable (all known).
+    ra, dec, radius (deg): only skycells with their centre in that cone.
+    The result is cached per parameter set until the manifest, inventory or object index change."""
+    fl = [f.strip().upper() for f in filters.split(",") if f.strip()] if filters else None
+    cone = (ra, dec, radius) if None not in (ra, dec, radius) else None
+    body, gz = _renderable_bytes(fl, cone, mast)
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(gz, media_type="application/json",
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return Response(body, media_type="application/json", headers={"Vary": "Accept-Encoding"})
+
+
+_TILE_SEM = threading.BoundedSemaphore(8)  # tile preparations on the C240 at the same time
+
+
+def _layers_available() -> list[dict]:
+    from . import tiles
+
+    have = {c["f"] for c in tiles._all_local_cells(_man())}
+    out = []
+    trip = [f for f in ("F213", "F158", "F062") if f in have]
+    if len(trip) == 3:
+        for p in ("core", "lens", "ratio"):
+            out.append({"layer": f"{p}__{'-'.join(trip)}", "profile": p, "filters": trip})
+        for p in ("lsb", "detection"):
+            out.append({"layer": f"{p}__{'-'.join(trip)}", "profile": p, "filters": trip})
+    for f in sorted(have):
+        out.append({"layer": f"lsb__{f}", "profile": "lsb", "filters": [f]})
+    return out
+
+
+@app.get("/hips")
+def hips_list(request: Request):
+    """Dynamic HiPS layers (rendered on demand from local data). Any preset profile with 1 or 3
+    filters works as <profile>__<F1>-<F2>-<F3>; this list gives the common ones."""
+    base = str(request.base_url).rstrip("/")
+    return {"layers": [{**d, "url": f"{base}/hips/{d['layer']}"} for d in _layers_available()]}
+
+
+@app.get("/hips/{layer}/properties", response_class=PlainTextResponse)
+def hips_properties(layer: str, request: Request):
+    from . import tiles
+
+    try:
+        tiles.parse_layer(layer)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    return tiles.properties(CFG, _man(), layer, str(request.base_url).rstrip("/"))
+
+
+@app.get("/hips/{layer}/Moc.fits")
+def hips_moc(layer: str):
+    from . import tiles
+    from .hips import _write_moc_fits
+
+    try:
+        _, filters = tiles.parse_layer(layer)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    cells = tiles.layer_cells(_man(), filters)
+    p = CFG.products_dir / "hipsdyn" / layer / tiles.epoch(cells) / "Moc.fits"
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        _write_moc_fits(p, tiles.coverage_moc(cells))
+    return FileResponse(p, media_type="application/fits")
+
+
+@app.get("/hips/{layer}/Norder{order}/Dir{d}/Npix{npix}.webp")
+def hips_tile(layer: str, order: int, d: int, npix: int):
+    from . import tiles
+
+    try:
+        _, filters = tiles.parse_layer(layer)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    man = _man()
+    cells = tiles.layer_cells(man, filters)
+    p = tiles.tile_file(CFG, layer, tiles.epoch(cells), order, npix)
+    empty = p.with_suffix(".empty")
+    if p.exists():
+        return FileResponse(p, media_type="image/webp", headers={"Cache-Control": "max-age=3600"})
+    if empty.exists():
+        raise HTTPException(404, "no data")
+    if not p.exists():
+        webp, info = tiles.render_tile(CFG, man, layer, order, npix, sem=_TILE_SEM)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if webp is None:
+            empty.write_text(json.dumps(info))
+            raise HTTPException(404, info.get("reason", "no data"))
+        tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
+        tmp.write_bytes(webp)
+        tmp.replace(p)
+    return FileResponse(p, media_type="image/webp", headers={"Cache-Control": "max-age=3600"})
+
+
+def _warm_fields() -> None:
+    """Background: field values for every listed layer and region, at start and when the
+    local data change (new epoch). The work runs in a separate low-priority process
+    (`nice -n 10 rp tiles --layer ...`), not in the API process: on 2026-12-09 a field
+    computation inside the API (a 32-process pool) blocked a restart for 90 s."""
+    import subprocess
+    import sys
+
+    from . import tiles
+
+    rp = str(Path(sys.executable).with_name("rp"))
+    time.sleep(10)
+    while True:
+        try:  # /renderable for the default filter set and for no filter, before the app asks
+            _renderable_bytes(["F213", "F158", "F062"], None, True)
+            _renderable_bytes(None, None, True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("renderable warm-up: %s", e)
+        try:
+            man = _man()
+            for d in _layers_available():
+                _, filters = tiles.parse_layer(d["layer"])
+                cells = tiles.layer_cells(man, filters)
+                ep = tiles.epoch(cells)
+                if all(tiles.field_ready(man, d["layer"], r, ep) for r in {c["region"] for c in cells}):
+                    continue
+                r = subprocess.run(["nice", "-n", "10", rp, "tiles", "--layer", d["layer"]],
+                                   capture_output=True, text=True, timeout=3600)
+                log.info("tile fields warmed for %s: rc=%s%s", d["layer"], r.returncode,
+                         f" ({(r.stderr.strip().splitlines() or [''])[-1][:300]})" if r.returncode else "")
+        except Exception as e:  # noqa: BLE001 - keep the warm-up alive
+            log.warning("tile field warm-up: %s", e)
+        time.sleep(120)
+
+
+threading.Thread(target=_warm_fields, name="tile-field-warmup", daemon=True).start()
+
+
+@app.get("/skycell/{name}/objects")
+def skycell_objects_get(name: str, limit: int = Query(50, ge=1, le=500)):
+    """Major catalogued objects in one skycell (OpenNGC, Bright Star Catalog, Harris), ranked."""
+    from .objects import skycell_objects
+
+    return {"skycell": name, "objects": skycell_objects(_man(), name, limit)}
+
+
+@app.get("/objects")
+def objects_get(ra: float, dec: float, radius: float = Query(0.5, gt=0, le=10), limit: int = Query(200, ge=1, le=2000)):
+    """Catalogued objects in a cone (deg), ranked, each with the skycells that contain it."""
+    from .objects import objects_in_cone
+
+    return {"ra": ra, "dec": dec, "radius": radius, "objects": objects_in_cone(_man(), ra, dec, radius, limit)}
+
+
+@app.get("/resolve")
+def resolve_get(name: str):
+    """Name lookup (NGC 1316, M 42, Fornax A, 47 Tuc, HR 1713, ...) -> objects with their skycells."""
+    from .objects import resolve
+
+    return {"query": name, "matches": resolve(_man(), name)}
+
+
+@app.get("/datasets")
+def datasets():
+    """STScI recommended commissioning datasets (A-R) with program IDs, and the inventory state per program."""
+    from .inventory import RECOMMENDED, RECOMMENDED_SOURCE
+
+    m = _man()
+    runs = {r[0]: {"skycell_datasets": r[1], "refreshed_at": r[2]} for r in
+            m.db.execute("SELECT program, n, refreshed_at FROM inventory_runs")}
+    return {"source": RECOMMENDED_SOURCE, "note": "Mosaics on the STScI pages are illustrations; MAST has the "
+            "L3 skycells. Spectroscopic data (GRISM, PRISM) have no L3 product.",
+            "datasets": [{**d, "inventory": {p: runs.get(p) for p in d["programs"]}} for d in RECOMMENDED]}
+
+
+@app.get("/profiles")
+def profiles(filters: str = "F213,F158,F062"):
+    """The preset profiles for these filters (weights resolved). Formulas: docs/profiles.md."""
+    from .profile_core import presets, psf_fwhm_arcsec
+
+    fl = [f.strip().upper() for f in filters.split(",") if f.strip()]
+    ps = presets(fl)
+    if len(fl) != 3:
+        ps = {k: v for k, v in ps.items() if v["mode"] != "rgb"}
+    return {"filters": fl, "presets": ps, "psf_fwhm_arcsec": {f: psf_fwhm_arcsec(f) for f in fl}}
+
+
+@app.get("/skybox")
+def skybox_get(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: float = 0.11,
+               filters: str | None = None, program: int | None = None, balance: str = "flux",
+               black_sigma: float = 1.0, fetch: bool = True, profile: str | None = None,
+               profile_json: str | None = None, bands: bool = False, interp: str = "bilinear",
+               telescope: str = "roman", wait: float = Query(0, ge=0, le=300)):
+    """Render a box. filters: Roman default F213,F158,F062; JWST default = automatic choice.
+    telescope=jwst gives the identical output grid as telescope=roman for the same box."""
+    v = _start(_req(ra, dec, w, h, scale, filters, program, balance, black_sigma, fetch, profile, profile_json,
+                    bands, interp, telescope))
+    return _wait(v["job"], wait) if wait else v
+
+
+@app.get("/skybox.png")
+def skybox_png(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: float = 0.11,
+               filters: str | None = None, program: int | None = None, balance: str = "flux",
+               black_sigma: float = 1.0, fetch: bool = True, profile: str | None = None,
+               profile_json: str | None = None, interp: str = "bilinear", telescope: str = "roman"):
+    v = _start(_req(ra, dec, w, h, scale, filters, program, balance, black_sigma, fetch, profile, profile_json,
+                    False, interp, telescope))
+    v = _wait(v["job"], 300)
+    res = v.get("result") or {}
+    if res.get("png"):
+        return FileResponse(CFG.products_dir / "skybox" / res["png"], media_type="image/png",
+                            headers={"X-Skybox-Key": res.get("key", "")})
+    if v["status"] == "empty":
+        raise HTTPException(404, res.get("reason", "no data"))
+    return JSONResponse(v, status_code=202 if v["status"] in ("queued", "running") else 500)
+
+
+@app.get("/jobs/{job_id}")
+def job(job_id: str, wait: float = Query(0, ge=0, le=300)):
+    return _wait(job_id, wait) if wait else _job_view(job_id)
+
+
+@app.get("/files/{name}")
+def files(name: str):
+    if "/" in name or not name.endswith((".png", ".json", ".bin")):
+        raise HTTPException(400, "bad name")
+    p = CFG.products_dir / "skybox" / name
+    if not p.exists():
+        raise HTTPException(404, "not found")
+    mt = {".png": "image/png", ".json": "application/json", ".bin": "application/octet-stream"}
+    return FileResponse(p, media_type=mt[p.suffix])
+
+
+# --- batches, exports, composites (batch.py, export.py) ----------------------------------
+
+_QUEUE = None
+_QUEUE_LOCK = threading.Lock()
+
+
+def _queue():
+    global _QUEUE
+    with _QUEUE_LOCK:
+        if _QUEUE is None:
+            from .batch import WorkQueue
+
+            _QUEUE = WorkQueue(CFG)
+        return _QUEUE
+
+
+threading.Thread(target=_queue, name="work-queue-start", daemon=True).start()
+
+
+def _work_view(wid: str, kind: str, wait: float) -> dict:
+    q = _queue()
+    try:
+        v = q.wait(wid, wait) if wait else q.view(wid)
+    except KeyError as e:
+        raise HTTPException(404, f"unknown {kind} {wid}") from e
+    if v["kind"] != kind:
+        raise HTTPException(404, f"{wid} is a {v['kind']}, not a {kind}")
+    return v
+
+
+@app.post("/batch")
+def batch_post(body: dict):
+    """Many skybox renders: {tiles:[{ra,dec,w,h,scale}] | skycells:[names], filters, profile, fetch,
+    interp, telescope, scale (skycells, default 0.055), label, budget_gb (default 100)}."""
+    try:
+        return _queue().submit_batch(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/batch/{wid}")
+def batch_get(wid: str, wait: float = Query(0, ge=0, le=300)):
+    return _work_view(wid, "batch", wait)
+
+
+@app.delete("/batch/{wid}")
+def batch_delete(wid: str):
+    _work_view(wid, "batch", 0)
+    return _queue().cancel(wid)
+
+
+@app.get("/batches")
+def batches(limit: int = Query(50, ge=1, le=500)):
+    return _queue().list("batch", limit)
+
+
+@app.post("/export")
+def export_post(body: dict):
+    """A stitched export: {ra, dec, w, h, scale | batch: id} plus telescope, filters, profile (default core),
+    fetch, interp, formats [tiff, png, fits], overlay {telescope, filters, profile, opacity}, label, budget_gb."""
+    try:
+        return _queue().submit_export(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/export/{wid}")
+def export_get(wid: str, wait: float = Query(0, ge=0, le=300)):
+    return _work_view(wid, "export", wait)
+
+
+@app.delete("/export/{wid}")
+def export_delete(wid: str):
+    _work_view(wid, "export", 0)
+    return _queue().cancel(wid)
+
+
+@app.get("/exports")
+def exports(limit: int = Query(50, ge=1, le=500)):
+    return _queue().list("export", limit)
+
+
+@app.get("/exports/{wid}/{name}")
+def export_file(wid: str, name: str):
+    if not wid.isalnum() or name not in ("image.tif", "image.png", "image.fits", "meta.json"):
+        raise HTTPException(400, "bad name")
+    p = CFG.products_dir / "exports" / wid / name
+    if not p.exists():
+        raise HTTPException(404, "not found")
+    mt = {".tif": "image/tiff", ".png": "image/png", ".fits": "application/fits", ".json": "application/json"}
+    return FileResponse(p, media_type=mt[p.suffix], filename=f"{wid}_{name}")
+
+
+@app.post("/composite")
+def composite(body: dict):
+    """Blend two skybox renders of the same grid: {base: key, top: key, opacity: 0.7, mode: "overlay"}."""
+    from .export import composite_skybox
+
+    try:
+        res = composite_skybox(CFG, str(body.get("base", "")), str(body.get("top", "")),
+                               float(body.get("opacity", 0.7)), str(body.get("mode", "overlay")))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {**res, "png_url": f"/files/{res['png']}"}

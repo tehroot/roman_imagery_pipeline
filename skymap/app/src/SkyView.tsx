@@ -1,0 +1,982 @@
+import A from 'aladin-lite'
+import { useEffect, useRef, useState, type MutableRefObject, type PointerEvent as RPointerEvent } from 'react'
+import { buildOutlines, hullRing, needRefresh, selectOutlines, sepDeg, type CoverState, type Outline } from './footprints'
+import { ellipseRing, objectsNear, typeText, type CatObject } from './objects'
+import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, type RenderJob, type SkyboxWcs } from './skybox'
+import type { Box, Region } from './batch'
+import type { Layers, RomanProduct, Selection, SkyData, ScheduleVisit } from './types'
+
+export const COLORS = {
+  roman: '#ffb347',
+  jwst: '#4fc8ff',
+  overlap: '#ff4fa3',
+  now: '#ffffff',
+  next: '#9be7ff',
+  past: '#5d7591',
+  imagery: '#ffe9a8',
+  render: '#7dffb0',
+  object: '#d7dcea',
+}
+
+/**
+ * Below this field of view (degrees), when a shown pipeline image is in the view, the coverage
+ * fills (MOCs) hide so they do not tint the image. Visit outlines always stay.
+ */
+export const CLEAN_FOV = 3
+
+/**
+ * A product's HiPS layer is active only when the product is in or near the view and the field of view is below
+ * this value (degrees). Above it, the outline and the marker show the product. Without this rule Aladin requests
+ * tiles of every shown product at every scale, and the tiles outside the coverage return 404.
+ */
+const IMAGERY_MAX_FOV = 30
+
+/** Catalogued objects in the view load and show at and below this field of view (degrees). */
+const OBJ_MAX_FOV = 3
+
+/** Dynamic Roman tiles show below this field of view (degrees); their coarsest order is 4 (3.7 deg tiles). */
+const DYN_MAX_FOV = 10
+
+/** Skycell outlines show at and below this field of view (degrees); above it, one marker per field. */
+const CELL_MAX_FOV = 15
+
+/** Smallest field of view (degrees): 10 arcsec, about 6 screen pixels per 0.055 arcsec coadd pixel on 1200 px. */
+const MIN_FOV = 10 / 3600
+
+export { sepDeg } from './footprints'
+
+/** Aladin image-layer name of one pipeline product. */
+const layerName = (p: RomanProduct) => `roman:${p.id}`
+
+/** Product directory URL. The index gives a path relative to the HiPS root. */
+export function productUrl(base: string, p: RomanProduct): string {
+  const u = new URL(p.path.replace(/\/?$/, ''), new URL(base, window.location.href))
+  return u.toString()
+}
+
+/** Field of view (degrees) above which the detailed polygons hide; the WebGL MOC layers stay. */
+const POLY_MAX_FOV = 25
+
+/** Wide-field base sky. Mellinger: an all-sky optical photo mosaic, about 26 arcsec per pixel. */
+export const WIDE_SURVEY = 'P/Mellinger/color'
+
+/**
+ * Direct HiPS URLs of the surveys (from the CDS MocServer records, 2026-12-09). With a bare ID such as
+ * 'P/DSS2/color', Aladin first asks a MocServer mirror for the URL; one of its two mirrors
+ * (alaskybis.cds.unistra.fr) does not answer from this network, and then the survey does not load
+ * ("does not refer to a found CDS ID", NetworkError). A direct URL needs no lookup.
+ */
+const SURVEY_HIPS: Record<string, { url: string; name: string; maxOrder: number; cooFrame: 'ICRS' | 'galactic' }> = {
+  'P/Mellinger/color': { url: 'https://alasky.cds.unistra.fr/MellingerRGB', name: 'Mellinger color', maxOrder: 4, cooFrame: 'galactic' },
+  'P/DSS2/color': { url: 'https://alasky.cds.unistra.fr/DSS/DSSColor', name: 'DSS2 color', maxOrder: 9, cooFrame: 'ICRS' },
+  'P/2MASS/color': { url: 'https://alasky.cds.unistra.fr/2MASS/Color', name: '2MASS color', maxOrder: 9, cooFrame: 'ICRS' },
+  'P/PanSTARRS/DR1/color-z-zg-g': { url: 'https://alasky.cds.unistra.fr/Pan-STARRS/DR1/color-z-zg-g', name: 'Pan-STARRS DR1 color', maxOrder: 11, cooFrame: 'ICRS' },
+  'P/allWISE/color': { url: 'https://alasky.cds.unistra.fr/AllWISE/RGB-W4-W2-W1', name: 'AllWISE color', maxOrder: 8, cooFrame: 'ICRS' },
+}
+
+/** An Aladin image layer for a survey ID; unknown IDs fall back to Aladin's own lookup. */
+function surveyLayer(id: string): Any {
+  const s = SURVEY_HIPS[id]
+  return s ? A.HiPS(s.url, { name: s.name, imgFormat: 'jpeg', maxOrder: s.maxOrder, cooFrame: s.cooFrame }) : A.HiPS(id)
+}
+
+/** Opacity of the detail survey over the wide-field sky, by field of view (degrees). */
+export function detailOpacity(fov: number): number {
+  const hi = 40 // at or above: wide-field sky only
+  const lo = 8 // at or below: detail survey only
+  if (fov >= hi) return 0
+  if (fov <= lo) return 1
+  return Math.log(hi / fov) / Math.log(hi / lo)
+}
+
+export interface GotoTarget {
+  ra: number
+  dec: number
+  fov: number
+  seq: number
+  frame?: 'ICRS' | 'galactic'
+}
+
+export interface ViewState {
+  ra: number
+  dec: number
+  fovX: number
+  fovY: number
+  /** Width of the sky canvas in CSS pixels. */
+  widthPx: number
+}
+
+export interface InitialView {
+  ra: number
+  dec: number
+  fov: number
+}
+
+interface Props {
+  data: SkyData
+  layers: Layers
+  survey: string
+  blend: boolean
+  /** Background survey images (wide-field sky and detail survey) on or off. */
+  sky: boolean
+  projection: string
+  initial: InitialView
+  target: GotoTarget | null
+  nowMs: number
+  /** Ids of the pipeline products whose HiPS show. */
+  imageryShown: string[]
+  imageryOpacity: number
+  /** Hide the coverage fills and Roman outlines when zoomed in on shown imagery. */
+  imageryClean: boolean
+  /** Dynamic HiPS layer of the render API to show (null: off); it replaces the static mosaics. */
+  dynUrl: string | null
+  /** The object chosen in the search or on the map: its catalogue ellipse is drawn. */
+  selectedObject: CatObject | null
+  /** Skybox renders of this session: a dashed box per render, an image layer per shown finished render. */
+  renders: RenderJob[]
+  /** Roman L3 skycells known to the render API, and their fields (for the labelled markers). */
+  cells: RenderableCell[]
+  fields: DataField[]
+  /** SkyView fills this with a function that returns the current view (for render requests). */
+  viewRef: MutableRefObject<(() => ViewState) | null>
+  /** Region tool on: a drag on the map draws a box instead of moving the view. */
+  regionMode: boolean
+  /** A finished drag: the region, or null and the reason. */
+  onRegion: (r: Region | null, why?: string) => void
+  /** The selected region and its planned tiles (drawn until the batch starts or the plan closes). */
+  region: Region | null
+  planTiles: Box[]
+  /** Stitched export PNGs with their WCS (from meta.json); `shown` puts the image on the map. */
+  exportImages: { id: string; url: string; wcs: SkyboxWcs; shown: boolean }[]
+  onSelect: (s: Selection) => void
+  onFov: (fov: number) => void
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any
+
+/** Start-up timing, readable in the console as window.__skyPerf (milliseconds). */
+const perf: Record<string, number> = {}
+let perfLast = 0
+function mark(name: string) {
+  const t = performance.now()
+  perf[name] = Math.round(t - (perfLast || t))
+  perfLast = t
+  ;(window as unknown as { __skyPerf: typeof perf }).__skyPerf = perf
+}
+
+/**
+ * Aladin Lite 3.9.5 hit-tests every graphic overlay on mouse move (View.closestObjects) and checks only each
+ * polygon's own isShowing, not the overlay's. Polygons of a hidden overlay therefore still highlighted on
+ * hover and took clicks. So hiding an overlay also hides its polygons, and polygons added to a hidden overlay
+ * (view culling) start hidden.
+ */
+function setItemsShowing(overlay: { overlayItems?: { isShowing: boolean }[] } | null | undefined, on: boolean) {
+  for (const f of overlay?.overlayItems ?? []) f.isShowing = on
+}
+
+function hexToRgba(hex: string, a: number): string {
+  const n = parseInt(hex.slice(1), 16)
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`
+}
+
+function scheduleState(v: ScheduleVisit, now: number): 'now' | 'next' | 'past' {
+  const s = Date.parse(v.start)
+  const e = Date.parse(v.end)
+  if (s <= now && now < e) return 'now'
+  return s > now ? 'next' : 'past'
+}
+
+export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, renders, cells, fields, dynUrl, selectedObject, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
+  const divRef = useRef<HTMLDivElement>(null)
+  const al = useRef<Any>(null)
+  const objs = useRef<Record<string, Any>>({})
+  const shown = useRef<Record<string, boolean>>({})
+  const hipsLayers = useRef<Record<string, Any>>({}) // pipeline products: id -> Aladin HiPS layer
+  const buildPolygons = useRef<(() => void) | null>(null)
+  const refreshPolys = useRef<((force?: boolean) => void) | null>(null)
+  const refreshCells = useRef<((force?: boolean) => void) | null>(null)
+  // catalogued objects in the view: fetched 400 ms after the view stops moving
+  const [viewObjects, setViewObjects] = useState<CatObject[]>([])
+  const objTimer = useRef<number | undefined>(undefined)
+  const objAbort = useRef<AbortController | null>(null)
+  const objectsOnRef = useRef(layers.objects)
+  objectsOnRef.current = layers.objects
+  const scheduleObjects = useRef(() => {})
+  scheduleObjects.current = () => {
+    window.clearTimeout(objTimer.current)
+    objTimer.current = window.setTimeout(() => {
+      const a = al.current
+      if (!a || !objectsOnRef.current) return
+      const [ra, dec] = a.getRaDec()
+      const [fx, fy] = a.getFov()
+      if (fx > OBJ_MAX_FOV) return
+      objAbort.current?.abort()
+      const ac = new AbortController()
+      objAbort.current = ac
+      objectsNear(ra, dec, 0.5 * Math.hypot(fx, fy), 40, ac.signal).then(
+        (os) => {
+          if (!ac.signal.aborted) setViewObjects(os)
+        },
+        () => {},
+      )
+    }, 400)
+  }
+  // window.__skyPolys in the console: polygons in the overlays now, last refresh time, LOD
+  const polyStats = useRef<{ polygons: number; refreshMs: number; detail: boolean; refreshes: number; fov?: number; stepMs?: Record<string, number>; buildMs?: Record<string, number> }>({
+    polygons: 0,
+    refreshMs: 0,
+    detail: false,
+    refreshes: 0,
+  })
+  const [ready, setReady] = useState(false)
+  const [fov, setFov] = useState(initial.fov)
+  const [building, setBuilding] = useState(false)
+  const selectRef = useRef(onSelect)
+  selectRef.current = onSelect
+  const fovRef = useRef(onFov)
+  fovRef.current = onFov
+  // Is a shown pipeline image in the view? Updated on pan and zoom; React skips equal values.
+  // Shown products in or near the view, as sorted ids joined by '|' (a string, so React skips equal values)
+  const [visibleIds, setVisibleIds] = useState('')
+  const imageryInView = visibleIds !== ''
+  const shownIdsRef = useRef(imageryShown)
+  shownIdsRef.current = imageryShown
+  const checkInView = useRef(() => {})
+  checkInView.current = () => {
+    const a = al.current
+    if (!a) return
+    const [ra, dec] = a.getRaDec()
+    const f = a.getFov()[0]
+    const ids = shownIdsRef.current
+    // circle test: view half-diagonal against the product half-size
+    const vis = f > IMAGERY_MAX_FOV ? [] : data.imagery.products.filter((p) => ids.includes(p.id) && sepDeg(ra, dec, p.ra, p.dec) < f * 0.75 + p.fov_deg / 2)
+    setVisibleIds(vis.map((p) => p.id).sort().join('|'))
+  }
+
+  // ---- init once (guards React StrictMode double effects)
+  useEffect(() => {
+    let cancelled = false
+    A.init.then(() => {
+      if (cancelled || !divRef.current || al.current) return
+      mark('start')
+      const aladin = A.aladin(divRef.current, {
+        survey: SURVEY_HIPS[WIDE_SURVEY].url, // a URL: no MocServer lookup (see SURVEY_HIPS)
+        fov: initial.fov,
+        target: `${initial.ra} ${initial.dec}`,
+        projection,
+        cooFrame: 'ICRS',
+        showCooGrid: true,
+        showCooGridControl: true,
+        showProjectionControl: false,
+        showFullscreenControl: false,
+        showLayersControl: false, // the panel has the layer controls; the Aladin stack menu rebuilds on every added layer
+        showSimbadPointerControl: true,
+        showReticle: false,
+        showContextMenu: true,
+        showFrame: true,
+        showZoomControl: true,
+      })
+      al.current = aladin
+      aladin.setFoVRange(MIN_FOV)
+      viewRef.current = () => {
+        const [ra, dec] = aladin.getRaDec()
+        const [fovX, fovY] = aladin.getFov()
+        return { ra, dec, fovX, fovY, widthPx: divRef.current?.clientWidth ?? 1000 }
+      }
+      mark('aladin')
+      // a quiet grid: the default magenta competes with the overlap color
+      aladin.setCooGrid({ color: 'rgb(130, 150, 190)', opacity: 0.22, labelSize: 10 })
+      ;(window as unknown as { aladin: unknown }).aladin = aladin // console access for users
+
+      // Detail survey on top of the wide-field sky; its opacity follows the field of view.
+      const baseLayer = surveyLayer(WIDE_SURVEY)
+      aladin.setBaseImageLayer(baseLayer)
+      objs.current.base = baseLayer
+      objs.current.baseKind = 'sky'
+      const detailLayer = surveyLayer(survey)
+      aladin.setOverlayImageLayer(detailLayer, 'detail')
+      detailLayer.setOpacity(blend ? detailOpacity(initial.fov) : 1)
+      objs.current.detail = detailLayer
+
+      // Constellation lines and names (d3-celestial data, BSD-3-Clause): orientation at wide fields.
+      const cl = A.graphicOverlay({ name: 'Constellation lines', color: 'rgba(175, 195, 240, 0.55)', lineWidth: 1 })
+      aladin.addOverlay(cl)
+      cl.addFootprints(data.constellations.lines.map((l) => A.polyline(l)))
+      const cn = A.catalog({
+        name: 'Constellation names',
+        color: 'rgba(0, 0, 0, 0)', // the marker is invisible; only the label shows
+        sourceSize: 4, // a size below 3 gives Aladin a negative circle radius
+        shape: 'circle',
+        displayLabel: true,
+        labelColumn: 'name',
+        labelColor: 'rgba(205, 218, 245, 0.85)',
+        labelFont: '12px Inter, system-ui, sans-serif',
+      })
+      aladin.addCatalog(cn)
+      cn.addSources(data.constellations.names.map((c) => A.source(c.ra, c.dec, { name: c.name })))
+      Object.assign(objs.current, { constLines: cl, constNames: cn })
+      mark('constellations')
+
+      const mk = (json: object, color: string, name: string, opacity: number) => {
+        if (!json || Object.keys(json).length === 0) return null
+        const moc = A.MOCFromJSON(json, { color, opacity, lineWidth: 1, fill: true, edge: true, name })
+        aladin.addMOC(moc)
+        return moc
+      }
+      objs.current.jwstMoc = mk(data.mocs.jwst, COLORS.jwst, 'JWST coverage (MOC)', 0.28)
+      objs.current.romanMoc = mk(data.mocs.roman, COLORS.roman, 'Roman coverage (MOC)', 0.35)
+      mark('moc_roman_jwst')
+      objs.current.overlapMoc = mk(data.mocs.overlap, COLORS.overlap, 'Overlap (MOC)', 0.7)
+
+      // Outline sets (merging and hulls, see footprints.ts). They build in idle time after start-up, one set
+      // per idle callback, so the first zoom below POLY_MAX_FOV does not wait for them. A set that is
+      // needed before its idle turn builds on demand.
+      type Sel = NonNullable<Selection>
+      type O = Outline<Sel, Any>
+      const buildMs: Record<string, number> = {}
+      ;(window as unknown as { __skyOutlineBuildMs: unknown }).__skyOutlineBuildMs = buildMs // console: build time per outline set
+      const lazy = (f: () => O[], name: string) => {
+        let v: O[] | null = null
+        return () => {
+          if (!v) {
+            const t = performance.now()
+            v = f()
+            buildMs[name] = Math.round(performance.now() - t)
+          }
+          return v
+        }
+      }
+      const romanSel = (v: (typeof data.roman)[number]): Sel => ({ kind: 'roman', item: v })
+      const jwstSel = (v: (typeof data.jwst)[number]): Sel => ({ kind: 'jwst', item: v })
+      const romanHull = lazy(() => buildOutlines(data.roman, (v) => [hullRing(v.rings, v.ra, v.dec)], romanSel, (v) => v.t1), 'roman_hull')
+      const romanDetail = lazy(() => buildOutlines(data.roman, (v) => v.rings, romanSel, (v) => v.t1), 'roman_detail')
+      const jr = lazy(() => buildOutlines(data.jwst.filter((v) => v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_recent')
+      const ja = lazy(() => buildOutlines(data.jwst.filter((v) => !v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_all')
+      const ov = lazy(() => buildOutlines(data.overlaps, (o) => o.rings, (o): Sel => ({ kind: 'overlap', item: o }), (o) => o.jwst_t0), 'overlap')
+      const idle = (f: () => void) =>
+        typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(f, { timeout: 4000 }) : window.setTimeout(f, 200)
+      const prewarm = [romanHull, jr, ja, ov, romanDetail]
+      const next = () => {
+        const f = prewarm.shift()
+        if (!f) return
+        f()
+        idle(next)
+      }
+      idle(next)
+
+      // The visit outlines are canvas overlays (see footprints.ts for the cost model). They are prepared on
+      // the first zoom below POLY_MAX_FOV, so the start view (coverage maps only) opens fast. After that,
+      // refreshPolys keeps only the items near the view in the overlays.
+      buildPolygons.current = () => {
+        const overlay = (name: string, color: string, lw = 1) => {
+          const o = A.graphicOverlay({ name, color, lineWidth: lw })
+          aladin.addOverlay(o)
+          return o
+        }
+        const poly = (color: string, fill = false, opacity = 0.9) => (o: O) => {
+          const p = A.polygon(o.ring, {
+            color,
+            lineWidth: fill ? 2 : 1,
+            // globalAlpha applies to stroke and fill together, so the fill carries its own alpha
+            fillColor: fill ? hexToRgba(color, 0.12) : undefined, // regions stack in deep fields; the overlap MOC carries the solid fill
+            opacity,
+            hoverColor: '#ffffff',
+            selectionColor: '#ffffff',
+          })
+          p.__sel = { ...o.sels[0], count: o.sels.length }
+          return p
+        }
+        perfLast = performance.now()
+        // Draw order is add order: Roman (many large fields) at the bottom, JWST above it.
+        // Roman repeats many fields hundreds of times: thin outlines keep the stack readable.
+        const groups: Record<string, { overlay: Any; make: (o: O) => Any; coarse: () => O[]; detail: () => O[] }> = {}
+        groups.roman = {
+          overlay: overlay('Roman visits', COLORS.roman),
+          make: poly(COLORS.roman, false, 0.3),
+          coarse: romanHull,
+          detail: romanDetail,
+        }
+        groups.jwstRecent = { overlay: overlay('JWST visits since 2026-09-01', COLORS.jwst), make: poly(COLORS.jwst), coarse: jr, detail: jr }
+        groups.jwstAll = { overlay: overlay('JWST visits, all time, near Roman', COLORS.jwst), make: poly(COLORS.jwst), coarse: ja, detail: ja }
+        groups.overlap = { overlay: overlay('Roman x JWST overlap', COLORS.overlap, 2), make: poly(COLORS.overlap, true), coarse: ov, detail: ov }
+        mark('poly_prepare')
+        let cover: CoverState | null = null
+        refreshPolys.current = (force = false) => {
+          const [ra, dec] = aladin.getRaDec()
+          const [fx, fy] = aladin.getFov()
+          if (fx > POLY_MAX_FOV && !force) return // outlines are hidden there; keep the last contents
+          const next = needRefresh(force ? null : cover, ra, dec, 0.5 * Math.hypot(fx, fy), fx)
+          if (!next) return
+          const t = performance.now()
+          let n = 0
+          const stepMs: Record<string, number> = {}
+          for (const [name, g] of Object.entries(groups)) {
+            const t1 = performance.now()
+            const os = next.detail ? g.detail() : g.coarse()
+            const t2 = performance.now()
+            const ps = selectOutlines(os, next, g.make)
+            const t3 = performance.now()
+            n += ps.length
+            g.overlay.removeAll()
+            g.overlay.addFootprints(ps) // one call per overlay: each call redraws it
+            setItemsShowing(g.overlay, shown.current[name] ?? true) // cached polygons keep an old hidden state
+            stepMs[name] = Math.round(performance.now() - t1)
+            stepMs[`${name}_select`] = Math.round(t3 - t2)
+            stepMs[`${name}_add`] = Math.round(performance.now() - t3)
+          }
+          cover = next
+          polyStats.current = {
+            polygons: n,
+            refreshMs: Math.round(performance.now() - t),
+            detail: next.detail,
+            refreshes: polyStats.current.refreshes + 1,
+            fov: +fx.toFixed(3),
+            stepMs,
+            buildMs: { ...buildMs },
+          }
+          const w = window as unknown as { __skyPolys: unknown; __skyPolysLog?: unknown[] }
+          w.__skyPolys = polyStats.current
+          ;(w.__skyPolysLog ??= []).push(polyStats.current) // every refresh, for the profiler
+          if (w.__skyPolysLog.length > 100) w.__skyPolysLog.shift()
+        }
+        refreshPolys.current(true)
+        mark('poly_refresh')
+        Object.assign(objs.current, { jwstRecent: groups.jwstRecent.overlay, jwstAll: groups.jwstAll.overlay, roman: groups.roman.overlay, overlap: groups.overlap.overlay })
+        for (const k of ['jwstRecent', 'jwstAll', 'roman', 'overlap']) shown.current[k] = true
+      }
+      mark('moc_overlap')
+
+      const cat = (name: string, color: string, size: number, shape: string, label = false) => {
+        const c = A.catalog({
+          name,
+          color,
+          sourceSize: size,
+          shape,
+          ...(label ? { displayLabel: true, labelColumn: 'label', labelColor: color, labelFont: '600 13px Inter, system-ui, sans-serif' } : {}),
+        })
+        aladin.addCatalog(c)
+        return c
+      }
+      objs.current.schedPast = cat('JWST schedule: earlier this week', COLORS.past, 9, 'circle')
+      objs.current.schedNext = cat('JWST schedule: next visits', COLORS.next, 12, 'circle')
+      objs.current.schedNow = cat('JWST schedule: now', COLORS.now, 26, 'circle', true)
+      objs.current.schedFirstNext = cat('JWST schedule: next visit', COLORS.next, 22, 'circle', true)
+      objs.current.romanLatest = cat('Roman: latest sky visit', COLORS.roman, 26, 'plus', true)
+
+      // Pipeline imagery: an outline per product (all scales) and a labelled marker (wide fields).
+      const prods = data.imagery.products
+      const io = A.graphicOverlay({ name: 'Pipeline imagery outlines', color: COLORS.imagery, lineWidth: 2 })
+      aladin.addOverlay(io)
+      io.addFootprints(
+        prods.map((p) => {
+          const g = A.polygon(p.corners, { color: COLORS.imagery, lineWidth: 2, hoverColor: '#ffffff', selectionColor: '#ffffff' })
+          g.__sel = { kind: 'product', item: p }
+          return g
+        }),
+      )
+      const im = cat('Pipeline imagery', COLORS.imagery, 14, 'square', true)
+      im.addSources(prods.map((p) => A.source(p.ra, p.dec, { name: p.id, label: `Roman ${p.program} image`, __sel: { kind: 'product', item: p } })))
+      Object.assign(objs.current, { imageryOutline: io, imageryMarks: im })
+
+      // Skybox renders: a dashed box per request (running or finished)
+      const rb = A.graphicOverlay({ name: 'Skybox render boxes', color: COLORS.render, lineWidth: 2, lineDash: [6, 4] })
+      aladin.addOverlay(rb)
+      objs.current.renderBoxes = rb
+
+      aladin.on('footprintClicked', (f: Any) => {
+        const s = f?.__sel ?? f?.shapes?.[0]?.__sel ?? f?.source?.__sel
+        if (s) selectRef.current(s)
+      })
+      aladin.on('objectClicked', (o: Any) => {
+        const s = o?.data?.__sel
+        if (s) selectRef.current(s)
+      })
+      // The panel shows the field of view; it re-renders at most every 200 ms, plus once at the end of a zoom.
+      let fovSent = 0
+      let fovTimer: number | undefined
+      const sendFov = (z: number) => {
+        window.clearTimeout(fovTimer)
+        const t = performance.now()
+        if (t - fovSent > 200) {
+          fovSent = t
+          fovRef.current(z)
+        } else {
+          fovTimer = window.setTimeout(() => {
+            fovSent = performance.now()
+            fovRef.current(z)
+          }, 200)
+        }
+      }
+      aladin.on('zoomChanged', (z: number) => {
+        setFov(z)
+        sendFov(z)
+        checkInView.current()
+        refreshPolys.current?.()
+        refreshCells.current?.()
+        scheduleObjects.current()
+      })
+      aladin.on('positionChanged', () => {
+        refreshCells.current?.()
+        scheduleObjects.current()
+        checkInView.current()
+        refreshPolys.current?.()
+      })
+      mark('catalogs')
+      setReady(true)
+      // the start view can come from the URL (#ra=..&fov=0.5): the panel and the render bar need its scale now,
+      // not at the first zoom
+      fovRef.current(aladin.getFov()[0])
+    })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // ---- schedule markers follow the clock
+  useEffect(() => {
+    if (!ready) return
+    perfLast = performance.now()
+    const o = objs.current
+    for (const k of ['schedPast', 'schedNext', 'schedNow', 'schedFirstNext', 'romanLatest']) o[k].removeAll()
+    const nowV = data.schedule.visits.filter((v) => v.ra != null && scheduleState(v, nowMs) === 'now')
+    const nextV = data.schedule.visits.filter((v) => v.ra != null && scheduleState(v, nowMs) === 'next')
+    const pastV = data.schedule.visits.filter((v) => v.ra != null && scheduleState(v, nowMs) === 'past')
+    const src = (v: ScheduleVisit, label = '') => A.source(v.ra, v.dec, { name: v.target, label, __sel: { kind: 'schedule', item: v } })
+    o.schedPast.addSources(pastV.map((v) => src(v)))
+    o.schedNext.addSources(nextV.slice(1, 8).map((v) => src(v)))
+    o.schedNow.addSources(nowV.map((v) => src(v, `JWST now: ${v.target}`)))
+    // label the next visit only when JWST is between visits, so one label marks the pointing
+    if (!nowV.length && nextV[0]) o.schedFirstNext.addSources([src(nextV[0], `JWST next: ${nextV[0].target}`)])
+    else if (nextV[0]) o.schedNext.addSources([src(nextV[0])])
+    const lr = data.meta.roman.latest_sky_visit
+    if (lr) o.romanLatest.addSources([A.source(lr.ra, lr.dec, { name: lr.id, label: 'Roman latest', __sel: { kind: 'roman', item: lr } })])
+    mark('effect_markers')
+  }, [ready, nowMs, data])
+
+  // ---- layer visibility (polygons only below POLY_MAX_FOV)
+  useEffect(() => {
+    if (!ready) return
+    perfLast = performance.now()
+    const detail = fov <= POLY_MAX_FOV
+    const wantPolys = detail && (layers.romanFoot || layers.jwstFoot || layers.overlapFoot)
+    if (wantPolys && !objs.current.roman && buildPolygons.current) {
+      // Building about 16,000 polygons blocks the page for 1 to 3 s. Paint a message first.
+      if (!building) {
+        setBuilding(true)
+        setTimeout(() => {
+          buildPolygons.current?.()
+          setBuilding(false)
+        }, 50)
+      }
+      return
+    }
+    const o = objs.current
+    // Over shown imagery at small fields, the coverage fills would tint the image: hide them.
+    const clean = imageryClean && layers.imagery && (imageryInView || !!dynUrl) && fov < CLEAN_FOV
+    // show()/hide() only on a change: each call makes Aladin process the whole layer again
+    const vis = (k: string, on: boolean) => {
+      const x = o[k]
+      if (!x) return
+      const cur = shown.current[k] ?? true
+      if (cur === on) return
+      if (on) x.show()
+      else x.hide()
+      if (x.overlayItems) setItemsShowing(x, on) // graphic overlays only; catalogs check their own state
+      shown.current[k] = on
+    }
+    vis('romanMoc', layers.romanMoc && !clean)
+    vis('jwstMoc', layers.jwstMoc && !clean)
+    vis('overlapMoc', layers.overlapMoc && !clean)
+    vis('roman', layers.romanFoot && detail)
+    vis('jwstRecent', layers.jwstFoot && detail)
+    vis('jwstAll', layers.jwstFoot && layers.jwstAllTime && detail)
+    vis('overlap', layers.overlapFoot && detail)
+    for (const k of ['schedPast', 'schedNext', 'schedNow', 'schedFirstNext']) vis(k, layers.schedule)
+    // constellation figures help at wide fields; below 3 degrees they only add lines
+    vis('constLines', layers.constellations && fov > 3)
+    vis('constNames', layers.constellations && fov > 3)
+    vis('imageryOutline', layers.imagery)
+    vis('imageryMarks', layers.imagery && fov > 2)
+    // over a shown pipeline image the skycell outlines would cover it: the same rule as the coverage fills
+    vis('cellReady', layers.renderable && fov <= CELL_MAX_FOV && !clean)
+    vis('cellDownload', layers.renderable && fov <= CELL_MAX_FOV && !clean)
+    vis('cellOther', layers.renderable && fov <= CELL_MAX_FOV && !clean)
+    vis('fieldMarks', layers.renderable && fov > 3)
+    vis('objMarks', layers.objects && fov <= OBJ_MAX_FOV)
+    vis('objEllipses', layers.objects && fov <= OBJ_MAX_FOV)
+    mark('effect_layers')
+  }, [ready, layers, fov, building, imageryInView, imageryClean, dynUrl])
+
+  useEffect(() => {
+    if (ready) checkInView.current()
+  }, [ready, imageryShown])
+
+  // ---- pipeline imagery: one HiPS image layer per shown product, above the detail survey
+  useEffect(() => {
+    if (!ready) return
+    const aladin = al.current
+    // the dynamic layer, when on, replaces the static mosaics (same data, one rendering everywhere)
+    const on = new Set(layers.imagery && visibleIds && !dynUrl ? visibleIds.split('|') : [])
+    const have = hipsLayers.current
+    for (const p of data.imagery.products) {
+      const name = layerName(p)
+      // A layer, once made, stays: hidden means opacity 0 (Aladin skips such layers). Aladin Lite 3.9.5 breaks
+      // when a HiPS layer is removed and later added again with the same URL: the re-added layer draws the
+      // empty parts of its tiles as transparent holes through the background survey (measured 2026-12-09:
+      // 44.6 % of a 1.4 deg view for the re-added URL, 2.8 % for the same files under a new URL).
+      if (on.has(p.id) && !have[p.id]) {
+        // Only name and format: Aladin reads orders, frame and the sky fraction from the HiPS properties. With
+        // maxOrder/minOrder/cooFrame given here, Aladin 3.9.5 left skyFraction unset, treated the layer as all-sky
+        // and erased the survey below around the image (36 % of a 1.4 deg view; 0 % with these options).
+        const h = A.HiPS(productUrl(data.imagery.base, p), { name: p.title, imgFormat: p.format || 'webp' })
+        aladin.setOverlayImageLayer(h, name)
+        have[p.id] = h
+      }
+      have[p.id]?.setOpacity(on.has(p.id) ? imageryOpacity : 0)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, visibleIds, layers.imagery, data, imageryOpacity, dynUrl])
+
+  // ---- dynamic Roman tiles: one layer per profile URL, made once, hidden by opacity (as the mosaics)
+  const dynLayers = useRef<Record<string, Any>>({})
+  useEffect(() => {
+    if (!ready) return
+    if (dynUrl && !dynLayers.current[dynUrl]) {
+      // only name and format: see the comment at the mosaic layers (Aladin reads the rest from properties)
+      const h = A.HiPS(dynUrl, { name: `Roman live tiles ${dynUrl.split('/').pop()}`, imgFormat: 'webp' })
+      al.current.setOverlayImageLayer(h, `dyn:${dynUrl}`)
+      dynLayers.current[dynUrl] = h
+    }
+    for (const [u, h] of Object.entries(dynLayers.current)) h.setOpacity(u === dynUrl && layers.imagery && fov < DYN_MAX_FOV ? imageryOpacity : 0)
+  }, [ready, dynUrl, layers.imagery, fov, imageryOpacity])
+
+  // ---- Roman L3 skycells the render API knows: outlines by render state (culled to the view, as the visit
+  // outlines; the MAST inventory will make tens of thousands), and one labelled marker per field
+  useEffect(() => {
+    if (!ready) return
+    const aladin = al.current
+    const o = objs.current
+    if (!o.cellReady) {
+      const ov = (name: string, color: string, lineWidth: number, lineDash?: number[]) => {
+        const x = A.graphicOverlay({ name, color, lineWidth, ...(lineDash ? { lineDash } : {}) })
+        aladin.addOverlay(x)
+        return x
+      }
+      o.cellOther = ov('Roman skycells: other filters', 'rgba(170, 180, 200, 0.55)', 1)
+      o.cellDownload = ov('Roman skycells: download needed', COLORS.render, 1.5, [5, 4])
+      o.cellReady = ov('Roman skycells: ready', COLORS.render, 2)
+      o.fieldMarks = A.catalog({
+        name: 'Roman data fields',
+        color: COLORS.render,
+        sourceSize: 12,
+        shape: 'square',
+        displayLabel: true,
+        labelColumn: 'label',
+        labelColor: COLORS.render,
+        labelFont: '600 12px Inter, system-ui, sans-serif',
+      })
+      aladin.addCatalog(o.fieldMarks)
+    }
+    type O = Outline<NonNullable<Selection>, Any>
+    const toOutline = (c: RenderableCell): O | null => {
+      const ring = c.s_region
+      if (!ring || ring.length < 3) return null
+      let radius = 0
+      for (const [a, d] of ring) radius = Math.max(radius, sepDeg(c.ra, c.dec, a, d))
+      return { ring, ra: c.ra, dec: c.dec, radius, sels: [{ kind: 'skycell', item: c }] }
+    }
+    const sets = {
+      cellReady: cells.filter((c) => c.ready).map(toOutline).filter((x): x is O => !!x),
+      cellDownload: cells.filter((c) => !c.ready && c.renderable).map(toOutline).filter((x): x is O => !!x),
+      cellOther: cells.filter((c) => !c.renderable).map(toOutline).filter((x): x is O => !!x),
+    }
+    const style: Record<keyof typeof sets, { color: string; lineWidth: number }> = {
+      cellReady: { color: COLORS.render, lineWidth: 2 },
+      cellDownload: { color: COLORS.render, lineWidth: 1.5 },
+      cellOther: { color: 'rgba(170, 180, 200, 0.55)', lineWidth: 1 },
+    }
+    const make = (k: keyof typeof sets) => (x: O) => {
+      const p = A.polygon(x.ring, { ...style[k], hoverColor: '#ffffff', selectionColor: '#ffffff' })
+      p.__sel = x.sels[0]
+      return p
+    }
+    let cover: CoverState | null = null
+    refreshCells.current = (force = false) => {
+      const [ra, dec] = aladin.getRaDec()
+      const [fx, fy] = aladin.getFov()
+      if (fx > CELL_MAX_FOV && !force) return
+      const next = needRefresh(force ? null : cover, ra, dec, 0.5 * Math.hypot(fx, fy), Math.min(fx, CELL_MAX_FOV))
+      if (!next) return
+      for (const k of Object.keys(sets) as (keyof typeof sets)[]) {
+        o[k].removeAll()
+        o[k].addFootprints(selectOutlines(sets[k], next, make(k)))
+        setItemsShowing(o[k], shown.current[k] ?? true)
+      }
+      cover = next
+    }
+    refreshCells.current(true)
+    o.fieldMarks.removeAll()
+    o.fieldMarks.addSources(
+      fields.map((f) => A.source(f.ra, f.dec, { label: `Roman ${f.program}`, __sel: { kind: 'skycell', item: [...f.cells].sort((a, b) => Number(b.ready) - Number(a.ready))[0] } })),
+    )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, cells, fields])
+
+  // ---- catalogued objects: labelled markers and catalogue ellipses for the view; the selected object's ellipse
+  useEffect(() => {
+    if (!ready) return
+    const aladin = al.current
+    const o = objs.current
+    if (!o.objMarks) {
+      o.objEllipses = A.graphicOverlay({ name: 'Catalogued objects: extent', color: COLORS.object, lineWidth: 1 })
+      aladin.addOverlay(o.objEllipses)
+      o.objMarks = A.catalog({
+        name: 'Catalogued objects',
+        color: COLORS.object,
+        sourceSize: 8,
+        shape: 'circle',
+        displayLabel: true,
+        labelColumn: 'label',
+        labelColor: COLORS.object,
+        labelFont: '12px Inter, system-ui, sans-serif',
+      })
+      aladin.addCatalog(o.objMarks)
+      o.objSelected = A.graphicOverlay({ name: 'Selected object', color: '#ffffff', lineWidth: 2, lineDash: [4, 3] })
+      aladin.addOverlay(o.objSelected)
+    }
+    o.objMarks.removeAll()
+    o.objMarks.addSources(viewObjects.map((x) => A.source(x.ra, x.dec, { label: x.name, type: typeText(x.type), __sel: { kind: 'object', item: x } })))
+    o.objEllipses.removeAll()
+    o.objEllipses.addFootprints(
+      viewObjects
+        .map((x) => {
+          const ring = ellipseRing(x)
+          if (!ring || (x.major_arcmin ?? 0) < 0.3) return null
+          const p = A.polygon(ring, { color: COLORS.object, lineWidth: 1, opacity: 0.6, hoverColor: '#ffffff' })
+          p.__sel = { kind: 'object', item: x }
+          return p
+        })
+        .filter(Boolean),
+    )
+    setItemsShowing(o.objEllipses, shown.current.objEllipses ?? true)
+  }, [ready, viewObjects])
+
+  useEffect(() => {
+    if (!ready) return
+    const o = objs.current
+    if (!o.objSelected) return
+    o.objSelected.removeAll()
+    const ring = selectedObject ? ellipseRing(selectedObject) : null
+    if (ring) o.objSelected.addFootprints([A.polygon(ring, { color: '#ffffff', lineWidth: 2 })])
+  }, [ready, selectedObject, viewObjects])
+
+  useEffect(() => {
+    if (ready) scheduleObjects.current()
+  }, [ready, layers.objects])
+
+  // ---- skybox renders: boxes, and one image layer per shown finished render (above the HiPS layers)
+  const renderLayers = useRef<Record<string, Any>>({})
+  useEffect(() => {
+    if (!ready) return
+    const aladin = al.current
+    const rb = objs.current.renderBoxes
+    // job status updates arrive often (a batch has hundreds of tiles): redraw the boxes only when they change
+    const boxKey = renders.map((r) => `${r.id}${r.result?.wcs ? '+' : ''}${r.status === 'cancelled' ? 'x' : ''}`).join('|')
+    if (objs.current.renderBoxKey !== boxKey) {
+      objs.current.renderBoxKey = boxKey
+      rb.removeAll()
+      rb.addFootprints(
+        renders
+          .filter((r) => r.status !== 'cancelled')
+          // JWST renders in the JWST colour; a pair draws two boxes on the same place
+          .map((r) =>
+            A.polygon(r.result?.wcs?.corners_display_order ?? boxCorners(r.req), { color: r.req.telescope === 'jwst' ? COLORS.jwst : COLORS.render, lineWidth: r.batch ? 1 : 2 }),
+          ),
+      )
+    }
+    const want = new Set(renders.filter((r) => r.shown && r.pngUrl && r.result?.wcs).map((r) => r.id))
+    // as the HiPS layers: never remove an image layer (a re-added URL draws holes in Aladin 3.9.5); hide it
+    for (const r of renders) {
+      if (want.has(r.id) && !renderLayers.current[r.id]) {
+        const img = A.image(fileUrl(r.pngUrl!), {
+          name: `${r.req.telescope === 'jwst' ? 'JWST' : 'Roman'} skybox ${r.req.profile} ${r.id}`,
+          // the API WCS as delivered: Aladin takes PNG row 0 as the top (checked, see skybox.ts aladinWcs)
+          wcs: aladinWcs(r.result!.wcs, false),
+          imgFormat: 'png',
+        })
+        aladin.setOverlayImageLayer(img, `skybox:${r.id}`)
+        renderLayers.current[r.id] = img
+      }
+    }
+    for (const [id, img] of Object.entries(renderLayers.current)) img.setOpacity(want.has(id) ? 1 : 0)
+  }, [ready, renders])
+
+  // ---- stitched exports: one image layer per shown export PNG (made once, hidden by opacity, as the renders)
+  const exportLayers = useRef<Record<string, Any>>({})
+  useEffect(() => {
+    if (!ready) return
+    for (const e of exportImages) {
+      if (e.shown && !exportLayers.current[e.id]) {
+        // the export WCS has the skybox convention (FITS rows): the same call as a render (see skybox.ts aladinWcs)
+        const img = A.image(e.url, { name: `Stitched export ${e.id}`, wcs: aladinWcs(e.wcs, false), imgFormat: 'png' })
+        al.current.setOverlayImageLayer(img, `export:${e.id}`)
+        exportLayers.current[e.id] = img
+      }
+    }
+    const on = new Set(exportImages.filter((e) => e.shown).map((e) => e.id))
+    for (const [id, img] of Object.entries(exportLayers.current)) img.setOpacity(on.has(id) ? 1 : 0)
+  }, [ready, exportImages])
+
+  // ---- the selected region and its planned tiles
+  useEffect(() => {
+    if (!ready) return
+    const o = objs.current
+    if (!o.region) {
+      o.region = A.graphicOverlay({ name: 'Selected region', color: '#ffffff', lineWidth: 2, lineDash: [8, 5] })
+      al.current.addOverlay(o.region)
+      o.plan = A.graphicOverlay({ name: 'Planned renders', color: 'rgba(255, 255, 255, 0.75)', lineWidth: 1, lineDash: [3, 3] })
+      al.current.addOverlay(o.plan)
+    }
+    o.region.removeAll()
+    o.plan.removeAll()
+    if (region) o.region.addFootprints([A.polygon(region.corners, { color: '#ffffff', lineWidth: 2 })])
+    if (planTiles.length) o.plan.addFootprints(planTiles.map((b) => A.polygon(boxCorners(b), { color: 'rgba(255, 255, 255, 0.75)', lineWidth: 1 })))
+  }, [ready, region, planTiles])
+
+  // ---- region tool: the drag box in screen pixels; on release, its corners on the sky and the skycells inside
+  const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null)
+  const finishRegion = (d: { x0: number; y0: number; x1: number; y1: number }) => {
+    const a = al.current
+    const xa = Math.min(d.x0, d.x1)
+    const xb = Math.max(d.x0, d.x1)
+    const ya = Math.min(d.y0, d.y1)
+    const yb = Math.max(d.y0, d.y1)
+    if (xb - xa < 8 || yb - ya < 8) return onRegion(null, 'The box is too small. Drag a larger box.')
+    const w2p = (x: number, y: number): [number, number] | null => {
+      try {
+        const v = a.pix2world(x, y, 'icrs')
+        return v && Number.isFinite(v[0]) && Number.isFinite(v[1]) ? [v[0], v[1]] : null
+      } catch {
+        return null
+      }
+    }
+    const corners = [w2p(xa, ya), w2p(xb, ya), w2p(xb, yb), w2p(xa, yb)]
+    const center = w2p((xa + xb) / 2, (ya + yb) / 2)
+    if (!center || corners.some((c) => !c)) return onRegion(null, 'All of the box must be on the sky.')
+    const radius = Math.max(...corners.map((c) => sepDeg(center[0], center[1], c![0], c![1]))) + 0.1
+    const inside = cells.filter((c) => {
+      if (sepDeg(center[0], center[1], c.ra, c.dec) > radius) return false
+      try {
+        const p = a.world2pix(c.ra, c.dec, 'icrs')
+        return !!p && p[0] >= xa && p[0] <= xb && p[1] >= ya && p[1] <= yb
+      } catch {
+        return false
+      }
+    })
+    onRegion({ corners: corners as [number, number][], center, cells: inside })
+  }
+  const pos = (e: RPointerEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect()
+    return { x: e.clientX - r.left, y: e.clientY - r.top }
+  }
+
+  // detail survey: replace the layer when the choice changes
+  useEffect(() => {
+    if (!ready) return
+    if (objs.current.detailId === survey || (!objs.current.detailId && objs.current.detail)) {
+      objs.current.detailId = survey
+      return
+    }
+    const l = surveyLayer(survey)
+    al.current.setOverlayImageLayer(l, 'detail')
+    objs.current.detail = l
+    objs.current.detailId = survey
+    l.setOpacity(sky ? (blend ? detailOpacity(fov) : 1) : 0)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, survey])
+
+  // wide-field blend follows the zoom
+  useEffect(() => {
+    if (!ready) return
+    // Sky off: the base layer becomes a uniform black survey (public/data/sky/black-hips), and the detail
+    // survey hides. Setting the survey opacities to 0 instead left Aladin with no opaque layer under the Roman
+    // images: the canvas then showed transparent and grey tile-shaped bands around them (checked 2026-12-09).
+    objs.current.detail?.setOpacity(sky ? (blend ? detailOpacity(fov) : 1) : 0)
+    // Aladin fills sky without survey tiles with its background colour (default grey): black when the sky is off
+    al.current.setBackgroundColor(sky ? 'rgb(60, 60, 60)' : 'rgb(0, 0, 0)')
+    if (objs.current.baseKind !== (sky ? 'sky' : 'black')) {
+      const layer = sky
+        ? surveyLayer(WIDE_SURVEY)
+        : A.HiPS(new URL(`${import.meta.env.BASE_URL}data/sky/black-hips`, window.location.href).toString(), {
+            name: 'Black sky',
+            imgFormat: 'jpeg',
+            maxOrder: 0,
+            cooFrame: 'ICRS',
+          })
+      al.current.setBaseImageLayer(layer)
+      objs.current.base = layer
+      objs.current.baseKind = sky ? 'sky' : 'black'
+    }
+  }, [ready, fov, blend, sky])
+
+  useEffect(() => {
+    if (ready) al.current.setProjection(projection)
+  }, [ready, projection])
+
+  useEffect(() => {
+    if (ready && target) {
+      if (target.frame) al.current.setFrame(target.frame)
+      al.current.gotoRaDec(target.ra, target.dec)
+      al.current.setFoV(target.fov)
+    }
+  }, [ready, target])
+
+  return (
+    // sky off: black behind the canvas. Aladin 3.9.5 leaves parts of the canvas transparent around Roman
+    // images (an Aladin compositing problem, see README); with a black ground they read as the black sky.
+    <div className="sky" style={sky ? undefined : { background: '#000' }}>
+      <div ref={divRef} className="aladin" />
+      {regionMode && (
+        <div
+          className="region-capture"
+          onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId)
+            const p = pos(e)
+            setDrag({ x0: p.x, y0: p.y, x1: p.x, y1: p.y })
+          }}
+          onPointerMove={(e) => {
+            if (!drag) return
+            const p = pos(e)
+            setDrag({ ...drag, x1: p.x, y1: p.y })
+          }}
+          onPointerUp={(e) => {
+            // the end point comes from this event: the last pointermove can be newer than the `drag` state of this render
+            if (drag) {
+              const p = pos(e)
+              finishRegion({ ...drag, x1: p.x, y1: p.y })
+            }
+            setDrag(null)
+          }}
+        >
+          {drag && (
+            <div
+              className="region-rect"
+              style={{ left: Math.min(drag.x0, drag.x1), top: Math.min(drag.y0, drag.y1), width: Math.abs(drag.x1 - drag.x0), height: Math.abs(drag.y1 - drag.y0) }}
+            />
+          )}
+        </div>
+      )}
+      {!ready && <div className="sky-loading">Loading the WebGL sky view…</div>}
+      {building && <div className="sky-loading">Loading visit footprints…</div>}
+      {regionMode ? (
+        <div className="sky-hint">Drag a box over the Roman skycells. Esc cancels.</div>
+      ) : ready && fov > POLY_MAX_FOV && (
+        <div className="sky-hint">
+          Coverage maps show at this scale. Zoom in below {POLY_MAX_FOV}° to see each visit footprint.
+        </div>
+      )}
+    </div>
+  )
+}

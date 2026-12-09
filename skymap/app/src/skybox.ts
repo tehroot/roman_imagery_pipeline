@@ -1,0 +1,614 @@
+// Client for the skybox render API of the pipeline (src/roman_pipeline/server.py, on the C240).
+// The API renders an RA/Dec box from the Roman L3 coadds on demand (the GPU part runs on big-dumb) and
+// returns an RGBA PNG (alpha 0 where Roman has no data) plus its TAN WCS.
+//
+// Endpoints used: GET /health, GET /profiles, GET /skybox (starts a job), GET /jobs/{id}?wait=<s> (long poll),
+// GET /files/<key>.png. Limits from the API: each side 16..8192 px (HTTP 400 otherwise); a box that needs
+// more than 60 new coadds or 25 GB from MAST ends with status "error".
+
+/**
+ * API root. Default: ./skybox-api/ on the app's own server, which the dev and preview servers proxy to the render
+ * API (vite.config.ts), so API calls do not wait behind live-tile requests to the API host (6 connections per
+ * server). Set VITE_SKYBOX_URL at build time for a direct address (CORS on the API allows localhost and the local work network).
+ */
+export const SKYBOX_URL: string = (
+  (import.meta.env.VITE_SKYBOX_URL as string | undefined) ?? new URL(`${import.meta.env.BASE_URL}skybox-api`, window.location.href).toString()
+).replace(/\/$/, '')
+
+/** Error text for a failed API response; 502 to 504 come from the proxy when the API server does not answer. */
+export function apiError(path: string, status: number): string {
+  if (status >= 502 && status <= 504) return `The render API does not answer (HTTP ${status}); it may be restarting. Try again in a minute.`
+  return `${path}: HTTP ${status}`
+}
+
+export const MAX_SIDE_PX = 8192
+export const MIN_SIDE_PX = 16
+/** Native L3 coadd pixel (arcsec). */
+export const NATIVE_SCALE = 0.055
+
+export interface SkyboxWcs {
+  ctype: [string, string]
+  crval: [number, number]
+  crpix: [number, number]
+  cdelt: [number, number]
+  pc: [[number, number], [number, number]]
+  naxis: [number, number]
+  /** [ra, dec] top-left, top-right, bottom-right, bottom-left of the PNG. */
+  corners_display_order: [number, number][]
+}
+
+/** mix: filters of both telescopes in one image, each filter from its own telescope (for example F444W,F158,F062). */
+export type Telescope = 'roman' | 'jwst' | 'mix'
+
+export interface SkyboxRequest {
+  /** Default roman. A Roman and a JWST request with the same ra, dec, w, h and scale give pixel-aligned PNGs. */
+  telescope?: Telescope
+  ra: number
+  dec: number
+  /** arcmin */
+  w: number
+  h: number
+  /** arcsec per output pixel */
+  scale: number
+  /** Empty: the API chooses (JWST only: 3 broad NIR filters that cover the box, else 1). */
+  filters: string[]
+  profile: string
+  fetch: boolean
+}
+
+export type JobStage = 'queued' | 'running' | 'select' | 'mast_search' | 'mast_register' | 'download' | 'bin' | 'gpu' | 'done' | 'empty' | 'error' | string
+
+export interface JobView {
+  job: string
+  status: string
+  stage: JobStage
+  detail?: string
+  elapsed_s?: number
+  png_url?: string
+  error?: string
+  message?: string
+  request?: Record<string, unknown>
+  result?: {
+    key: string
+    png: string
+    wcs: SkyboxWcs
+    programs?: number[]
+    cells?: Record<string, string[]>
+    timing?: Record<string, number>
+    cached?: boolean
+    profile?: Record<string, unknown>
+    reason?: string
+    telescope?: Telescope
+    /** The request as the API ran it; `filters` after the automatic choice. */
+    request?: { filters?: string[] | string } & Record<string, unknown>
+    /** JWST: the filters with public L3 products in the box, and the automatic choice. */
+    jwst?: { filters_auto?: string[]; exclusive_access_products?: number }
+    /** MAST download of the job (fetch=true). */
+    fetch?: { download?: { done?: number; failed?: number }; download_gb?: number }
+  }
+}
+
+export interface ProfilePreset {
+  name: string
+  mode: string
+  doc?: string
+}
+
+export async function health(signal?: AbortSignal): Promise<{ ok: boolean; detail: string }> {
+  try {
+    const r = await fetch(`${SKYBOX_URL}/health`, { signal })
+    if (!r.ok) return { ok: false, detail: apiError('/health', r.status) }
+    const j = (await r.json()) as { ok?: boolean; gpu_daemon?: { ok?: boolean } }
+    const gpu = j.gpu_daemon?.ok
+    return { ok: !!j.ok, detail: j.ok ? (gpu ? 'API and GPU daemon ready' : 'API ready; GPU daemon not ready') : 'API reports not ready' }
+  } catch (e) {
+    return { ok: false, detail: `${SKYBOX_URL} does not answer (${e instanceof Error ? e.message : String(e)})` }
+  }
+}
+
+export async function profiles(filters: string[]): Promise<ProfilePreset[]> {
+  const r = await fetch(`${SKYBOX_URL}/profiles?filters=${encodeURIComponent(filters.join(','))}`)
+  if (!r.ok) throw new Error(`/profiles: HTTP ${r.status}`)
+  const j = (await r.json()) as { presets?: Record<string, ProfilePreset> } & Record<string, ProfilePreset>
+  const p = j.presets ?? j
+  return Object.entries(p).map(([name, v]) => ({ ...v, name: v?.name ?? name }))
+}
+
+/**
+ * The request for a view: the box is the view (capped), one output pixel per screen pixel, never finer than
+ * the native coadd pixel, each side at most MAX_SIDE_PX.
+ */
+export function requestForView(ra: number, dec: number, fovXdeg: number, fovYdeg: number, widthPx: number, opts: { profile: string; fetch: boolean; filters?: string[]; telescope?: Telescope }): SkyboxRequest {
+  const w = fovXdeg * 60
+  const h = fovYdeg * 60
+  let scale = Math.max(NATIVE_SCALE, (w * 60) / Math.max(1, widthPx))
+  const side = Math.max(w, h) * 60
+  if (side / scale > MAX_SIDE_PX) scale = side / MAX_SIDE_PX
+  const telescope = opts.telescope ?? 'roman'
+  const filters = opts.filters ?? (telescope === 'roman' ? ['F213', 'F158', 'F062'] : [])
+  return { telescope, ra, dec, w: +w.toFixed(4), h: +h.toFixed(4), scale: +scale.toFixed(4), filters, profile: opts.profile, fetch: opts.fetch }
+}
+
+export function sidePx(q: SkyboxRequest): [number, number] {
+  return [Math.round((q.w * 60) / q.scale), Math.round((q.h * 60) / q.scale)]
+}
+
+export async function start(q: SkyboxRequest, signal?: AbortSignal): Promise<JobView> {
+  const u = new URLSearchParams({
+    ra: String(q.ra),
+    dec: String(q.dec),
+    w: String(q.w),
+    h: String(q.h),
+    scale: String(q.scale),
+    profile: q.profile,
+    fetch: String(q.fetch),
+  })
+  if (q.filters.length) u.set('filters', q.filters.join(','))
+  if (q.telescope && q.telescope !== 'roman') u.set('telescope', q.telescope)
+  const r = await fetch(`${SKYBOX_URL}/skybox?${u}`, { signal })
+  const j = (await r.json()) as JobView & { detail?: unknown }
+  if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : `HTTP ${r.status}`)
+  return j
+}
+
+/** Long-poll a job until it ends (done, empty, error). onUpdate gets every intermediate view. */
+export async function follow(job: string, onUpdate: (v: JobView) => void, signal?: AbortSignal): Promise<JobView> {
+  for (;;) {
+    const r = await fetch(`${SKYBOX_URL}/jobs/${encodeURIComponent(job)}?wait=20`, { signal })
+    if (!r.ok) throw new Error(`/jobs/${job}: HTTP ${r.status}`)
+    const v = (await r.json()) as JobView
+    onUpdate(v)
+    if (['done', 'empty', 'error'].includes(v.status)) return v
+  }
+}
+
+export function fileUrl(pngUrl: string): string {
+  return pngUrl.startsWith('http') ? pngUrl : `${SKYBOX_URL}${pngUrl}`
+}
+
+/**
+ * FITS WCS keywords for Aladin's A.image. The API WCS is for the FITS orientation (row 0 = south); the PNG is
+ * that array flipped vertically. `pngRowZeroIsNorth` says which convention Aladin uses for the image rows:
+ * if Aladin takes PNG row 0 as FITS row 1 (south), the WCS must be flipped to match the PNG.
+ * Checked on 2026-12-09 (Aladin Lite 3.9.5): flipForPng = false is correct. A 4' x 3' box centred 1' north of
+ * the NGC 1316 nucleus put the nucleus on its catalogue position; with the flip it showed 2' too far north.
+ */
+export function aladinWcs(w: SkyboxWcs, flipForPng: boolean): Record<string, number | string> {
+  const [W, H] = w.naxis
+  const k: Record<string, number | string> = {
+    NAXIS: 2,
+    NAXIS1: W,
+    NAXIS2: H,
+    CTYPE1: w.ctype[0],
+    CTYPE2: w.ctype[1],
+    CRVAL1: w.crval[0],
+    CRVAL2: w.crval[1],
+    CRPIX1: w.crpix[0],
+    CRPIX2: w.crpix[1],
+    CDELT1: w.cdelt[0],
+    CDELT2: w.cdelt[1],
+    PC1_1: w.pc[0][0],
+    PC1_2: w.pc[0][1],
+    PC2_1: w.pc[1][0],
+    PC2_2: w.pc[1][1],
+    RADESYS: 'ICRS',
+    EQUINOX: 2000,
+  }
+  if (flipForPng) {
+    // pixel y' = H + 1 - y: the reference pixel moves, and the y axis changes sign
+    k.CRPIX2 = H + 1 - w.crpix[1]
+    k.PC1_2 = -w.pc[0][1]
+    k.PC2_2 = -w.pc[1][1]
+  }
+  return k
+}
+
+/** Largest box side the app requests (arcmin): a 40' box over 270 skycells took 255 s cold. */
+export const MAX_BOX_ARCMIN = 60
+
+/** One render request of this session and its job state. */
+export interface RenderJob {
+  /** Local id: stays the same for the life of the row (two rows can get the same API job when the API caches). */
+  id: string
+  /** API job id, once the API accepted the request. */
+  job?: string
+  /** Render key (result.key; jobs[].key of a batch): the input of POST /composite. */
+  key?: string
+  req: SkyboxRequest
+  started: number
+  status: string
+  stage: JobStage
+  detail?: string
+  elapsedS?: number
+  error?: string
+  result?: JobView['result']
+  pngUrl?: string
+  shown: boolean
+  /** Tile index in its batch. */
+  idx?: number
+  /** Region batch id, when the job is one tile of a batch. */
+  batch?: string
+  /** Skycell name, when the tile is one skycell. */
+  skycell?: string
+  /** Pair id: a Roman and a JWST render of the same box (pixel-aligned), for the compare view. */
+  pair?: string
+  /** The job went through a MAST download stage: the skycell list changes after it. */
+  downloaded?: boolean
+}
+
+/** Job states that do not change again. "planned": not yet sent (a batch tile); "cancelled": never sent. */
+export const ENDED = new Set(['done', 'empty', 'error', 'cancelled'])
+export const isEnded = (status: string) => ENDED.has(status)
+
+/** Box corners [ra, dec] (top-left, top-right, bottom-right, bottom-left), north up, east left, gnomonic. */
+export function boxCorners(q: Pick<SkyboxRequest, 'ra' | 'dec' | 'w' | 'h'>): [number, number][] {
+  const d2r = Math.PI / 180
+  const a0 = q.ra * d2r
+  const d0 = q.dec * d2r
+  const hx = ((q.w / 2) * Math.PI) / (180 * 60)
+  const hy = ((q.h / 2) * Math.PI) / (180 * 60)
+  // tangent-plane offsets: x positive to the east (left on the sky)
+  const pts: [number, number][] = [
+    [hx, hy],
+    [-hx, hy],
+    [-hx, -hy],
+    [hx, -hy],
+  ]
+  return pts.map(([x, y]) => {
+    const rho = Math.hypot(x, y)
+    const c = Math.atan(rho)
+    const dec = Math.asin(Math.cos(c) * Math.sin(d0) + (y * Math.sin(c) * Math.cos(d0)) / rho)
+    const ra = a0 + Math.atan2(x * Math.sin(c), rho * Math.cos(d0) * Math.cos(c) - y * Math.sin(d0) * Math.sin(c))
+    return [(((ra / d2r) % 360) + 360) % 360, dec / d2r]
+  })
+}
+
+export const STAGE_TEXT: Record<string, string> = {
+  planned: 'waiting to start',
+  cancelled: 'cancelled',
+  queued: 'waiting in the queue',
+  running: 'running',
+  select: 'selecting skycells',
+  mast_search: 'searching MAST',
+  mast_register: 'registering MAST files',
+  download: 'downloading coadds from MAST',
+  bin: 'loading and binning skycells (C240)',
+  gpu: 'resampling and stretching (big-dumb GPU)',
+  done: 'done',
+  empty: 'no Roman data in this box',
+  error: 'failed',
+}
+
+/** Filter choices for a render: the colour set (red, green, blue = longest to shortest) or one filter (gray). */
+export const FILTER_CHOICES: { id: string; label: string; filters: string[] }[] = [
+  { id: 'rgb', label: 'Colour: F213, F158, F062', filters: ['F213', 'F158', 'F062'] },
+  ...['F062', 'F087', 'F106', 'F129', 'F146', 'F158', 'F184', 'F213'].map((f) => ({ id: f, label: `${f} only`, filters: [f] })),
+]
+
+export type CellFilterState = 'local' | 'registered' | 'mast'
+
+/** One Roman L3 skycell that the pipeline knows (GET /renderable). */
+export interface RenderableCell {
+  skycell: string
+  program: number
+  ra: number
+  dec: number
+  s_region: [number, number][] | null
+  filters: Record<string, CellFilterState>
+  exptime?: Record<string, number>
+  /** All requested filters on the C240: renders in seconds. */
+  ready: boolean
+  /** All requested filters known (on the C240 or in MAST): renders with the MAST download on. */
+  renderable: boolean
+}
+
+export interface RenderableIndex {
+  generated: string
+  /** [oldest, newest] refresh of the MAST inventory, or nulls while it does not exist. */
+  inventory_refreshed: [string | null, string | null] | null
+  cells: RenderableCell[]
+  error: string | null
+}
+
+export async function renderable(filters: string[], signal?: AbortSignal): Promise<RenderableIndex> {
+  try {
+    const r = await fetch(`${SKYBOX_URL}/renderable?filters=${encodeURIComponent(filters.join(','))}`, { signal })
+    if (!r.ok) throw new Error(apiError('/renderable', r.status))
+    const j = (await r.json()) as { generated: string; inventory_refreshed?: [string | null, string | null]; skycells: RenderableCell[] }
+    return { generated: j.generated, inventory_refreshed: j.inventory_refreshed ?? null, cells: j.skycells ?? [], error: null }
+  } catch (e) {
+    return { generated: '', inventory_refreshed: null, cells: [], error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/** One observed field of one program: its skycells within FIELD_DEG of each other's first member. */
+export interface DataField {
+  key: string
+  program: number
+  ra: number
+  dec: number
+  /** Degrees across, for "go to". */
+  size: number
+  cells: RenderableCell[]
+  ready: number
+  download: number
+  /** Filters on the C240 in this field (any skycell). */
+  localFilters: string[]
+  /** Filters known in this field (C240 or MAST). */
+  knownFilters: string[]
+}
+
+const FIELD_DEG = 2
+
+export function dataFields(cells: RenderableCell[]): DataField[] {
+  const d2r = Math.PI / 180
+  const sep = (a: number, b: number, c: number, d: number) =>
+    Math.acos(Math.min(1, Math.sin(b * d2r) * Math.sin(d * d2r) + Math.cos(b * d2r) * Math.cos(d * d2r) * Math.cos((a - c) * d2r))) / d2r
+  const groups: RenderableCell[][] = []
+  for (const c of cells) {
+    const g = groups.find((g) => g[0].program === c.program && sep(g[0].ra, g[0].dec, c.ra, c.dec) < FIELD_DEG)
+    if (g) g.push(c)
+    else groups.push([c])
+  }
+  return groups
+    .map((g) => {
+      let x = 0
+      let y = 0
+      let z = 0
+      for (const c of g) {
+        x += Math.cos(c.dec * d2r) * Math.cos(c.ra * d2r)
+        y += Math.cos(c.dec * d2r) * Math.sin(c.ra * d2r)
+        z += Math.sin(c.dec * d2r)
+      }
+      const ra = ((Math.atan2(y, x) / d2r) % 360 + 360) % 360
+      const dec = Math.atan2(z, Math.hypot(x, y)) / d2r
+      const size = Math.max(0.15, 2 * Math.max(...g.map((c) => sep(ra, dec, c.ra, c.dec))) + 0.1)
+      const local = new Set<string>()
+      const known = new Set<string>()
+      for (const c of g)
+        for (const [f, st] of Object.entries(c.filters)) {
+          known.add(f)
+          if (st === 'local') local.add(f)
+        }
+      return {
+        key: `${g[0].program}:${g[0].skycell}`,
+        program: g[0].program,
+        ra,
+        dec,
+        size,
+        cells: g,
+        ready: g.filter((c) => c.ready).length,
+        download: g.filter((c) => !c.ready && c.renderable).length,
+        localFilters: [...local].sort(),
+        knownFilters: [...known].sort(),
+      }
+    })
+    .sort((a, b) => b.ready - a.ready || b.download - a.download || a.program - b.program)
+}
+
+/** One dynamic HiPS layer of the render API (GET /hips): tiles rendered on demand from all local L3 data. */
+export interface DynamicLayer {
+  layer: string
+  profile: string
+  filters: string[]
+  url: string
+}
+
+export async function dynamicLayers(): Promise<DynamicLayer[]> {
+  try {
+    const r = await fetch(`${SKYBOX_URL}/hips`)
+    if (!r.ok) return []
+    const j = (await r.json()) as { layers?: DynamicLayer[] }
+    return j.layers ?? []
+  } catch {
+    return []
+  }
+}
+
+export const telescopeOf = (q: SkyboxRequest): Telescope => q.telescope ?? 'roman'
+export const TELESCOPE_TEXT: Record<Telescope, string> = { roman: 'Roman', jwst: 'JWST', mix: 'Roman and JWST mixed' }
+
+/** The filters a finished job used (after the API's automatic choice), else the request's. */
+export const usedFilters = (r: RenderJob): string[] => {
+  const f = r.result?.request?.filters
+  return Array.isArray(f) ? (f as string[]) : typeof f === 'string' ? f.split(',') : r.req.filters
+}
+
+/** JWST filter choices: the API's automatic choice, common NIRCam colour sets (red, green, blue), single filters. */
+export const JWST_FILTER_CHOICES: { id: string; label: string; filters: string[] }[] = [
+  { id: 'auto', label: 'Automatic', filters: [] },
+  { id: 'f444-277-150', label: 'F444W / F277W / F150W', filters: ['F444W', 'F277W', 'F150W'] },
+  { id: 'f356-200-115', label: 'F356W / F200W / F115W', filters: ['F356W', 'F200W', 'F115W'] },
+  { id: 'f444-200-090', label: 'F444W / F200W / F090W', filters: ['F444W', 'F200W', 'F090W'] },
+  ...['F090W', 'F115W', 'F150W', 'F200W', 'F277W', 'F356W', 'F410M', 'F444W', 'F770W', 'F1000W', 'F1500W', 'F2100W'].map((f) => ({ id: f, label: `${f} only`, filters: [f] })),
+]
+
+export interface JwstProduct {
+  filename: string
+  obs_id: string
+  program: number
+  instrument: string
+  target: string
+  t_exptime: number
+  size: number | null
+  local: boolean
+  chosen: boolean
+}
+
+export interface JwstCoverage {
+  filters: Record<string, { coverage: number; products: JwstProduct[] }>
+  auto_filters: string[]
+  exclusive_access_products: number
+}
+
+/** Public JWST L3 images in a box (w, h in arcmin). The first call in a new area runs a MAST search (16 to 30 s). */
+export async function jwstCoverage(ra: number, dec: number, w: number, h: number, signal?: AbortSignal): Promise<JwstCoverage> {
+  const r = await fetch(`${SKYBOX_URL}/jwst/coverage?ra=${ra}&dec=${dec}&w=${w}&h=${h}`, { signal })
+  if (!r.ok) throw new Error(apiError('/jwst/coverage', r.status))
+  return (await r.json()) as JwstCoverage
+}
+
+// ---------------------------------------------------------------- batches, exports, composites (server side)
+
+async function send<T>(method: 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  const r = await fetch(`${SKYBOX_URL}${path}`, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const j = (await r.json().catch(() => ({}))) as T & { detail?: unknown }
+  if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : apiError(path, r.status))
+  return j
+}
+
+/** GET an API path ("/files/x.json") or a full URL as JSON. */
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const r = await fetch(fileUrl(path), { signal })
+  if (!r.ok) throw new Error(apiError(path.split('?')[0], r.status))
+  return (await r.json()) as T
+}
+
+export interface TileBox {
+  ra: number
+  dec: number
+  w: number
+  h: number
+  scale: number
+}
+
+export interface BatchJob {
+  job: string
+  idx: number
+  skycell: string | null
+  tile: TileBox
+  status: string
+  stage: string
+  detail: string | null
+  png_url: string | null
+  key: string | null
+  /** Files this tile downloaded from MAST. */
+  downloaded: number
+  error: string | null
+}
+
+export interface BatchView {
+  id: string
+  label: string
+  status: 'queued' | 'running' | 'done' | 'cancelled' | 'error' | string
+  counts: Record<string, number>
+  n: number
+  downloaded_files: number
+  download_gb: number
+  budget_gb: number
+  /** The download budget is used up: the remaining tiles render with fetch=false. */
+  budget_reached: boolean
+  elapsed_s: number
+  jobs?: BatchJob[]
+  error?: string
+}
+
+/** POST /batch: tiles (explicit boxes) or skycells (names; the server takes each skycell's box). At most 400. */
+export interface BatchRequest {
+  tiles?: TileBox[]
+  skycells?: string[]
+  scale?: number
+  telescope: Telescope
+  filters?: string[]
+  profile: string
+  fetch: boolean
+  label: string
+  budget_gb?: number
+}
+
+export const BATCH_ENDED = new Set(['done', 'cancelled', 'error'])
+
+// POST bodies take filters as a JSON list or a comma string (the API accepts both since 2026-12-09); an empty
+// list means the API's automatic choice, so it is left out
+export const startBatch = (q: BatchRequest) => send<BatchView>('POST', '/batch', { ...q, filters: q.filters?.length ? q.filters : undefined })
+export const cancelBatch = (id: string) => send<BatchView>('DELETE', `/batch/${encodeURIComponent(id)}`)
+
+/** Long-poll a batch until it ends; onUpdate gets each view (with the jobs list). */
+export async function followBatch(id: string, onUpdate: (v: BatchView) => void, signal?: AbortSignal): Promise<BatchView> {
+  for (;;) {
+    const v = await getJson<BatchView>(`/batch/${encodeURIComponent(id)}?wait=60`, signal)
+    onUpdate(v)
+    if (BATCH_ENDED.has(v.status)) return v
+  }
+}
+
+export interface ExportFile {
+  bytes: number
+  url: string
+  levels?: [number, number][]
+}
+
+export interface ExportView {
+  id: string
+  label?: string
+  status: string
+  stage?: string
+  /** For example "12/64 blocks, 80 s, about 340 s left". */
+  detail?: string | null
+  size_px?: [number, number]
+  files?: Record<string, ExportFile>
+  meta_url?: string
+  elapsed_s?: number
+  error?: string
+  request?: Record<string, unknown>
+}
+
+/** Export limits of the API: 65,536 px a side and 2.2 Gpx in all; PNG and FITS at most 16,384 px a side. */
+export const EXPORT_MAX_SIDE = 65536
+export const EXPORT_MAX_PX = 2.2e9
+export const EXPORT_PNG_MAX_SIDE = 16384
+
+export interface ExportRequest {
+  /** A box (w, h in arcmin), or a finished batch (the box around its tiles, with its settings). */
+  ra?: number
+  dec?: number
+  w?: number
+  h?: number
+  scale?: number
+  batch?: string
+  telescope?: Telescope
+  filters?: string[]
+  profile?: string
+  fetch?: boolean
+  formats: ('tiff' | 'png' | 'fits')[]
+  overlay?: { telescope: Telescope; filters?: string[]; profile?: string; opacity: number }
+  label: string
+}
+
+export const startExport = (q: ExportRequest) =>
+  send<ExportView>('POST', '/export', {
+    ...q,
+    filters: q.filters?.length ? q.filters : undefined,
+    overlay: q.overlay ? { ...q.overlay, filters: q.overlay.filters?.length ? q.overlay.filters : undefined } : undefined,
+  })
+export const cancelExport = (id: string) => send<ExportView>('DELETE', `/export/${encodeURIComponent(id)}`)
+
+export async function followExport(id: string, onUpdate: (v: ExportView) => void, signal?: AbortSignal): Promise<ExportView> {
+  for (;;) {
+    const v = await getJson<ExportView>(`/export/${encodeURIComponent(id)}?wait=60`, signal)
+    onUpdate(v)
+    if (['done', 'error', 'cancelled'].includes(v.status)) return v
+  }
+}
+
+/** The WCS of an export's PNG: the same convention as a skybox WCS (FITS rows; aladinWcs with flip = false). */
+export const exportWcs = (metaUrl: string) => getJson<{ wcs: SkyboxWcs }>(metaUrl).then((m) => m.wcs)
+
+/** The WCS of a finished render, from its JSON sidecar (batch jobs do not carry it). `pngUrl` is the API path. */
+export const renderWcs = (pngUrl: string) => getJson<{ wcs: SkyboxWcs }>(pngUrl.replace(/\.png$/, '.json')).then((m) => m.wcs)
+
+export interface CompositeView {
+  key: string
+  png: string
+  png_url: string
+  wcs: SkyboxWcs
+}
+
+/** POST /composite: `top` over `base` (both render keys on the same grid) at an opacity. */
+export const composite = (base: string, top: string, opacity: number) => send<CompositeView>('POST', '/composite', { base, top, opacity, mode: 'overlay' })
+
+export const fmtBytes = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(b / 1e3))} kB`)

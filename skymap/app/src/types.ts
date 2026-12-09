@@ -1,0 +1,220 @@
+import type { CatObject } from './objects'
+import type { RenderableCell } from './skybox'
+
+export type Ring = [number, number][]
+
+export interface RomanVisit {
+  id: string
+  program: number
+  title: string
+  filters: string[]
+  types: string[]
+  t0: string
+  t1: string
+  n_exp: number
+  n_det: number
+  area_deg2: number
+  ra: number
+  dec: number
+  rings: Ring[]
+}
+
+export interface JwstVisit {
+  id: string
+  program: number
+  observation: number
+  visit: number
+  target: string
+  title: string
+  instruments: string[]
+  filters: string[]
+  t0: string
+  t1: string
+  n_exp: number
+  area_deg2: number
+  ra: number
+  dec: number
+  recent: boolean
+  rings: Ring[]
+}
+
+/** The part of one JWST visit that Roman visits of one field cluster cover. */
+export interface Overlap {
+  id: string
+  jwst: string
+  jwst_program: number
+  jwst_target: string
+  jwst_instruments: string[]
+  jwst_t0: string
+  roman_programs: number[]
+  roman_visits: number
+  roman_example: string
+  roman_filters: string[]
+  roman_t0: string
+  roman_t1: string
+  area_arcmin2: number
+  ra: number
+  dec: number
+  rings: Ring[]
+}
+
+export interface OverlapGroup {
+  roman_program: number
+  roman_title: string
+  jwst_program: number
+  jwst_targets: string[]
+  pairs: number
+  roman_visits: number
+  jwst_visits: number
+  roman_dates: [string, string]
+  jwst_dates: [string, string]
+}
+
+export interface ScheduleVisit {
+  visit_id: string
+  program: number
+  observation: number
+  visit: number
+  pcs_mode: string
+  visit_type: string
+  start: string
+  end: string
+  duration_s: number
+  instrument: string
+  parallels: string[]
+  target: string
+  category: string
+  keywords: string
+  ra: number | null
+  dec: number | null
+  coord_source: string
+}
+
+export interface Schedule {
+  generated: string
+  source_files: string[]
+  visits: ScheduleVisit[]
+}
+
+export interface Meta {
+  generated: string
+  roman: {
+    detector_rows: number
+    sky_visits: number
+    programs: number
+    latest_exposure: {
+      fileSetName: string
+      program: number
+      program_title: string
+      exposure_type: string
+      optical_element: string
+      exposure_start_time: string
+    }
+    latest_sky_visit: RomanVisit | null
+    moc_area_deg2: number
+  }
+  jwst: {
+    rows_recent: number
+    rows_near_roman: number
+    visits: number
+    visits_recent: number
+    latest_exposure: string | null
+    moc_area_deg2: number
+  }
+  overlap: {
+    pairs: number
+    roman_visits: number
+    jwst_visits: number
+    regions: number
+    program_pairs: number
+    roman_programs: number[]
+    jwst_programs: number[]
+    moc_area_deg2: number
+  }
+  jwst_rows_without_footprint: number
+  sources: Record<string, unknown>
+  moc_depth: number
+}
+
+/** One HiPS tile set made by the local pipeline (src/roman_pipeline/hips.py, record hips.json). */
+export interface RomanProduct {
+  id: string
+  title: string
+  /** Directory of the HiPS, relative to the products base URL. */
+  path: string
+  kind: string
+  program: number
+  filters: string[]
+  rgb: boolean
+  balance?: string | null
+  /** Display profile of the mosaic (pipeline docs/profiles.md), e.g. core, lsb. */
+  profile_name?: string
+  binning?: number
+  region?: string
+  n_cells?: number
+  ra: number
+  dec: number
+  fov_deg: number
+  /** Image corners (RA, Dec), order: south-east, south-west, north-west, north-east of the unflipped array. */
+  corners: [number, number][]
+  hips_order: number
+  hips_order_min: number
+  hips_pixel_arcsec: number
+  image_pixel_arcsec: number
+  image_shape: [number, number]
+  tiles: number
+  area_deg2: number
+  format: string
+  built: string
+  description?: string
+}
+
+export interface ProductIndex {
+  /** Absolute or page-relative URL of the HiPS root (index.json and one directory per product). */
+  base: string
+  generated: string | null
+  products: RomanProduct[]
+  /** Why the index did not load, if it did not. */
+  error: string | null
+}
+
+export interface SkyData {
+  meta: Meta
+  roman: RomanVisit[]
+  jwst: JwstVisit[]
+  overlaps: Overlap[]
+  groups: OverlapGroup[]
+  schedule: Schedule
+  mocs: { roman: object; jwst: object; overlap: object }
+  imagery: ProductIndex
+  constellations: { lines: [number, number][][]; names: { id: string; name: string; rank: number; ra: number; dec: number }[] }
+}
+
+/** count: entries that share the clicked outline (repeat visits of one field); item is the newest. */
+export type Selection =
+  | { kind: 'roman'; item: RomanVisit; count?: number }
+  | { kind: 'jwst'; item: JwstVisit; count?: number }
+  | { kind: 'overlap'; item: Overlap; count?: number }
+  | { kind: 'schedule'; item: ScheduleVisit }
+  | { kind: 'product'; item: RomanProduct }
+  | { kind: 'skycell'; item: RenderableCell }
+  | { kind: 'object'; item: CatObject }
+  | null
+
+export interface Layers {
+  romanMoc: boolean
+  jwstMoc: boolean
+  overlapMoc: boolean
+  romanFoot: boolean
+  jwstFoot: boolean
+  overlapFoot: boolean
+  schedule: boolean
+  jwstAllTime: boolean
+  constellations: boolean
+  /** Pipeline imagery (HiPS) layers and their outlines. */
+  imagery: boolean
+  /** Roman L3 skycells that the render API knows, coloured by render state. */
+  renderable: boolean
+  /** Catalogued objects (OpenNGC, bright stars) in the view, below OBJ_MAX_FOV. */
+  objects: boolean
+}

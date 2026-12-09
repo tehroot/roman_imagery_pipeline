@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+skymap/.cache/
+skymap/.build.log
+.DS_Store
+# Generated files (user decision 2026-12-09: not tracked)
+skymap/app/node_modules/
+skymap/app/dist/
+skymap/app/public/data/
+skymap/__pycache__/
+skymap/skymap/
+# Real host addresses and user (template: deploy/local.env.example)
+deploy/local.env
+*.env.local
+.env.local

@@ -1,0 +1,2514 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import SkyView, { CLEAN_FOV, COLORS, productUrl, sepDeg, type GotoTarget, type InitialView, type ViewState } from './SkyView'
+import * as cat from './objects'
+import * as skybox from './skybox'
+import * as batchLib from './batch'
+import type { Box, Region, SplitMode } from './batch'
+import type { RenderJob } from './skybox'
+import { fmtAge, fmtDuration, fmtRaDec, fmtUtc, loadSkyData } from './data'
+import type { Layers, OverlapGroup, RomanProduct, RomanVisit, ScheduleVisit, Selection, SkyData } from './types'
+
+const SURVEYS: [string, string][] = [
+  ['P/DSS2/color', 'DSS2 color (optical)'],
+  ['P/2MASS/color', '2MASS color (near-infrared)'],
+  ['P/PanSTARRS/DR1/color-z-zg-g', 'Pan-STARRS DR1 color'],
+  ['P/allWISE/color', 'AllWISE color (mid-infrared)'],
+]
+const PROJECTIONS: [string, string][] = [
+  ['SIN', 'Globe (orthographic)'],
+  ['AIT', 'Aitoff (all sky)'],
+  ['MOL', 'Mollweide (all sky)'],
+  ['TAN', 'Gnomonic'],
+]
+
+let gotoSeq = 0
+
+/** The JWST visit to show as "the pointing": the current visit, else the next one, else the last one with a position. */
+function jwstPointing(data: SkyData, now: number): ScheduleVisit | null {
+  const vs = data.schedule.visits.filter((v) => v.ra != null)
+  return (
+    vs.find((v) => Date.parse(v.start) <= now && now < Date.parse(v.end)) ??
+    vs.find((v) => Date.parse(v.start) > now) ??
+    [...vs].reverse().find((v) => Date.parse(v.end) <= now) ??
+    null
+  )
+}
+
+const START_FOV = 70
+
+/** Start view from the URL fragment: #product=<id>, or #ra=<deg>&dec=<deg>&fov=<deg>. */
+function hashView(data: SkyData): { view: InitialView; product: RomanProduct | null } | null {
+  const h = new URLSearchParams(window.location.hash.slice(1))
+  const pid = h.get('product')
+  if (pid) {
+    const p = data.imagery.products.find((x) => x.id === pid)
+    if (p) return { view: { ra: p.ra, dec: p.dec, fov: Number(h.get('fov')) || p.fov_deg }, product: p }
+  }
+  const ra = Number(h.get('ra'))
+  const dec = Number(h.get('dec'))
+  if (h.has('ra') && h.has('dec') && Number.isFinite(ra) && Number.isFinite(dec)) {
+    return { view: { ra, dec, fov: Number(h.get('fov')) || 1 }, product: null }
+  }
+  return null
+}
+
+/** One sky field of a Roman program: visits whose centres are within FIELD_JOIN_DEG of the first visit of the field. */
+interface ProgramField {
+  ra: number
+  dec: number
+  fov: number
+  visits: RomanVisit[]
+  newest: RomanVisit
+}
+
+const FIELD_JOIN_DEG = 3
+
+/** The sky fields of one Roman program, largest (most visits) first. A program can observe several far-apart fields. */
+function programFields(data: SkyData, program: number): ProgramField[] {
+  const groups: RomanVisit[][] = []
+  for (const v of data.roman) {
+    if (v.program !== program) continue
+    const g = groups.find((g) => sepDeg(g[0].ra, g[0].dec, v.ra, v.dec) < FIELD_JOIN_DEG)
+    if (g) g.push(v)
+    else groups.push([v])
+  }
+  return groups
+    .map((vs) => {
+      // centre: mean unit vector of the visit centres (safe across RA 0/360)
+      const r = Math.PI / 180
+      let x = 0, y = 0, z = 0
+      for (const v of vs) {
+        x += Math.cos(v.dec * r) * Math.cos(v.ra * r)
+        y += Math.cos(v.dec * r) * Math.sin(v.ra * r)
+        z += Math.sin(v.dec * r)
+      }
+      const ra = ((Math.atan2(y, x) / r) + 360) % 360
+      const dec = Math.atan2(z, Math.hypot(x, y)) / r
+      // field of view: all visit corners plus a margin; one WFI visit is about 0.8 deg across
+      let rad = 0
+      for (const v of vs) for (const ring of v.rings) for (const [a, d] of ring) rad = Math.max(rad, sepDeg(ra, dec, a, d))
+      const newest = vs.reduce((a, b) => (b.t1 > a.t1 ? b : a))
+      return { ra, dec, fov: Math.min(60, Math.max(0.6, rad * 2.4)), visits: vs, newest }
+    })
+    .sort((a, b) => b.visits.length - a.visits.length)
+}
+
+/** Products of one region overlap: only one of them shows at a time (the last layer would cover the others). */
+const regionOf = (p: RomanProduct) => p.region ?? p.id.split('_')[1] ?? p.id
+
+/** Default image per region: colour before gray, finer binning first, then the newest. */
+function defaultShown(products: RomanProduct[]): string[] {
+  const best = new Map<string, RomanProduct>()
+  const rank = (p: RomanProduct) => [p.rgb && p.profile_name !== 'lsb' ? 0 : 1, p.binning ?? 99, -Date.parse(p.built)]
+  for (const p of products) {
+    const cur = best.get(regionOf(p))
+    if (!cur) {
+      best.set(regionOf(p), p)
+      continue
+    }
+    const a = rank(p)
+    const b = rank(cur)
+    const i = a.findIndex((v, k) => v !== b[k])
+    if (i >= 0 && a[i] < b[i]) best.set(regionOf(p), p)
+  }
+  return [...best.values()].map((p) => p.id)
+}
+
+/** Shown ids with `p` as the one image of its region. */
+function showOnly(shown: string[], products: RomanProduct[], p: RomanProduct): string[] {
+  const reg = regionOf(p)
+  const other = new Set(products.filter((x) => regionOf(x) === reg && x.id !== p.id).map((x) => x.id))
+  return [...shown.filter((id) => !other.has(id) && id !== p.id), p.id]
+}
+
+/** True if (ra, dec) is inside the product image. Tangent-plane test about the product centre (images are < 5 deg). */
+function productContains(p: RomanProduct, ra: number, dec: number): boolean {
+  const d2r = Math.PI / 180
+  const a0 = p.ra * d2r
+  const d0 = p.dec * d2r
+  const proj = (a: number, d: number): [number, number] | null => {
+    const ar = a * d2r
+    const dr = d * d2r
+    const c = Math.sin(d0) * Math.sin(dr) + Math.cos(d0) * Math.cos(dr) * Math.cos(ar - a0)
+    if (c <= 0) return null
+    return [(Math.cos(dr) * Math.sin(ar - a0)) / c, (Math.cos(d0) * Math.sin(dr) - Math.sin(d0) * Math.cos(dr) * Math.cos(ar - a0)) / c]
+  }
+  const q = proj(ra, dec)
+  if (!q) return false
+  const poly = p.corners.map(([a, d]) => proj(a, d))
+  if (poly.some((v) => v == null)) return false
+  let inside = false
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i]!
+    const [xj, yj] = poly[j]!
+    if (yi > q[1] !== yj > q[1] && q[0] < ((xj - xi) * (q[1] - yi)) / (yj - yi) + xi) inside = !inside
+  }
+  return inside
+}
+
+/** Sidebar tabs. Each panel stays mounted when hidden, so its data and its scroll position stay. */
+type Tab = 'find' | 'imagery' | 'renders' | 'coverage' | 'layers'
+const TABS: [Tab, string][] = [
+  ['find', 'Find'],
+  ['imagery', 'Imagery'],
+  ['renders', 'Renders'],
+  ['coverage', 'Coverage'],
+  ['layers', 'Layers'],
+]
+const TAB_KEY = 'skymap.tab'
+
+/** JWST opacity over Roman in a Roman + JWST export. */
+const EXPORT_OVERLAY_OPACITY = 0.6
+
+/** One region batch of this session. Its tiles are RenderJob rows with `batch` = id. */
+export interface BatchInfo {
+  id: string
+  label: string
+  created: number
+  n: number
+  fetch: boolean
+  ra: number
+  dec: number
+  fov: number
+  /** The server batch per telescope (POST /batch): a Roman + JWST pair is two server batches with the same tiles. */
+  server: { tel: skybox.Telescope; id: string | null; status?: string; error?: string; downloadGb?: number; budgetReached?: boolean }[]
+}
+
+/** One stitched export of this session (POST /export). */
+export interface ExportInfo {
+  id: string
+  label: string
+  view: skybox.ExportView
+  /** The PNG shows on the map (needs `wcs`, read from meta.json). */
+  shown: boolean
+  wcs?: skybox.SkyboxWcs
+  error?: string
+}
+
+let batchSeq = 0
+
+export default function App() {
+  const [data, setData] = useState<SkyData | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  const [sel, setSel] = useState<Selection>(null)
+  const [target, setTarget] = useState<GotoTarget | null>(null)
+  const [survey, setSurvey] = useState(SURVEYS[0][0])
+  const [blend, setBlend] = useState(true)
+  const [sky, setSky] = useState(true)
+  const [projection, setProjection] = useState('SIN')
+  const [fov, setFov] = useState(START_FOV)
+  const [tab, setTabState] = useState<Tab>(() => {
+    const t = localStorage.getItem(TAB_KEY)
+    return TABS.some(([k]) => k === t) ? (t as Tab) : 'find'
+  })
+  const setTab = useCallback((t: Tab) => {
+    setTabState(t)
+    localStorage.setItem(TAB_KEY, t)
+  }, [])
+  const [layers, setLayers] = useState<Layers>({
+    romanMoc: true,
+    jwstMoc: true,
+    overlapMoc: true,
+    romanFoot: true,
+    jwstFoot: true,
+    overlapFoot: true,
+    schedule: true,
+    jwstAllTime: true,
+    constellations: true,
+    imagery: true,
+    renderable: true,
+    objects: true,
+  })
+  // Pipeline imagery: null = not yet initialised from the index (then all products show).
+  const [imageryShown, setImageryShown] = useState<string[] | null>(null)
+  const [imageryOpacity, setImageryOpacity] = useState(1)
+  const [imageryClean, setImageryClean] = useState(true)
+  // dynamic Roman tiles from the render API (all local L3 data, any zoom); default: on, profile core
+  const [dynList, setDynList] = useState<skybox.DynamicLayer[]>([])
+  const [dynOn, setDynOn] = useState(true)
+  const [dynLayer, setDynLayer] = useState('core__F213-F158-F062')
+  useEffect(() => {
+    skybox.dynamicLayers().then(setDynList)
+  }, [])
+  const dynUrl = dynOn ? (dynList.find((d) => d.layer === dynLayer)?.url ?? null) : null
+  // memoised: a new array at each render would re-run the SkyView effects that depend on it
+  const shownIds = useMemo(() => imageryShown ?? defaultShown(data?.imagery.products ?? []), [imageryShown, data])
+  // One entry point for selection: selecting a product also makes it the visible image of its region.
+  const select = useCallback(
+    (s: Selection) => {
+      setSel(s)
+      if (s?.kind === 'product' && data) {
+        const prods = data.imagery.products
+        setImageryShown((cur) => showOnly(cur ?? defaultShown(prods), prods, s.item))
+      }
+    },
+    [data],
+  )
+
+  // ---- render API: state, settings and presets
+  const [api, setApi] = useState<{ ok: boolean; detail: string } | null>(null)
+  const [presets, setPresets] = useState<skybox.ProfilePreset[]>([])
+  useEffect(() => {
+    skybox.health().then(setApi)
+    skybox.profiles(['F213', 'F158', 'F062']).then(setPresets, () => setPresets([]))
+  }, [])
+  const viewRef = useRef<(() => ViewState) | null>(null)
+  const [renders, setRenders] = useState<RenderJob[]>([])
+  const [batches, setBatches] = useState<BatchInfo[]>([])
+  const [renderProfile, setRenderProfile] = useState('core')
+  const [renderFetch, setRenderFetch] = useState(true)
+  const [renderFilterId, setRenderFilterId] = useState('rgb')
+  const renderFilters = useMemo(() => (skybox.FILTER_CHOICES.find((c) => c.id === renderFilterId) ?? skybox.FILTER_CHOICES[0]).filters, [renderFilterId])
+  const [renderTel, setRenderTel] = useState<batchLib.TelescopeSet>('roman')
+  const [jwstFilterId, setJwstFilterId] = useState('auto')
+  // mix: one image from filters of both telescopes, each filter from its own telescope
+  const [mixText, setMixText] = useState('F444W, F158, F062')
+  const mixFilters = useMemo(() => mixText.toUpperCase().split(/[\s,/]+/).filter((f) => /^F\d+[A-Z0-9]*$/.test(f)), [mixText])
+  // a JWST filter id is a preset id, or one filter name picked from the coverage list (for example F182M)
+  const jwstFilters = useMemo(() => skybox.JWST_FILTER_CHOICES.find((c) => c.id === jwstFilterId)?.filters ?? (/^F\d+[WMN]2?$/.test(jwstFilterId) ? [jwstFilterId] : []), [jwstFilterId])
+  const filtersFor = useCallback(
+    (t: skybox.Telescope) => (t === 'roman' ? renderFilters : t === 'jwst' ? jwstFilters : mixFilters),
+    [renderFilters, jwstFilters, mixFilters],
+  )
+  /** A Roman and a JWST render of the same box, shown in the compare view. */
+  const [compare, setCompare] = useState<[RenderJob, RenderJob] | null>(null)
+  // Roman L3 skycells the render API knows, with their state for the chosen filters
+  const [cellIndex, setCellIndex] = useState<skybox.RenderableIndex | null>(null)
+  const [cellsSeq, setCellsSeq] = useState(0)
+  useEffect(() => {
+    const ac = new AbortController()
+    skybox.renderable(renderFilters, ac.signal).then((r) => {
+      if (!ac.signal.aborted) setCellIndex(r)
+    })
+    return () => ac.abort()
+  }, [renderFilters, cellsSeq])
+  // After a MAST download the skycell states change. The list is 4 MB: reload it at most once per 5 s.
+  const cellsTimer = useRef<number | undefined>(undefined)
+  const reloadCellsSoon = useCallback(() => {
+    window.clearTimeout(cellsTimer.current)
+    cellsTimer.current = window.setTimeout(() => setCellsSeq((n) => n + 1), 5000)
+  }, [])
+  const cells = useMemo(() => cellIndex?.cells ?? [], [cellIndex])
+  const fields = useMemo(() => skybox.dataFields(cells), [cells])
+  const patchRender = useCallback((id: string, f: (r: RenderJob) => RenderJob) => setRenders((rs) => rs.map((r) => (r.id === id ? f(r) : r))), [])
+
+  /** Send one request to the API and follow the job to its end. The row `id` must exist in `renders`. */
+  const runJob = useCallback(
+    async (id: string, req: skybox.SkyboxRequest) => {
+      patchRender(id, (r) => ({ ...r, status: 'queued', stage: 'queued', started: Date.now() }))
+      try {
+        const j = await skybox.start(req)
+        patchRender(id, (r) => ({ ...r, job: j.job, status: j.status, stage: j.stage }))
+        let downloaded = false
+        const end = await skybox.follow(j.job, (u) => {
+          if (u.stage === 'download') downloaded = true
+          patchRender(id, (r) => ({ ...r, status: u.status, stage: u.stage, detail: u.detail, elapsedS: u.elapsed_s }))
+        })
+        downloaded ||= (end.result?.fetch?.download?.done ?? 0) > 0
+        patchRender(id, (r) => ({
+          ...r,
+          status: end.status,
+          stage: end.stage,
+          detail: end.detail,
+          elapsedS: end.elapsed_s,
+          result: end.result,
+          downloaded,
+          pngUrl: end.png_url ?? (end.result?.png ? `/files/${end.result.png}` : undefined),
+          key: end.result?.key,
+          error: end.status === 'error' ? (end.error ?? end.message ?? end.detail ?? 'render failed') : end.status === 'empty' ? (end.result?.reason ?? 'no Roman data in this box') : undefined,
+        }))
+        if (downloaded) reloadCellsSoon() // downloaded coadds make their skycells ready
+      } catch (e) {
+        patchRender(id, (r) => ({ ...r, status: 'error', stage: 'error', error: e instanceof Error ? e.message : String(e) }))
+      }
+    },
+    [patchRender, reloadCellsSoon],
+  )
+
+  /** Render the current view, or a given box (ra, dec in degrees; w, h in arcmin) at the native pixel. */
+  const startRender = useCallback(
+    (box?: Box) => {
+      const v = box ? null : viewRef.current?.()
+      if (!box && !v) return
+      const tels = batchLib.telescopes(renderTel)
+      const pair = tels.length > 1 ? `p${Date.now()}` : undefined
+      const rows: RenderJob[] = tels.map((telescope) => {
+        // the same box and scale for both telescopes: the two PNGs are pixel-aligned
+        const opts = { profile: renderProfile, fetch: renderFetch, filters: filtersFor(telescope), telescope }
+        const req = box
+          ? skybox.requestForView(box.ra, box.dec, box.w / 60, box.h / 60, (box.w * 60) / skybox.NATIVE_SCALE, opts)
+          : skybox.requestForView(v!.ra, v!.dec, Math.min(v!.fovX, skybox.MAX_BOX_ARCMIN / 60), Math.min(v!.fovY, skybox.MAX_BOX_ARCMIN / 60), v!.widthPx, opts)
+        // of a pair, only the Roman image shows on the map at first (the two cover the same box); the compare view shows both
+        return { id: `r${Date.now()}-${telescope}-${Math.random().toString(36).slice(2, 6)}`, req, started: Date.now(), status: 'queued', stage: 'queued', shown: !pair || telescope === 'roman', skycell: box?.skycell, pair }
+      })
+      setRenders((rs) => [...rows, ...rs])
+      for (const r of rows) runJob(r.id, r.req)
+    },
+    [renderProfile, renderFetch, filtersFor, renderTel, runJob],
+  )
+  const renderCell = useCallback((c: skybox.RenderableCell) => startRender(batchLib.cellBox(c)), [startRender])
+
+  // ---- region batches: the server owns the queue (POST /batch); the app follows each batch and updates the rows
+  const dlSeen = useRef(new Set<string>())
+  const applyBatch = useCallback(
+    (local: string, tel: skybox.Telescope, v: skybox.BatchView) => {
+      const jobs = v.jobs ?? []
+      // a tile that downloaded coadds changes the skycell list: reload it (once per tile)
+      let newDownload = false
+      for (const j of jobs) {
+        const k = `${v.id}:${j.idx}`
+        if (j.downloaded > 0 && !dlSeen.current.has(k)) {
+          dlSeen.current.add(k)
+          newDownload = true
+        }
+      }
+      if (newDownload) reloadCellsSoon()
+      const bySkycell = new Map(jobs.filter((j) => j.skycell).map((j) => [j.skycell!, j]))
+      const byIdx = new Map(jobs.map((j) => [j.idx, j]))
+      setRenders((rs) =>
+        rs.map((r) => {
+          if (r.batch !== local || skybox.telescopeOf(r.req) !== tel) return r
+          const j = (r.skycell ? bySkycell.get(r.skycell) : undefined) ?? (r.idx != null ? byIdx.get(r.idx) : undefined)
+          if (!j) return r
+          return {
+            ...r,
+            job: j.job,
+            status: j.status,
+            stage: j.stage,
+            detail: j.detail ?? undefined,
+            pngUrl: j.png_url ?? undefined,
+            key: j.key ?? undefined,
+            downloaded: j.downloaded > 0,
+            req: { ...r.req, ...j.tile },
+            error: j.error ?? (j.status === 'empty' ? 'no data in this tile' : undefined),
+          }
+        }),
+      )
+      setBatches((bs) =>
+        bs.map((b) =>
+          b.id !== local
+            ? b
+            : { ...b, server: b.server.map((x) => (x.tel === tel ? { ...x, id: v.id, status: v.status, downloadGb: v.download_gb, budgetReached: v.budget_reached } : x)) },
+        ),
+      )
+    },
+    [reloadCellsSoon],
+  )
+  const [regionMode, setRegionMode] = useState(false)
+  const [region, setRegion] = useState<Region | null>(null)
+  const [regionMsg, setRegionMsg] = useState<string | null>(null)
+  const [split, setSplit] = useState<SplitMode>('skycell')
+  const planTiles = useMemo(() => (region ? batchLib.planTiles(region, split, renderFetch, renderTel) : []), [region, split, renderFetch, renderTel])
+  const onRegion = useCallback((r: Region | null, why?: string) => {
+    setRegionMode(false)
+    setRegion(r)
+    setRegionMsg(r ? null : (why ?? null))
+  }, [])
+  const closePlan = useCallback(() => {
+    setRegion(null)
+    setRegionMode(false)
+    setRegionMsg(null)
+  }, [])
+  useEffect(() => {
+    if (!regionMode && !region && !regionMsg) return
+    const k = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closePlan()
+    }
+    window.addEventListener('keydown', k)
+    return () => window.removeEventListener('keydown', k)
+  }, [regionMode, region, regionMsg, closePlan])
+  const startBatch = useCallback(() => {
+    const tels = batchLib.telescopes(renderTel)
+    if (!region || !planTiles.length || planTiles.length * tels.length > batchLib.BATCH_MAX) return
+    const id = `batch${++batchSeq}-${Date.now()}`
+    // Roman skycell split: send the skycell names (the server takes each skycell's exact box). Otherwise, and for
+    // pairs, send explicit boxes: the same boxes for both telescopes keep each pair pixel-aligned.
+    const bySkycell = split === 'skycell' && renderTel === 'roman'
+    const tiles = planTiles.map((b) => {
+      const q = skybox.requestForView(b.ra, b.dec, b.w / 60, b.h / 60, (b.w * 60) / skybox.NATIVE_SCALE, { profile: renderProfile, fetch: renderFetch })
+      return { ra: q.ra, dec: q.dec, w: q.w, h: q.h, scale: q.scale }
+    })
+    const rows: RenderJob[] = planTiles.flatMap((b, i) =>
+      tels.map((telescope) => ({
+        id: `${id}-${i}-${telescope}`,
+        idx: i,
+        req: { ...tiles[i], telescope, filters: filtersFor(telescope), profile: renderProfile, fetch: renderFetch },
+        started: Date.now(),
+        status: 'queued',
+        stage: 'queued',
+        // the images of a batch stay hidden: hundreds of full-resolution PNGs exceed the GPU memory of a browser;
+        // the live tiles show the same data
+        shown: false,
+        batch: id,
+        skycell: b.skycell,
+        pair: tels.length > 1 ? `${id}-${i}` : undefined,
+      })),
+    )
+    const progs = renderTel === 'jwst' ? [] : [...new Set(batchLib.usableCells(region, renderFetch).map((c) => c.program))].sort((a, b) => a - b)
+    const radius = Math.max(...region.corners.map(([a, d]) => sepDeg(region.center[0], region.center[1], a, d)))
+    const label = `${progs.length ? `Roman ${progs.join(', ')}` : 'Region'} · ${planTiles.length} ${bySkycell ? 'skycells' : 'tiles'}${
+      renderTel === 'both' ? ', Roman + JWST' : renderTel === 'jwst' ? ', JWST' : renderTel === 'mix' ? `, mixed ${mixFilters.join(' / ')}` : ''
+    }`
+    setRenders((rs) => [...rows, ...rs])
+    setBatches((bs) => [
+      { id, label, created: Date.now(), n: rows.length, fetch: renderFetch, ra: region.center[0], dec: region.center[1], fov: Math.max(0.1, radius * 2.4), server: tels.map((tel) => ({ tel, id: null })) },
+      ...bs,
+    ])
+    closePlan()
+    for (const tel of tels) {
+      const body: skybox.BatchRequest = {
+        ...(bySkycell ? { skycells: planTiles.map((b) => b.skycell!), scale: skybox.NATIVE_SCALE } : { tiles }),
+        telescope: tel,
+        filters: filtersFor(tel),
+        profile: renderProfile,
+        fetch: renderFetch,
+        label: tels.length > 1 ? `${label} (${skybox.TELESCOPE_TEXT[tel]})` : label,
+      }
+      skybox
+        .startBatch(body)
+        .then((v) => {
+          applyBatch(id, tel, v)
+          return skybox.followBatch(v.id, (u) => applyBatch(id, tel, u))
+        })
+        .catch((e) => {
+          const msg = e instanceof Error ? e.message : String(e)
+          setRenders((rs) => rs.map((r) => (r.batch === id && skybox.telescopeOf(r.req) === tel && !skybox.isEnded(r.status) ? { ...r, status: 'error', stage: 'error', error: msg } : r)))
+          setBatches((bs) => bs.map((b) => (b.id !== id ? b : { ...b, server: b.server.map((x) => (x.tel === tel ? { ...x, status: 'error', error: msg } : x)) })))
+        })
+    }
+  }, [region, planTiles, renderProfile, renderFetch, filtersFor, mixFilters, renderTel, split, closePlan, applyBatch])
+  const cancelBatch = useCallback(
+    (id: string) => {
+      // queued tiles become "cancelled" on the server; running tiles finish. The follow loop gets the new states.
+      for (const x of batches.find((b) => b.id === id)?.server ?? []) if (x.id) skybox.cancelBatch(x.id).catch(() => {})
+    },
+    [batches],
+  )
+  const removeBatch = useCallback((id: string) => {
+    setRenders((rs) => rs.filter((r) => r.batch !== id))
+    setBatches((bs) => bs.filter((b) => b.id !== id))
+  }, [])
+
+  // ---- stitched exports (POST /export): one seamless image of a box or of a finished batch
+  const [exports, setExports] = useState<ExportInfo[]>([])
+  const patchExport = useCallback((id: string, f: (e: ExportInfo) => ExportInfo) => setExports((es) => es.map((e) => (e.id === id ? f(e) : e))), [])
+  const runExport = useCallback(
+    async (q: skybox.ExportRequest): Promise<void> => {
+      let v: skybox.ExportView
+      try {
+        v = await skybox.startExport(q)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        // PNG and FITS have a lower size limit than the TIFF: try again with the TIFF only
+        if (q.formats.length > 1 && /png|fits|16384|16,384/i.test(msg)) return runExportRef.current({ ...q, formats: ['tiff'] })
+        setExports((es) => [{ id: `failed-${Date.now()}`, label: q.label, view: { id: '', status: 'error' }, shown: false, error: msg }, ...es])
+        return
+      }
+      setExports((es) => [{ id: v.id, label: q.label, view: v, shown: false }, ...es])
+      try {
+        await skybox.followExport(v.id, (u) => patchExport(v.id, (e) => ({ ...e, view: u })))
+      } catch (e) {
+        patchExport(v.id, (x) => ({ ...x, error: e instanceof Error ? e.message : String(e) }))
+      }
+    },
+    [patchExport],
+  )
+  const runExportRef = useRef(runExport)
+  runExportRef.current = runExport
+  const stitchBatch = useCallback(
+    (b: BatchInfo) => {
+      for (const x of b.server)
+        if (x.id && x.status === 'done')
+          runExport({ batch: x.id, formats: ['tiff', 'png'], label: `${b.label}${b.server.length > 1 ? ` (${skybox.TELESCOPE_TEXT[x.tel]})` : ''}, stitched` })
+    },
+    [runExport],
+  )
+  const exportRegion = useCallback(
+    (scale: number, fits: boolean) => {
+      if (!region) return
+      const box = batchLib.regionBox(region)
+      const both = renderTel === 'both'
+      const tel: skybox.Telescope = both ? 'roman' : renderTel
+      runExport({
+        ...box,
+        scale,
+        telescope: tel,
+        filters: filtersFor(tel),
+        profile: renderProfile,
+        fetch: renderFetch,
+        formats: fits ? ['tiff', 'png', 'fits'] : ['tiff', 'png'],
+        // Roman + JWST as one image: JWST over Roman (the composite of the export)
+        overlay: both ? { telescope: 'jwst', filters: jwstFilters, profile: renderProfile, opacity: EXPORT_OVERLAY_OPACITY } : undefined,
+        label: `${box.w.toFixed(1)}′ × ${box.h.toFixed(1)}′ at ${fmtRaDec(box.ra, box.dec)}${both ? ', JWST over Roman' : ''}`,
+      })
+      closePlan()
+      setTab('renders')
+    },
+    [region, renderTel, filtersFor, jwstFilters, renderProfile, renderFetch, runExport, closePlan, setTab],
+  )
+  const showExport = useCallback(
+    async (id: string, on: boolean) => {
+      const e = exports.find((x) => x.id === id)
+      if (!e) return
+      if (on && !e.wcs && e.view.meta_url) {
+        try {
+          const wcs = await skybox.exportWcs(e.view.meta_url)
+          patchExport(id, (x) => ({ ...x, wcs, shown: true }))
+        } catch (err) {
+          patchExport(id, (x) => ({ ...x, error: err instanceof Error ? err.message : String(err) }))
+        }
+        return
+      }
+      patchExport(id, (x) => ({ ...x, shown: on }))
+    },
+    [exports, patchExport],
+  )
+  const cancelExport = useCallback((id: string) => skybox.cancelExport(id).catch(() => {}), [])
+  const removeExport = useCallback((id: string) => setExports((es) => es.filter((e) => e.id !== id)), [])
+  const exportImages = useMemo(
+    () => exports.filter((e) => e.wcs && e.view.files?.['image.png']).map((e) => ({ id: e.id, url: skybox.fileUrl(e.view.files!['image.png'].url), wcs: e.wcs!, shown: e.shown })),
+    [exports],
+  )
+
+  const programTitle = useMemo(() => {
+    const m = new Map<number, string>()
+    for (const v of data?.roman ?? []) if (!m.has(v.program)) m.set(v.program, v.title)
+    return m
+  }, [data])
+
+  const setImageryEnabled = useCallback((on: boolean) => setLayers((l) => ({ ...l, imagery: on })), [])
+
+  useEffect(() => {
+    loadSkyData().then((d) => {
+      const hv = hashView(d)
+      if (hv?.product) {
+        setSel({ kind: 'product', item: hv.product })
+        setImageryShown(showOnly(defaultShown(d.imagery.products), d.imagery.products, hv.product))
+      }
+      if (hv && hv.view.fov < 25) setProjection('TAN')
+      setData(d)
+    }, (e) => setError(String(e)))
+  }, [])
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 30_000)
+    return () => clearInterval(t)
+  }, [])
+
+  // Stable callbacks: the panel sections are memo components, so a zoom re-renders only the Layers section.
+  const goto = useCallback((ra: number | null, dec: number | null, f = 2) => {
+    if (ra == null || dec == null) return
+    setProjection((p) => (p === 'AIT' || p === 'MOL' ? 'SIN' : p))
+    setTarget({ ra, dec, fov: f, seq: ++gotoSeq, frame: 'ICRS' })
+  }, [])
+
+  const active = useMemo(() => {
+    let running = 0
+    let waiting = 0
+    for (const r of renders) {
+      if (r.status === 'planned' || r.status === 'queued') waiting++
+      else if (!skybox.isEnded(r.status)) running++
+    }
+    // a running export counts as one running job
+    running += exports.filter((e) => !e.error && !['done', 'error', 'cancelled'].includes(e.view.status)).length
+    return { running, waiting }
+  }, [renders, exports])
+  const startView = useCallback(() => startRender(), [startRender])
+  const openCompare = useCallback(
+    (pair: string) => {
+      const ps = renders.filter((r) => r.pair === pair && r.status === 'done')
+      const a = ps.find((r) => skybox.telescopeOf(r.req) === 'roman')
+      const b = ps.find((r) => skybox.telescopeOf(r.req) === 'jwst')
+      if (a && b) setCompare([a, b])
+    },
+    [renders],
+  )
+  const getView = useCallback(() => viewRef.current?.() ?? null, [])
+  const openRenders = useCallback(() => setTab('renders'), [setTab])
+
+  if (error) return <div className="fatal">{error}</div>
+  if (!data) return <div className="fatal">Loading data files…</div>
+
+  // Start on the JWST pointing at a wide field, so the first view shows real sky with context.
+  const jp = jwstPointing(data, now)
+  const lr = data.meta.roman.latest_sky_visit
+  const hv = hashView(data)
+  const initial: InitialView = hv ? hv.view : jp && jp.ra != null && jp.dec != null
+    ? { ra: jp.ra, dec: jp.dec, fov: START_FOV }
+    : lr ? { ra: lr.ra, dec: lr.dec, fov: START_FOV } : { ra: 266.405, dec: -28.936, fov: START_FOV }
+  const nav = {
+    jwst: () => {
+      const v = jwstPointing(data, Date.now())
+      if (v) {
+        select({ kind: 'schedule', item: v })
+        goto(v.ra, v.dec, 30)
+      }
+    },
+    roman: () => {
+      if (lr) {
+        select({ kind: 'roman', item: lr })
+        goto(lr.ra, lr.dec, 30)
+      }
+    },
+    imagery: () => {
+      const p = [...data.imagery.products].sort((a, b) => b.built.localeCompare(a.built))[0]
+      if (p) {
+        select({ kind: 'product', item: p })
+        goto(p.ra, p.dec, p.fov_deg)
+      }
+    },
+    sky: () => {
+      // whole sky in Galactic coordinates: the Milky Way runs along the equator of the map
+      setProjection('AIT')
+      setTarget({ ra: 266.405, dec: -28.936, fov: 360, seq: ++gotoSeq, frame: 'galactic' })
+    },
+  }
+  const busy = active.running + active.waiting
+
+  return (
+    <div className="app">
+      <aside className="panel">
+        <header className="brand">
+          <h1>Roman and JWST Sky</h1>
+          <p className="sub">
+            Data built {fmtUtc(data.meta.generated)} ({fmtAge(data.meta.generated, now)})
+          </p>
+        </header>
+        <nav className="tabs" role="tablist" aria-label="Panel sections">
+          {TABS.map(([k, label]) => (
+            <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
+              {label}
+              {k === 'renders' && busy > 0 && <span className="tab-count">{busy}</span>}
+            </button>
+          ))}
+        </nav>
+        <div className="tab-body" hidden={tab !== 'find'}>
+          <ObjectSearch goto={goto} select={select} />
+          <DatasetsPanel goto={goto} />
+          <DataPanel fields={fields} index={cellIndex} filters={renderFilters} titles={programTitle} goto={goto} />
+        </div>
+        <div className="tab-body" hidden={tab !== 'imagery'}>
+          <Imagery
+            data={data}
+            shown={shownIds}
+            setShown={setImageryShown}
+            opacity={imageryOpacity}
+            setOpacity={setImageryOpacity}
+            clean={imageryClean}
+            setClean={setImageryClean}
+            enabled={layers.imagery}
+            setEnabled={setImageryEnabled}
+            dynList={dynList}
+            dynOn={dynOn}
+            setDynOn={setDynOn}
+            dynLayer={dynLayer}
+            setDynLayer={setDynLayer}
+            goto={goto}
+            select={select}
+          />
+        </div>
+        <div className="tab-body" hidden={tab !== 'renders'}>
+          <RenderPanel
+            api={api}
+            renders={renders}
+            setRenders={setRenders}
+            batches={batches}
+            cancelBatch={cancelBatch}
+            removeBatch={removeBatch}
+            stitchBatch={stitchBatch}
+            exports={exports}
+            showExport={showExport}
+            cancelExport={cancelExport}
+            removeExport={removeExport}
+            openCompare={openCompare}
+            goto={goto}
+          />
+        </div>
+        <div className="tab-body" hidden={tab !== 'coverage'}>
+          <Now data={data} now={now} goto={goto} select={select} />
+          <OverlapSummary data={data} goto={goto} select={select} />
+        </div>
+        <div className="tab-body" hidden={tab !== 'layers'}>
+          <LayerControls
+            layers={layers}
+            setLayers={setLayers}
+            survey={survey}
+            setSurvey={setSurvey}
+            blend={blend}
+            setBlend={setBlend}
+            sky={sky}
+            setSky={setSky}
+            projection={projection}
+            setProjection={setProjection}
+            fov={fov}
+          />
+          <Sources data={data} />
+        </div>
+      </aside>
+      <main className="main">
+        <SkyView
+          data={data}
+          layers={layers}
+          survey={survey}
+          blend={blend}
+          sky={sky}
+          projection={projection}
+          initial={initial}
+          target={target}
+          nowMs={now}
+          imageryShown={shownIds}
+          imageryOpacity={imageryOpacity}
+          imageryClean={imageryClean}
+          renders={renders}
+          dynUrl={dynUrl}
+          selectedObject={sel?.kind === 'object' ? sel.item : null}
+          cells={cells}
+          fields={fields}
+          viewRef={viewRef}
+          regionMode={regionMode}
+          onRegion={onRegion}
+          region={region}
+          planTiles={planTiles}
+          exportImages={exportImages}
+          onSelect={select}
+          onFov={setFov}
+        />
+        <Legend />
+        <nav className="sky-nav" aria-label="Move the view">
+          <button onClick={nav.jwst}>
+            <i style={{ background: COLORS.jwst }} />
+            JWST pointing
+          </button>
+          <button onClick={nav.roman}>
+            <i style={{ background: COLORS.roman }} />
+            Roman latest
+          </button>
+          {data.imagery.products.length > 0 && (
+            <button onClick={nav.imagery}>
+              <i style={{ background: COLORS.imagery }} />
+              Roman imagery
+            </button>
+          )}
+          <button onClick={nav.sky}>Whole sky</button>
+          <button onClick={() => setSky(!sky)} aria-pressed={!sky}>
+            {sky ? 'Hide background sky' : 'Show background sky'}
+          </button>
+        </nav>
+        <RenderBar
+          api={api}
+          presets={presets}
+          filterId={renderFilterId}
+          setFilterId={setRenderFilterId}
+          tel={renderTel}
+          setTel={setRenderTel}
+          jwstFilterId={jwstFilterId}
+          setJwstFilterId={setJwstFilterId}
+          mixText={mixText}
+          setMixText={setMixText}
+          getView={getView}
+          profile={renderProfile}
+          setProfile={setRenderProfile}
+          fetchData={renderFetch}
+          setFetchData={setRenderFetch}
+          fov={fov}
+          startView={startView}
+          regionMode={regionMode}
+          setRegionMode={setRegionMode}
+          running={active.running}
+          waiting={active.waiting}
+          openRenders={openRenders}
+        />
+        {(region || regionMsg) && (
+          <PlanCard
+            region={region}
+            message={regionMsg}
+            tiles={planTiles}
+            split={split}
+            setSplit={setSplit}
+            fetchData={renderFetch}
+            filters={renderFilters}
+            jwstFilters={jwstFilters}
+            mixFilters={mixFilters}
+            tel={renderTel}
+            profile={renderProfile}
+            start={startBatch}
+            exportRegion={exportRegion}
+            close={closePlan}
+          />
+        )}
+        {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
+        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} />}
+      </main>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ Render bar (on the map)
+
+const RenderBar = memo(function RenderBar(p: {
+  api: { ok: boolean; detail: string } | null
+  presets: skybox.ProfilePreset[]
+  filterId: string
+  setFilterId: (s: string) => void
+  tel: batchLib.TelescopeSet
+  setTel: (t: batchLib.TelescopeSet) => void
+  jwstFilterId: string
+  setJwstFilterId: (s: string) => void
+  mixText: string
+  setMixText: (s: string) => void
+  getView: () => ViewState | null
+  profile: string
+  setProfile: (s: string) => void
+  fetchData: boolean
+  setFetchData: (b: boolean) => void
+  fov: number
+  startView: () => void
+  regionMode: boolean
+  setRegionMode: (b: boolean) => void
+  running: number
+  waiting: number
+  openRenders: () => void
+}) {
+  const tooWide = p.fov > skybox.MAX_BOX_ARCMIN / 60
+  const down = p.api != null && !p.api.ok
+  const names = p.presets.length ? p.presets.map((x) => x.name) : ['core', 'lens', 'ratio', 'lsb', 'detection']
+  const doc = p.presets.find((x) => x.name === p.profile)?.doc
+  const [cov, setCov] = useState<{ state: 'loading' | 'done' | 'error'; data?: skybox.JwstCoverage; error?: string; box?: string } | null>(null)
+  const covAbort = useRef<AbortController | null>(null)
+  const checkJwst = () => {
+    const v = p.getView()
+    if (!v) return
+    const w = +Math.min(v.fovX * 60, skybox.MAX_BOX_ARCMIN).toFixed(2)
+    const h = +Math.min(v.fovY * 60, skybox.MAX_BOX_ARCMIN).toFixed(2)
+    covAbort.current?.abort()
+    const ac = new AbortController()
+    covAbort.current = ac
+    const box = `${w}′ × ${h}′ at ${fmtRaDec(v.ra, v.dec)}`
+    setCov({ state: 'loading', box })
+    skybox.jwstCoverage(v.ra, v.dec, w, h, ac.signal).then(
+      (data) => !ac.signal.aborted && setCov({ state: 'done', data, box }),
+      (e) => !ac.signal.aborted && setCov({ state: 'error', error: e instanceof Error ? e.message : String(e), box }),
+    )
+  }
+  const jwst = p.tel === 'jwst' || p.tel === 'both'
+  const customJwst = !skybox.JWST_FILTER_CHOICES.some((c) => c.id === p.jwstFilterId)
+  return (
+    <div className="render-bar" role="toolbar" aria-label="Render Roman and JWST data">
+      {cov && (
+        <JwstCoveragePanel
+          cov={cov}
+          pick={(f) => {
+            p.setJwstFilterId(f)
+            if (p.tel === 'roman') p.setTel('jwst')
+          }}
+          close={() => {
+            covAbort.current?.abort()
+            setCov(null)
+          }}
+        />
+      )}
+      <label>
+        <span>Data</span>
+        <select value={p.tel} onChange={(e) => p.setTel(e.target.value as batchLib.TelescopeSet)}>
+          <option value="roman">Roman</option>
+          <option value="jwst">JWST</option>
+          <option value="both">Roman + JWST (pairs)</option>
+          <option value="mix">Mixed filters</option>
+        </select>
+      </label>
+      {p.tel === 'mix' && (
+        <label title="Red, green, blue: each filter comes from its own telescope (by name)">
+          <span>Filters</span>
+          <input className="mix-input" value={p.mixText} onChange={(e) => p.setMixText(e.target.value)} spellCheck={false} />
+        </label>
+      )}
+      {(p.tel === 'roman' || p.tel === 'both') && (
+        <label>
+          <span>{jwst ? 'Roman' : 'Filters'}</span>
+          <select value={p.filterId} onChange={(e) => p.setFilterId(e.target.value)}>
+            {skybox.FILTER_CHOICES.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.id === 'rgb' ? 'F213 / F158 / F062' : c.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {jwst && (
+        <label title="Automatic: 3 broad near-infrared filters that cover the box (red first), else 1">
+          <span>JWST</span>
+          <select value={p.jwstFilterId} onChange={(e) => p.setJwstFilterId(e.target.value)}>
+            {customJwst && <option value={p.jwstFilterId}>{p.jwstFilterId} only</option>}
+            {skybox.JWST_FILTER_CHOICES.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label title={doc}>
+        <span>Profile</span>
+        <select value={p.profile} onChange={(e) => p.setProfile(e.target.value)}>
+          {names.map((n) => (
+            <option key={n} value={n}>
+              {n}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="check" title="Download coadds that are only in MAST (slower; at most 60 coadds or 25 GB per render)">
+        <input type="checkbox" checked={p.fetchData} onChange={() => p.setFetchData(!p.fetchData)} />
+        MAST download
+      </label>
+      <span className="bar-sep" />
+      <button
+        onClick={p.startView}
+        disabled={tooWide || down}
+        title={down ? p.api!.detail : tooWide ? `Zoom in below ${skybox.MAX_BOX_ARCMIN / 60}° to render the view` : 'Render the Roman coadds in this view'}
+      >
+        Render view
+      </button>
+      <button onClick={() => p.setRegionMode(!p.regionMode)} aria-pressed={p.regionMode} disabled={down} title="Drag a box on the map; each Roman skycell in it becomes one render">
+        Select region
+      </button>
+      <button onClick={checkJwst} disabled={tooWide || down} title={tooWide ? `Zoom in below ${skybox.MAX_BOX_ARCMIN / 60}°` : 'List the public JWST images in this view (a new area takes 16 to 30 s)'}>
+        JWST in view
+      </button>
+      {(p.running > 0 || p.waiting > 0) && (
+        <button className="bar-status" onClick={p.openRenders}>
+          {p.running} running{p.waiting ? `, ${p.waiting} waiting` : ''}
+        </button>
+      )}
+      {down && <span className="bar-warn">{p.api!.detail}</span>}
+    </div>
+  )
+})
+
+// ------------------------------------------------------------------ Region plan (on the map)
+
+function PlanCard(p: {
+  region: Region | null
+  message: string | null
+  tiles: Box[]
+  split: SplitMode
+  setSplit: (s: SplitMode) => void
+  fetchData: boolean
+  filters: string[]
+  jwstFilters: string[]
+  mixFilters: string[]
+  tel: batchLib.TelescopeSet
+  profile: string
+  start: () => void
+  exportRegion: (scale: number, fits: boolean) => void
+  close: () => void
+}) {
+  const [exScale, setExScale] = useState(0.11)
+  const [exFits, setExFits] = useState(false)
+  const r = p.region
+  const nTel = batchLib.telescopes(p.tel).length
+  const ready = r ? r.cells.filter((c) => c.ready).length : 0
+  const download = r ? r.cells.filter((c) => !c.ready && c.renderable).length : 0
+  const other = r ? r.cells.length - ready - download : 0
+  const n = p.tiles.length
+  const jobs = n * nTel
+  const tooMany = jobs > batchLib.BATCH_MAX
+  const px = n ? skybox.sidePx(skybox.requestForView(p.tiles[0].ra, p.tiles[0].dec, p.tiles[0].w / 60, p.tiles[0].h / 60, (p.tiles[0].w * 60) / skybox.NATIVE_SCALE, { profile: p.profile, fetch: p.fetchData })) : null
+  const scale = n ? skybox.requestForView(p.tiles[0].ra, p.tiles[0].dec, p.tiles[0].w / 60, p.tiles[0].h / 60, (p.tiles[0].w * 60) / skybox.NATIVE_SCALE, { profile: p.profile, fetch: p.fetchData }).scale : 0
+  // measured 2026-12-09: 4 ready skycells (2 in flight, no download) took 25 s, so about 6.3 s per skycell
+  const secs = p.split === 'skycell' && !p.fetchData && p.tel === 'roman' ? n * 6.3 : null
+  const eta = secs == null ? '' : secs < 90 ? ` About ${Math.max(10, Math.round(secs / 10) * 10)} s.` : ` About ${Math.round(secs / 60)} min.`
+  return (
+    <div className="plan" role="dialog" aria-label="Region render plan">
+      <div className="sel-head">
+        <h3>{r ? 'Render a region' : 'Region'}</h3>
+        <button className="icon-btn" onClick={p.close} aria-label="Close">
+          ×
+        </button>
+      </div>
+      {!r ? (
+        <p className="warn">{p.message}</p>
+      ) : (
+        <>
+          {p.tel === 'jwst' ? (
+            <p className="fine">JWST only: the tiles cover the whole box. Tiles without public JWST images end as "no data".</p>
+          ) : (
+          <p className="fine">
+            {r.cells.length ? (
+              <>
+                {r.cells.length} skycells in the box: {ready} ready, {download} need a MAST download{other ? `, ${other} without all of ${p.filters.join(', ')}` : ''}.
+              </>
+            ) : (
+              'No Roman skycell has its centre in the box.'
+            )}
+          </p>
+          )}
+          <label className="plan-split">
+            Split
+            <select value={p.tel === 'jwst' && p.split === 'skycell' ? 'grid10' : p.split} onChange={(e) => p.setSplit(e.target.value as SplitMode)}>
+              {batchLib.SPLIT_CHOICES.filter((c) => p.tel !== 'jwst' || c.id !== 'skycell').map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {n > 0 && px && (
+            <p className="fine">
+              {n} {n === 1 ? 'tile' : 'tiles'}
+              {nTel > 1 ? ` × Roman and JWST = ${jobs} renders` : ''}, {px[0].toLocaleString()} × {px[1].toLocaleString()} px each at {scale.toFixed(3)}″/px, {p.profile}
+              {p.tel !== 'jwst' ? `, Roman ${p.filters.join(' / ')}` : ''}
+              {p.tel === 'jwst' || p.tel === 'both' ? `, JWST ${p.jwstFilters.length ? p.jwstFilters.join(' / ') : 'automatic filters'}` : ''}
+              {p.tel === 'mix' ? `, mixed ${p.mixFilters.join(' / ')}` : ''}.
+              {eta}
+              {p.fetchData && download && p.tel !== 'jwst' ? ` ${download} skycells download first, one job at a time.` : ''}
+              {p.tel !== 'roman' ? ' A new JWST area takes about 40 s per tile, a cached one 3 to 5 s.' : ''}
+            </p>
+          )}
+          {!p.fetchData && download > 0 && p.tel !== 'jwst' && <p className="fine">Turn on MAST download to include the {download} skycells that are only in MAST.</p>}
+          {tooMany && <p className="warn">More than {batchLib.BATCH_MAX} renders ({jobs}). Select a smaller box or a larger grid.</p>}
+          {n > 0 && (
+            <div className="sel-actions">
+              <button className="action" onClick={p.start} disabled={tooMany}>
+                Start {jobs} renders
+              </button>
+            </div>
+          )}
+          <ExportBox region={r} scale={exScale} setScale={setExScale} fits={exFits} setFits={setExFits} both={p.tel === 'both'} start={() => p.exportRegion(exScale, exFits)} />
+        </>
+      )}
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ Now
+
+const Now = memo(function Now({ data, now, goto, select }: { data: SkyData; now: number; goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void }) {
+  const vs = data.schedule.visits
+  const cur = vs.filter((v) => Date.parse(v.start) <= now && now < Date.parse(v.end))
+  const next = vs.filter((v) => Date.parse(v.start) > now).slice(0, 6)
+  const prev = [...vs].reverse().find((v) => Date.parse(v.end) <= now)
+  const lr = data.meta.roman.latest_sky_visit
+  const le = data.meta.roman.latest_exposure
+  const lastSched = vs.length ? vs[vs.length - 1].end : null
+  const stale = lastSched != null && Date.parse(lastSched) < now
+
+  return (
+    <section className="block">
+      <h2>Pointing now</h2>
+      <div className="card jwst">
+        <div className="card-head">
+          <span className="dot" style={{ background: COLORS.jwst }} /> JWST
+          <span className="pill">{cur.length ? 'observing' : 'between visits'}</span>
+        </div>
+        {cur.map((v) => (
+          <SchedRow key={v.visit_id + v.start} v={v} now={now} goto={goto} select={select} strong />
+        ))}
+        {!cur.length && prev && (
+          <p className="muted">
+            Last visit {prev.target} ended {fmtAge(prev.end, now)}. The schedule shows a slew or an unlisted activity now.
+          </p>
+        )}
+        {stale && <p className="warn">The newest schedule file ends {fmtUtc(lastSched)}. Run the build again for the new week.</p>}
+        <h3>Next on the schedule</h3>
+        <ul className="list">
+          {next.map((v) => (
+            <li key={v.visit_id + v.start}>
+              <SchedRow v={v} now={now} goto={goto} select={select} />
+            </li>
+          ))}
+        </ul>
+        <p className="fine">
+          JWST in MAST: newest exposure {fmtUtc(data.meta.jwst.latest_exposure)} ({fmtAge(data.meta.jwst.latest_exposure, now)}).
+        </p>
+      </div>
+
+      <div className="card roman">
+        <div className="card-head">
+          <span className="dot" style={{ background: COLORS.roman }} /> Roman
+          <span className="pill">latest in MAST</span>
+        </div>
+        {lr && (
+          <button className="row-btn" onClick={() => { select({ kind: 'roman', item: lr }); goto(lr.ra, lr.dec, 1.5) }}>
+            <span className="row-title">{lr.title}</span>
+            <span className="row-meta">
+              Program {lr.program} · {lr.filters.join(' ')} · {fmtUtc(lr.t1)} ({fmtAge(lr.t1, now)})
+            </span>
+            <span className="row-meta mono">{fmtRaDec(lr.ra, lr.dec)}</span>
+          </button>
+        )}
+        <p className="fine">
+          Roman publishes no public observing schedule. The latest exposure in MAST is the best public proxy for its pointing. Newest
+          exposure of any type: {le.exposure_type} {le.optical_element}, {fmtUtc(le.exposure_start_time)}.
+        </p>
+      </div>
+    </section>
+  )
+})
+
+function SchedRow({ v, now, goto, select, strong }: { v: ScheduleVisit; now: number; goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void; strong?: boolean }) {
+  const s = Date.parse(v.start)
+  const e = Date.parse(v.end)
+  const when = now < s ? `starts in ${fmtDuration(s - now)}` : now < e ? `ends in ${fmtDuration(e - now)}` : `ended ${fmtAge(v.end, now)}`
+  return (
+    <button className={`row-btn ${strong ? 'strong' : ''}`} onClick={() => { select({ kind: 'schedule', item: v }); goto(v.ra, v.dec, 1) }}>
+      <span className="row-title">{v.target || v.visit_type.toLowerCase()}</span>
+      <span className="row-meta">
+        {v.instrument} · {when}
+      </span>
+      <span className="row-meta mono">
+        {v.visit_id} · {v.ra == null ? 'moving target, no position' : fmtRaDec(v.ra, v.dec)}
+      </span>
+    </button>
+  )
+}
+
+// ------------------------------------------------------------------ Imagery
+
+const Imagery = memo(function Imagery(p: {
+  data: SkyData
+  shown: string[]
+  setShown: (ids: string[]) => void
+  opacity: number
+  setOpacity: (o: number) => void
+  clean: boolean
+  setClean: (c: boolean) => void
+  enabled: boolean
+  setEnabled: (on: boolean) => void
+  dynList: skybox.DynamicLayer[]
+  dynOn: boolean
+  setDynOn: (on: boolean) => void
+  dynLayer: string
+  setDynLayer: (s: string) => void
+  goto: (ra: number | null, dec: number | null, f?: number) => void
+  select: (s: Selection) => void
+}) {
+  const im = p.data.imagery
+  const toggle = (r: RomanProduct) =>
+    p.setShown(p.shown.includes(r.id) ? p.shown.filter((x) => x !== r.id) : showOnly(p.shown, im.products, r))
+  return (
+    <section className="block">
+      <h2>Roman imagery from the pipeline</h2>
+      {im.error ? (
+        <p className="fine">
+          No product index. The app looks for <span className="mono">{im.base}index.json</span> ({im.error}). Run{' '}
+          <span className="mono">python -m roman_pipeline.hips</span> on the C240 and serve <span className="mono">/tank/roman/products/hips</span> at that
+          URL (see skymap/README.md).
+        </p>
+      ) : im.products.length === 0 ? (
+        <p className="fine">The product index has no products yet.</p>
+      ) : (
+        <>
+          <label className="toggle" htmlFor="imagery-on">
+            <input id="imagery-on" type="checkbox" checked={p.enabled} onChange={() => p.setEnabled(!p.enabled)} />
+            <span className="swatch" style={{ background: COLORS.imagery }} />
+            Show pipeline imagery and outlines
+          </label>
+          {p.dynList.length > 0 && (
+            <>
+              <label className="toggle" htmlFor="dyn-on">
+                <input id="dyn-on" type="checkbox" checked={p.dynOn} disabled={!p.enabled} onChange={() => p.setDynOn(!p.dynOn)} />
+                Live tiles from all Roman data on the pipeline server
+              </label>
+              <div className="selects">
+                <label htmlFor="dyn-layer">
+                  Live tile profile
+                  <select id="dyn-layer" value={p.dynLayer} disabled={!p.dynOn || !p.enabled} onChange={(e) => p.setDynLayer(e.target.value)}>
+                    {p.dynList.map((d) => (
+                      <option key={d.layer} value={d.layer}>
+                        {d.profile}: {d.filters.join(', ')}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <p className="fine">
+                Live tiles show below 10° and zoom to the native 0.055″ pixel. The first view of a field takes about half a minute; later tiles take
+                less than a second. While they are on, the mosaics below are hidden.
+              </p>
+            </>
+          )}
+          <ul className="list">
+            {im.products.map((r) => (
+              <li key={r.id} className="product-row">
+                <input
+                  type="checkbox"
+                  aria-label={`Show ${r.title}`}
+                  checked={p.shown.includes(r.id)}
+                  disabled={!p.enabled}
+                  onChange={() => toggle(r)}
+                />
+                <button
+                  className="row-btn"
+                  onClick={() => {
+                    p.select({ kind: 'product', item: r })
+                    p.goto(r.ra, r.dec, r.fov_deg)
+                  }}
+                >
+                  <span className="row-title">
+                    {r.title} <span className="count">{r.area_deg2.toFixed(2)} deg²</span>
+                  </span>
+                  <span className="row-meta">
+                    {r.rgb ? `RGB ${r.filters.join(' / ')}` : r.filters.join(' ')} · {r.image_pixel_arcsec.toFixed(3)}″/px · {r.tiles.toLocaleString()} tiles
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          <label className="slider" htmlFor="imagery-opacity">
+            Opacity
+            <input
+              id="imagery-opacity"
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={p.opacity}
+              disabled={!p.enabled}
+              onChange={(e) => p.setOpacity(Number(e.target.value))}
+            />
+            <span className="mono">{Math.round(p.opacity * 100)}%</span>
+          </label>
+          <label className="toggle" htmlFor="imagery-clean">
+            <input id="imagery-clean" type="checkbox" checked={p.clean} onChange={() => p.setClean(!p.clean)} />
+            Hide coverage fills and skycell outlines over imagery below {CLEAN_FOV}°
+          </label>
+          <p className="fine">
+            One image shows per region; tick another product of that region to switch. Index built {fmtUtc(im.generated)}. Colours are a display stretch (Lupton asinh; the band balance of each product is in its
+            details), not photometric colours. Tiles are HiPS, so the image shows only where the pipeline mosaic has data.
+          </p>
+        </>
+      )}
+    </section>
+  )
+})
+
+// ------------------------------------------------------------------ Object search
+
+const ObjectSearch = memo(function ObjectSearch(p: { goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void }) {
+  const [q, setQ] = useState('')
+  const [res, setRes] = useState<cat.CatObject[] | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const pick = (o: cat.CatObject) => {
+    p.select({ kind: 'object', item: o })
+    p.goto(o.ra, o.dec, cat.objectFov(o))
+  }
+  const run = async () => {
+    const t = q.trim()
+    if (!t) return
+    setBusy(true)
+    setErr(null)
+    try {
+      const m = await cat.resolve(t)
+      setRes(m)
+      if (m.length === 1) pick(m[0])
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+      setRes(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="block">
+      <h2>Find an object</h2>
+      <form
+        className="search"
+        onSubmit={(e) => {
+          e.preventDefault()
+          run()
+        }}
+      >
+        <input
+          type="search"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="NGC 1316, M42, Fornax A, 47 Tuc, HR 1713"
+          aria-label="Object name"
+        />
+        <button className="action" type="submit" disabled={busy || !q.trim()}>
+          {busy ? 'Searching…' : 'Find'}
+        </button>
+      </form>
+      {err && <p className="warn">{err}</p>}
+      {res && res.length === 0 && <p className="fine">No catalogued object with that name.</p>}
+      {res && res.length > 1 && (
+        <ul className="list">
+          {res.map((o) => {
+            const n = cat.skycellCount(o)
+            return (
+              <li key={o.id}>
+                <button className="row-btn" onClick={() => pick(o)}>
+                  <span className="row-title">
+                    {o.name} <span className="row-sub">{cat.typeText(o.type)}</span>
+                  </span>
+                  <span className="row-meta">
+                    {o.major_arcmin ? `${o.major_arcmin.toFixed(1)}′` : 'no size'} · {o.mag != null ? `mag ${o.mag}` : 'no magnitude'} ·{' '}
+                    {n.all ? `${n.all} Roman skycells` : 'no Roman skycell'}
+                  </span>
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+})
+
+// ------------------------------------------------------------------ Recommended datasets
+
+const DatasetsPanel = memo(function DatasetsPanel(p: { goto: (ra: number | null, dec: number | null, f?: number) => void }) {
+  const [ix, setIx] = useState<cat.DatasetIndex | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  useEffect(() => {
+    const ac = new AbortController()
+    cat.datasets(ac.signal).then(setIx, (e) => {
+      if (!ac.signal.aborted) setErr(e instanceof Error ? e.message : String(e)) // a cancelled request is not an error
+    })
+    return () => ac.abort()
+  }, [])
+  const groups = useMemo(() => {
+    const m = new Map<string, cat.Dataset[]>()
+    for (const d of ix?.datasets ?? []) {
+      if (!m.has(d.category)) m.set(d.category, [])
+      m.get(d.category)!.push(d)
+    }
+    return [...m.entries()]
+  }, [ix])
+  const FOV = 1.5 // degrees: a field and its surroundings; the live tiles show below 10 deg
+  return (
+    <section className="block">
+      <h2>Recommended datasets</h2>
+      {err && <p className="warn">The dataset list did not load: {err}</p>}
+      {!ix && !err && <p className="fine">Loading…</p>}
+      {groups.map(([category, ds]) => (
+        <div key={category} className="ds-group">
+          <h3>{category.charAt(0).toUpperCase() + category.slice(1)}</h3>
+          <ul className="list">
+            {ds.map((d) => (
+              <li key={d.id}>
+                {d.fields?.length ? (
+                  <div className="row-static">
+                    <span className="row-title">
+                      {d.id} · {d.title}
+                    </span>
+                    <span className="ds-fields">
+                      {d.fields.map((f) => (
+                        <button key={f.name} className="link-btn" onClick={() => p.goto(f.ra, f.dec, FOV)}>
+                          {f.name} ({f.program})
+                        </button>
+                      ))}
+                    </span>
+                  </div>
+                ) : (
+                  <button className="row-btn" disabled={d.ra == null} onClick={() => p.goto(d.ra, d.dec, FOV)}>
+                    <span className="row-title">
+                      {d.id} · {d.title}
+                    </span>
+                    <span className="row-meta">
+                      Program {d.programs.join(', ')} · {d.filters.join(', ')}
+                      {d.ra == null ? ' · several fields, no single position' : ''}
+                    </span>
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      {ix && (
+        <p className="fine">
+          {ix.note}{' '}
+          <a href={ix.source} target="_blank" rel="noreferrer">
+            STScI: Roman commissioning datasets
+          </a>
+          .
+        </p>
+      )}
+    </section>
+  )
+})
+
+// ------------------------------------------------------------------ Roman data you can render
+
+const DataPanel = memo(function DataPanel(p: {
+  fields: skybox.DataField[]
+  index: skybox.RenderableIndex | null
+  filters: string[]
+  titles: Map<number, string>
+  goto: (ra: number | null, dec: number | null, f?: number) => void
+}) {
+  const ix = p.index
+  return (
+    <section className="block">
+      <h2>Roman data you can render</h2>
+      {!ix ? (
+        <p className="fine">Loading the skycell list…</p>
+      ) : ix.error ? (
+        <p className="warn">The skycell list did not load: {ix.error}</p>
+      ) : (
+        <>
+          <ul className="list">
+            {p.fields.map((f) => {
+              const others = f.cells.filter((c) => !c.renderable)
+              // the filters those skycells do have (not the whole field's)
+              const otherFilters = [...new Set(others.flatMap((c) => Object.keys(c.filters)))].sort()
+              const state = [
+                f.ready ? `${f.ready} ready` : '',
+                f.download ? `${f.download} need a download` : '',
+                others.length ? `${others.length} with ${otherFilters.join(', ')} only` : '',
+              ].filter(Boolean)
+              return (
+                <li key={f.key}>
+                  <button className="row-btn" onClick={() => p.goto(f.ra, f.dec, f.size)}>
+                    <span className="row-title">
+                      Roman {f.program}
+                      {p.titles.get(f.program) ? <span className="row-sub"> · {p.titles.get(f.program)}</span> : null}
+                    </span>
+                    <span className="row-meta">
+                      {f.cells.length} skycells: {state.join(', ')}
+                    </span>
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+          <p className="fine">
+            Ready: all of {p.filters.join(', ')} are on the pipeline server; a render takes seconds. Need a download: some are only in MAST; a
+            render first downloads them. The map shows these skycells in green (solid: ready, dashed: download) below 15°.
+            {ix.inventory_refreshed?.[1] ? ` MAST inventory from ${fmtUtc(ix.inventory_refreshed[1])}.` : ' Skycells that are only in MAST are not listed yet.'}
+          </p>
+        </>
+      )}
+    </section>
+  )
+})
+
+// ------------------------------------------------------------------ Skybox renders
+
+const RenderPanel = memo(function RenderPanel(p: {
+  api: { ok: boolean; detail: string } | null
+  renders: RenderJob[]
+  setRenders: (f: (rs: RenderJob[]) => RenderJob[]) => void
+  batches: BatchInfo[]
+  cancelBatch: (id: string) => void
+  removeBatch: (id: string) => void
+  stitchBatch: (b: BatchInfo) => void
+  exports: ExportInfo[]
+  showExport: (id: string, on: boolean) => void
+  cancelExport: (id: string) => void
+  removeExport: (id: string) => void
+  openCompare: (pair: string) => void
+  goto: (ra: number | null, dec: number | null, f?: number) => void
+}) {
+  // pairs whose Roman and JWST renders are both done: the compare view can open
+  const pairsDone = new Set<string>()
+  {
+    const n = new Map<string, number>()
+    for (const r of p.renders) if (r.pair && r.status === 'done') n.set(r.pair, (n.get(r.pair) ?? 0) + 1)
+    for (const [k, v] of n) if (v >= 2) pairsDone.add(k)
+  }
+  const [now, setNow] = useState(() => Date.now())
+  const singles = p.renders.filter((r) => !r.batch)
+  const running = singles.some((r) => !skybox.isEnded(r.status))
+  useEffect(() => {
+    if (!running) return
+    const t = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [running])
+  const set = (id: string, f: (r: RenderJob) => RenderJob) => p.setRenders((rs) => rs.map((r) => (r.id === id ? f(r) : r)))
+  return (
+    <section className="block">
+      <h2>Renders</h2>
+      {p.api && !p.api.ok && <p className="warn">{p.api.detail}</p>}
+      {!p.renders.length && (
+        <p className="fine">
+          Use the bar at the bottom of the map: Render view renders the current view (below {skybox.MAX_BOX_ARCMIN / 60}°); Select region splits a box
+          into one render per Roman skycell. A ready 8′ box takes about 5 s; a new field with downloads about 1 min.
+        </p>
+      )}
+      {p.exports.map((e) => (
+        <ExportRow key={e.id} e={e} show={p.showExport} cancel={p.cancelExport} remove={p.removeExport} />
+      ))}
+      {p.batches.map((b) => (
+        <BatchRow
+          key={b.id}
+          b={b}
+          tiles={p.renders.filter((r) => r.batch === b.id)}
+          setRenders={p.setRenders}
+          cancel={p.cancelBatch}
+          remove={p.removeBatch}
+          stitch={p.stitchBatch}
+          goto={p.goto}
+          pairsDone={pairsDone}
+          openCompare={p.openCompare}
+        />
+      ))}
+      {singles.length > 0 && (
+        <ul className="list">
+          {singles.map((r) => {
+            const [W, H] = skybox.sidePx(r.req)
+            const ended = skybox.isEnded(r.status)
+            const secs = ended ? r.elapsedS : Math.round((now - r.started) / 1000)
+            return (
+              <li key={r.id} className="render-row">
+                {r.status === 'done' && (
+                  <input type="checkbox" aria-label="Show this render" checked={r.shown} onChange={() => set(r.id, (x) => ({ ...x, shown: !x.shown }))} />
+                )}
+                <div className="render-body">
+                  <span className="row-title">
+                    {skybox.TELESCOPE_TEXT[skybox.telescopeOf(r.req)]} · {r.skycell ?? `${r.req.w.toFixed(1)}′ × ${r.req.h.toFixed(1)}′`} · {r.req.profile}{' '}
+                    <span className={`count ${r.status === 'error' || r.status === 'empty' ? 'bad' : ''}`}>
+                      {/* an ended job: the status is the truth (the API can leave stage at e.g. "select" for an empty box) */}
+                      {ended ? (skybox.STAGE_TEXT[r.status] ?? r.status) : (skybox.STAGE_TEXT[r.stage] ?? r.stage)}
+                    </span>
+                  </span>
+                  <span className="row-meta">
+                    {W} × {H} px at {r.req.scale.toFixed(3)}″/px · {skybox.usedFilters(r).join(' / ') || 'automatic filters'}
+                    {typeof secs === 'number' ? ` · ${secs.toFixed(ended ? 1 : 0)} s` : ''}
+                    {r.result?.cached ? ' · from cache' : ''}
+                    {r.result?.programs?.length ? ` · programs ${r.result.programs.join(', ')}` : ''}
+                  </span>
+                  {r.error && <span className="row-meta warn">{r.error}</span>}
+                  <span className="render-actions">
+                    {r.pair && skybox.telescopeOf(r.req) === 'roman' && pairsDone.has(r.pair) && (
+                      <button className="link-btn" onClick={() => p.openCompare(r.pair!)}>
+                        Compare with JWST
+                      </button>
+                    )}
+                    <button className="link-btn" onClick={() => p.goto(r.req.ra, r.req.dec, (Math.max(r.req.w, r.req.h) / 60) * 1.3)}>
+                      Go to
+                    </button>
+                    {r.pngUrl && (
+                      <a className="link-btn" href={skybox.fileUrl(r.pngUrl)} target="_blank" rel="noreferrer">
+                        PNG
+                      </a>
+                    )}
+                    {r.pngUrl && (
+                      <a className="link-btn" href={skybox.fileUrl(r.pngUrl.replace(/\.png$/, '.json'))} target="_blank" rel="noreferrer" title="Request, profile and WCS (provenance)">
+                        JSON
+                      </a>
+                    )}
+                    {ended && (
+                      <button className="link-btn" onClick={() => p.setRenders((rs) => rs.filter((x) => x.id !== r.id))}>
+                        Remove
+                      </button>
+                    )}
+                  </span>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+})
+
+/** Most images of one batch that "Show images" puts on the map: each is a full-resolution PNG in GPU memory. */
+const BATCH_SHOW_MAX = 40
+
+function BatchRow({ b, tiles, setRenders, cancel, remove, stitch, goto, pairsDone, openCompare }: {
+  stitch: (b: BatchInfo) => void
+  pairsDone: Set<string>
+  openCompare: (pair: string) => void
+  b: BatchInfo
+  tiles: RenderJob[]
+  setRenders: (f: (rs: RenderJob[]) => RenderJob[]) => void
+  cancel: (id: string) => void
+  remove: (id: string) => void
+  goto: (ra: number | null, dec: number | null, f?: number) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const c: Record<string, number> = {}
+  for (const t of tiles) c[t.status] = (c[t.status] ?? 0) + 1
+  const done = c.done ?? 0
+  const ended = tiles.filter((t) => skybox.isEnded(t.status)).length
+  const waiting = (c.planned ?? 0) + (c.queued ?? 0)
+  const running = tiles.length - ended - waiting
+  const finished = ended === tiles.length
+  const shownN = tiles.filter((t) => t.shown).length
+  const parts = [
+    done ? `${done} done` : '',
+    c.empty ? `${c.empty} no data` : '',
+    c.error ? `${c.error} failed` : '',
+    c.cancelled ? `${c.cancelled} cancelled` : '',
+    running ? `${running} running` : '',
+    waiting ? `${waiting} waiting` : '',
+  ].filter(Boolean)
+  const req = tiles[0]?.req
+  const downloadManifest = () => {
+    const blob = batchLib.manifest(
+      b.label,
+      tiles.map((t) => ({
+        box: { ra: t.req.ra, dec: t.req.dec, w: t.req.w, h: t.req.h, skycell: t.skycell },
+        status: t.status,
+        png: t.pngUrl ? skybox.fileUrl(t.pngUrl) : undefined,
+        json: t.pngUrl ? skybox.fileUrl(t.pngUrl.replace(/\.png$/, '.json')) : undefined,
+        error: t.error,
+      })),
+    )
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `${b.id}.json`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+  }
+  const [showErr, setShowErr] = useState<string | null>(null)
+  const showImages = async (on: boolean) => {
+    if (!on) {
+      setRenders((rs) => rs.map((r) => (r.batch !== b.id ? r : { ...r, shown: false })))
+      return
+    }
+    // batch jobs carry no WCS: read it from each render's JSON file (the first BATCH_SHOW_MAX finished tiles)
+    const pick = tiles.filter((t) => t.status === 'done' && t.pngUrl).slice(0, BATCH_SHOW_MAX)
+    try {
+      const wcs = await Promise.all(pick.map((t) => (t.result?.wcs ? Promise.resolve(t.result.wcs) : skybox.renderWcs(t.pngUrl!))))
+      const m = new Map(pick.map((t, i) => [t.id, wcs[i]]))
+      setRenders((rs) =>
+        rs.map((r) => (r.batch !== b.id ? r : m.has(r.id) ? { ...r, shown: true, result: { ...(r.result ?? { key: r.key ?? '', png: '' }), wcs: m.get(r.id)! } } : { ...r, shown: false })),
+      )
+      setShowErr(null)
+    } catch (e) {
+      setShowErr(e instanceof Error ? e.message : String(e))
+    }
+  }
+  const serverDone = b.server.some((x) => x.status === 'done')
+  const budget = b.server.find((x) => x.budgetReached)
+  const serverErr = b.server.filter((x) => x.error)
+  return (
+    <div className="batch">
+      <span className="row-title">{b.label}</span>
+      <span className="row-meta">
+        {req ? `${req.profile} · ${req.filters.join(' / ') || 'automatic filters'} · ${req.scale.toFixed(3)}″/px` : ''}
+        {b.fetch ? ' · with MAST download' : ''}
+      </span>
+      <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={tiles.length} aria-valuenow={ended}>
+        <i style={{ width: `${(100 * ended) / Math.max(1, tiles.length)}%` }} />
+      </div>
+      <span className="row-meta">{parts.join(', ')}</span>
+      {budget && <span className="row-meta warn">The download budget is used up ({budget.downloadGb?.toFixed(1)} GB): the remaining tiles render from local data only.</span>}
+      {serverErr.map((x) => (
+        <span key={x.tel} className="row-meta warn">
+          {b.server.length > 1 ? `${skybox.TELESCOPE_TEXT[x.tel]}: ` : ''}
+          {x.error}
+        </span>
+      ))}
+      {showErr && <span className="row-meta warn">{showErr}</span>}
+      <span className="render-actions">
+        <button className="link-btn" onClick={() => goto(b.ra, b.dec, b.fov)}>
+          Go to
+        </button>
+        {done > 0 && (
+          <button className="link-btn" onClick={() => showImages(shownN === 0)} title={`At most ${BATCH_SHOW_MAX} images; the live tiles show the same data`}>
+            {shownN ? 'Hide images' : 'Show images'}
+          </button>
+        )}
+        {done > 0 && (
+          <button className="link-btn" onClick={downloadManifest} title="A JSON list of the tiles with their PNG and provenance URLs">
+            File list
+          </button>
+        )}
+        <button className="link-btn" onClick={() => setOpen(!open)} aria-expanded={open}>
+          {open ? 'Hide tiles' : 'Tiles'}
+        </button>
+        {finished && serverDone && done > 0 && (
+          <button className="link-btn" onClick={() => stitch(b)} title="One seamless image of the batch area: tiled TIFF, and PNG up to 16,384 px a side">
+            Stitch
+          </button>
+        )}
+        {!finished && waiting > 0 && (
+          <button className="link-btn" onClick={() => cancel(b.id)} title="Running tiles finish; queued tiles stop">
+            Cancel
+          </button>
+        )}
+        {finished && (
+          <button className="link-btn" onClick={() => remove(b.id)}>
+            Remove
+          </button>
+        )}
+      </span>
+      {open && (
+        <ul className="sublist batch-tiles">
+          {tiles.map((t) => (
+            <li key={t.id}>
+              <button className="link-btn" onClick={() => goto(t.req.ra, t.req.dec, (Math.max(t.req.w, t.req.h) / 60) * 1.3)}>
+                {t.skycell ?? `${t.req.ra.toFixed(3)} ${t.req.dec.toFixed(3)}`}
+              </button>{' '}
+              {t.pair && <span className="row-meta">{skybox.TELESCOPE_TEXT[skybox.telescopeOf(t.req)]} </span>}
+              <span className={`row-meta ${t.status === 'error' ? 'warn' : ''}`}>
+                {skybox.isEnded(t.status) ? (skybox.STAGE_TEXT[t.status] ?? t.status) : (skybox.STAGE_TEXT[t.stage] ?? t.stage)}
+                {t.error ? `: ${t.error}` : ''}
+              </span>{' '}
+              {t.pngUrl && (
+                <a className="link-btn" href={skybox.fileUrl(t.pngUrl)} target="_blank" rel="noreferrer">
+                  PNG
+                </a>
+              )}
+              {t.pair && skybox.telescopeOf(t.req) === 'roman' && pairsDone.has(t.pair) && (
+                <>
+                  {' '}
+                  <button className="link-btn" onClick={() => openCompare(t.pair!)}>
+                    Compare
+                  </button>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ Export rows (Renders tab)
+
+const EXPORT_FILE_TEXT: Record<string, string> = { 'image.tif': 'TIFF', 'image.png': 'PNG', 'image.fits': 'FITS', 'meta.json': 'meta' }
+
+function ExportRow({ e, show, cancel, remove }: { e: ExportInfo; show: (id: string, on: boolean) => void; cancel: (id: string) => void; remove: (id: string) => void }) {
+  const v = e.view
+  const ended = ['done', 'error', 'cancelled'].includes(v.status) || !!e.error
+  const files = Object.entries(v.files ?? {})
+  return (
+    <div className="batch">
+      <span className="row-title">
+        {e.label}{' '}
+        <span className={`count ${v.status === 'error' || e.error ? 'bad' : ''}`}>{e.error ? 'failed' : v.status === 'done' ? 'done' : (v.stage ?? v.status)}</span>
+      </span>
+      <span className="row-meta">
+        {v.size_px ? `${v.size_px[0].toLocaleString()} × ${v.size_px[1].toLocaleString()} px` : ''}
+        {v.elapsed_s ? ` · ${Math.round(v.elapsed_s)} s` : ''}
+        {!ended && v.detail ? ` · ${v.detail}` : ''}
+      </span>
+      {(e.error || v.error) && <span className="row-meta warn">{e.error ?? v.error}</span>}
+      <span className="render-actions">
+        {files.map(([name, f]) => (
+          <a key={name} className="link-btn" href={skybox.fileUrl(f.url)} target="_blank" rel="noreferrer" download title={`${name}, ${skybox.fmtBytes(f.bytes)}`}>
+            {EXPORT_FILE_TEXT[name] ?? name} ({skybox.fmtBytes(f.bytes)})
+          </a>
+        ))}
+        {v.meta_url && (
+          <a className="link-btn" href={skybox.fileUrl(v.meta_url)} target="_blank" rel="noreferrer" title="Request, WCS and timing">
+            meta
+          </a>
+        )}
+        {v.files?.['image.png'] && v.id && (
+          <button className="link-btn" onClick={() => show(e.id, !e.shown)}>
+            {e.shown ? 'Hide on map' : 'Show on map'}
+          </button>
+        )}
+        {!ended && v.id && (
+          <button className="link-btn" onClick={() => cancel(e.id)}>
+            Cancel
+          </button>
+        )}
+        {ended && (
+          <button className="link-btn" onClick={() => remove(e.id)}>
+            Remove
+          </button>
+        )}
+      </span>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ One stitched image of the region
+
+const EXPORT_SCALES = [0.055, 0.11, 0.22, 0.44, 0.88]
+
+function ExportBox({ region, scale, setScale, fits, setFits, both, start }: {
+  region: Region
+  scale: number
+  setScale: (s: number) => void
+  fits: boolean
+  setFits: (b: boolean) => void
+  both: boolean
+  start: () => void
+}) {
+  const box = batchLib.regionBox(region)
+  const W = Math.round((box.w * 60) / scale)
+  const H = Math.round((box.h * 60) / scale)
+  const tooBig = Math.max(W, H) > skybox.EXPORT_MAX_SIDE || W * H > skybox.EXPORT_MAX_PX
+  const pngOk = Math.max(W, H) <= skybox.EXPORT_PNG_MAX_SIDE
+  return (
+    <div className="export-box">
+      <h4>One stitched image</h4>
+      <div className="plan-split">
+        Pixel
+        <select value={scale} onChange={(e) => setScale(Number(e.target.value))}>
+          {EXPORT_SCALES.map((x) => (
+            <option key={x} value={x}>
+              {x}″
+            </option>
+          ))}
+        </select>
+        <label className="toggle">
+          <input type="checkbox" checked={fits} disabled={!pngOk} onChange={() => setFits(!fits)} />
+          FITS too
+        </label>
+      </div>
+      <p className="fine">
+        {box.w.toFixed(1)}′ × {box.h.toFixed(1)}′ → {W.toLocaleString()} × {H.toLocaleString()} px ({(W * H) / 1e6 < 10 ? ((W * H) / 1e6).toFixed(1) : ((W * H) / 1e6).toFixed(0)} Mpx). Tiled TIFF
+        {pngOk ? ', PNG' : ' only (PNG and FITS: at most 16,384 px a side)'}
+        {pngOk && fits ? ', FITS (one extension per filter)' : ''}. No seams: one projection and one stretch for the whole box.
+        {both ? ' Roman + JWST: JWST over Roman at 60 % opacity.' : ''}
+      </p>
+      {tooBig && <p className="warn">More than 65,536 px a side or 2.2 Gpx. Choose a larger pixel or a smaller box.</p>}
+      <div className="sel-actions">
+        <button className="action" onClick={start} disabled={tooBig}>
+          Export one image
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ JWST images in the view
+
+/** Filter number for sorting: F090W -> 90, F1500W -> 1500 (the wavelength in units of 10 nm). */
+const filterNum = (f: string) => Number(f.match(/\d+/)?.[0] ?? 0)
+
+function JwstCoveragePanel({ cov, pick, close }: {
+  cov: { state: 'loading' | 'done' | 'error'; data?: skybox.JwstCoverage; error?: string; box?: string }
+  pick: (filter: string) => void
+  close: () => void
+}) {
+  const rows = cov.data ? Object.entries(cov.data.filters).sort((a, b) => filterNum(a[0]) - filterNum(b[0])) : []
+  return (
+    <div className="jwst-cov" role="dialog" aria-label="Public JWST images in the view">
+      <div className="sel-head">
+        <h3>JWST images in the view</h3>
+        <button className="icon-btn" onClick={close} aria-label="Close">
+          ×
+        </button>
+      </div>
+      <p className="fine">{cov.box}</p>
+      {cov.state === 'loading' && <p className="fine">Searching MAST. A new area takes 16 to 30 s.</p>}
+      {cov.state === 'error' && <p className="warn">{cov.error}</p>}
+      {cov.state === 'done' && cov.data && (
+        <>
+          {rows.length === 0 ? (
+            <p className="fine">No public JWST L3 image overlaps the view.</p>
+          ) : (
+            <>
+              <p className="fine">
+                Automatic choice: {cov.data.auto_filters.join(' / ') || 'none'}.
+                {cov.data.exclusive_access_products ? ` ${cov.data.exclusive_access_products} more products are still in exclusive access.` : ''} Click a filter to
+                render it alone.
+              </p>
+              <table className="cov-table">
+                <thead>
+                  <tr>
+                    <th>Filter</th>
+                    <th>Covers</th>
+                    <th>Images</th>
+                    <th>Deepest</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map(([f, v]) => {
+                    const deep = Math.max(0, ...v.products.map((x) => x.t_exptime || 0))
+                    const instr = [...new Set(v.products.map((x) => x.instrument.split('/')[0]))].join(', ')
+                    return (
+                      <tr key={f}>
+                        <td>
+                          <button className="link-btn" onClick={() => pick(f)} title={instr}>
+                            {f}
+                          </button>
+                        </td>
+                        <td>{Math.round(v.coverage * 100)}%</td>
+                        <td>
+                          {v.products.length}
+                          {v.products.some((x) => x.local) ? ' (on server)' : ''}
+                        </td>
+                        <td>{deep ? `${(deep / 3600).toFixed(1)} h` : ''}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ Roman and JWST compare view
+
+type CompareMode = 'side' | 'blink' | 'swipe' | 'overlay'
+
+function CompareView({ pair, close }: { pair: [RenderJob, RenderJob]; close: () => void }) {
+  const [mode, setMode] = useState<CompareMode>('swipe')
+  const [split, setSplit] = useState(50)
+  const [showB, setShowB] = useState(false)
+  const [opacity, setOpacity] = useState(0.7)
+  const [comp, setComp] = useState<{ state: 'busy' | 'done' | 'error'; url?: string; error?: string } | null>(null)
+  const saveComposite = () => {
+    if (!pair[0].key || !pair[1].key) return
+    setComp({ state: 'busy' })
+    skybox.composite(pair[0].key, pair[1].key, opacity).then(
+      (c) => setComp({ state: 'done', url: skybox.fileUrl(c.png_url) }),
+      (e) => setComp({ state: 'error', error: e instanceof Error ? e.message : String(e) }),
+    )
+  }
+  useEffect(() => {
+    if (mode !== 'blink') return
+    const t = setInterval(() => setShowB((x) => !x), 800)
+    return () => clearInterval(t)
+  }, [mode])
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('keydown', k)
+    return () => window.removeEventListener('keydown', k)
+  }, [close])
+  const [a, b] = pair
+  const label = (r: RenderJob) => `${skybox.TELESCOPE_TEXT[skybox.telescopeOf(r.req)]} ${skybox.usedFilters(r).join(' / ')}`
+  const src = (r: RenderJob) => skybox.fileUrl(r.pngUrl!)
+  const [W, H] = skybox.sidePx(a.req)
+  return (
+    <div className="compare" role="dialog" aria-label="Compare Roman and JWST">
+      <div className="compare-head">
+        <h3>
+          {label(a)} and {label(b)}
+        </h3>
+        <div className="seg" role="radiogroup" aria-label="Compare mode">
+          {(
+            [
+              ['swipe', 'Swipe'],
+              ['overlay', 'Overlay'],
+              ['blink', 'Blink'],
+              ['side', 'Side by side'],
+            ] as [CompareMode, string][]
+          ).map(([m, t]) => (
+            <button key={m} role="radio" aria-checked={mode === m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>
+              {t}
+            </button>
+          ))}
+        </div>
+        <button className="icon-btn" onClick={close} aria-label="Close">
+          ×
+        </button>
+      </div>
+      {mode === 'side' ? (
+        <div className="compare-side">
+          {[a, b].map((r) => (
+            <figure key={r.id}>
+              <img src={src(r)} alt={label(r)} />
+              <figcaption>{label(r)}</figcaption>
+            </figure>
+          ))}
+        </div>
+      ) : (
+        // both images fill the stage with object-fit: contain; equal sizes give the same placement, so they stay aligned
+        <div className="compare-stage">
+          <img src={src(a)} alt={label(a)} />
+          {mode === 'swipe' ? (
+            <img src={src(b)} alt={label(b)} style={{ clipPath: `inset(0 0 0 ${split}%)` }} />
+          ) : mode === 'overlay' ? (
+            <img src={src(b)} alt={label(b)} style={{ opacity }} />
+          ) : (
+            <img src={src(b)} alt={label(b)} style={{ opacity: showB ? 1 : 0 }} />
+          )}
+          {mode === 'swipe' && <i className="swipe-line" style={{ left: `${split}%` }} />}
+          <span className="stage-label">
+            {mode === 'blink' ? label(showB ? b : a) : mode === 'overlay' ? `${label(b)} over ${label(a)}, ${Math.round(opacity * 100)} %` : `${label(a)} | ${label(b)}`}
+          </span>
+        </div>
+      )}
+      {mode === 'swipe' && (
+        <input className="swipe" type="range" min={0} max={100} value={split} onChange={(e) => setSplit(Number(e.target.value))} aria-label="Swipe position" />
+      )}
+      {mode === 'overlay' && (
+        <div className="compare-tools">
+          <label className="slider">
+            JWST opacity
+            <input type="range" min={0} max={1} step={0.05} value={opacity} onChange={(e) => setOpacity(Number(e.target.value))} />
+            <span className="mono">{Math.round(opacity * 100)}%</span>
+          </label>
+          <button className="action" onClick={saveComposite} disabled={!a.key || !b.key || comp?.state === 'busy'} title="The server writes this overlay as one PNG on the same grid">
+            {comp?.state === 'busy' ? 'Writing…' : 'Save as PNG'}
+          </button>
+          {comp?.state === 'done' && (
+            <a className="link-btn" href={comp.url} target="_blank" rel="noreferrer">
+              Composite PNG
+            </a>
+          )}
+          {comp?.state === 'error' && <span className="warn">{comp.error}</span>}
+        </div>
+      )}
+      <p className="fine">
+        Same box and pixel grid: {W.toLocaleString()} × {H.toLocaleString()} px at {a.req.scale.toFixed(3)}″/px, {fmtRaDec(a.req.ra, a.req.dec)}. JWST programs{' '}
+        {b.result?.programs?.join(', ') || 'not listed'}. The JWST depth changes between programs, so shallow areas show noise in that filter's colour;
+        NIRCam wisps and claws show at the core stretch. Both are display stretches, not photometric colours.
+      </p>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ Overlap
+
+const OverlapSummary = memo(function OverlapSummary({ data, goto, select }: { data: SkyData; goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void }) {
+  const o = data.meta.overlap
+  const [open, setOpen] = useState<number | null>(null)
+  const byRoman = useMemo(() => {
+    const m = new Map<number, OverlapGroup[]>()
+    for (const g of data.groups) {
+      if (!m.has(g.roman_program)) m.set(g.roman_program, [])
+      m.get(g.roman_program)!.push(g)
+    }
+    return [...m.entries()]
+      .map(([p, gs]) => ({
+        p,
+        title: gs[0].roman_title,
+        gs: gs.sort((a, b) => b.jwst_visits - a.jwst_visits),
+        jwstVisits: gs.reduce((n, g) => n + g.jwst_visits, 0),
+      }))
+      .sort((a, b) => b.jwstVisits - a.jwstVisits)
+  }, [data])
+  const bestRegion = (rp: number, jp: number) =>
+    data.overlaps.find((r) => r.jwst_program === jp && r.roman_programs.includes(rp)) ?? null
+  const fields = useMemo(() => (open == null ? [] : programFields(data, open)), [data, open])
+  const showField = (f: ProgramField) => {
+    select({ kind: 'roman', item: f.newest })
+    goto(f.ra, f.dec, f.fov)
+  }
+  const openProgram = (p: number) => {
+    if (open === p) {
+      setOpen(null)
+      return
+    }
+    setOpen(p)
+    const f = programFields(data, p)[0]
+    if (f) showField(f)
+  }
+
+  return (
+    <section className="block">
+      <h2>Do the footprints overlap?</h2>
+      <p className="answer">
+        {o.pairs > 0 ? (
+          <>
+            Yes. <b>{o.roman_visits.toLocaleString()}</b> of {data.meta.roman.sky_visits.toLocaleString()} Roman visits overlap{' '}
+            <b>{o.jwst_visits.toLocaleString()}</b> JWST visits ({o.pairs.toLocaleString()} visit pairs). The shared sky is{' '}
+            <b>{o.moc_area_deg2.toFixed(3)} deg²</b> ({Math.round(o.moc_area_deg2 * 3600).toLocaleString()} arcmin²).
+          </>
+        ) : (
+          <>No. No Roman visit footprint intersects a JWST visit footprint in this data set.</>
+        )}
+      </p>
+      <p className="fine">
+        {o.roman_programs.length} Roman programs and {o.jwst_programs.length} JWST programs share sky. Roman coverage{' '}
+        {data.meta.roman.moc_area_deg2.toFixed(1)} deg². JWST coverage in this data set {data.meta.jwst.moc_area_deg2.toFixed(2)} deg². Areas
+        come from HEALPix order {data.meta.moc_depth} maps.
+      </p>
+      <h3>Largest shared regions</h3>
+      <ul className="list">
+        {data.overlaps.slice(0, 6).map((r) => (
+          <li key={r.id}>
+            <button className="row-btn" onClick={() => { select({ kind: 'overlap', item: r }); goto(r.ra, r.dec, 0.5) }}>
+              <span className="row-title">
+                {r.jwst_target} <span className="count">{r.area_arcmin2.toFixed(1)} arcmin²</span>
+              </span>
+              <span className="row-meta">
+                JWST {r.jwst_program} ({r.jwst_instruments.join(', ')}) · Roman {r.roman_programs.join(', ')}, {r.roman_visits} visits
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      <h3>By Roman program</h3>
+      <ul className="list">
+        {byRoman.map(({ p, title, gs, jwstVisits }) => (
+          <li key={p}>
+            <button className="row-btn" onClick={() => openProgram(p)} aria-expanded={open === p}>
+              <span className="row-title">
+                Roman {p} <span className="count">{jwstVisits} JWST visits</span>
+              </span>
+              <span className="row-meta">{title}</span>
+            </button>
+            {open === p && (
+              <ul className="sublist">
+                {fields.map((f, i) => (
+                  <li key={`field-${i}`}>
+                    <button className="row-btn small" onClick={() => showField(f)}>
+                      <span className="row-title roman-field">
+                        Sky field {i + 1} <span className="count">{f.visits.length} visits</span>
+                      </span>
+                      <span className="row-meta mono">
+                        {fmtRaDec(f.ra, f.dec)} · {f.fov.toFixed(1)}° view
+                      </span>
+                    </button>
+                  </li>
+                ))}
+                {gs.map((g) => {
+                  const r = bestRegion(p, g.jwst_program)
+                  return (
+                    <li key={g.jwst_program}>
+                      <button
+                        className="row-btn small"
+                        onClick={() => {
+                          if (r) {
+                            select({ kind: 'overlap', item: r })
+                            goto(r.ra, r.dec, 0.5)
+                          }
+                        }}
+                      >
+                        <span className="row-title">JWST {g.jwst_program}</span>
+                        <span className="row-meta">{g.jwst_targets.slice(0, 4).join(', ')}</span>
+                        <span className="row-meta">
+                          {g.jwst_visits} JWST × {g.roman_visits} Roman visits · JWST {g.jwst_dates[0].slice(0, 10)} to {g.jwst_dates[1].slice(0, 10)}
+                        </span>
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+})
+
+// ------------------------------------------------------------------ Layers
+
+function LayerControls(p: {
+  layers: Layers
+  setLayers: (l: Layers) => void
+  survey: string
+  setSurvey: (s: string) => void
+  blend: boolean
+  setBlend: (b: boolean) => void
+  sky: boolean
+  setSky: (b: boolean) => void
+  projection: string
+  setProjection: (s: string) => void
+  fov: number
+}) {
+  const t = (k: keyof Layers) => p.setLayers({ ...p.layers, [k]: !p.layers[k] })
+  const rows: [keyof Layers, string, string][] = [
+    ['romanMoc', 'Roman coverage map', COLORS.roman],
+    ['jwstMoc', 'JWST coverage map', COLORS.jwst],
+    ['overlapMoc', 'Overlap coverage map', COLORS.overlap],
+    ['romanFoot', 'Roman visit footprints', COLORS.roman],
+    ['jwstFoot', 'JWST visit footprints', COLORS.jwst],
+    ['jwstAllTime', 'Include JWST visits before 2026-09-01', COLORS.jwst],
+    ['overlapFoot', 'Overlap regions', COLORS.overlap],
+    ['schedule', 'JWST schedule markers', COLORS.now],
+    ['constellations', 'Constellation lines and names', 'rgb(175, 195, 240)'],
+    ['renderable', 'Roman skycells you can render', COLORS.render],
+    ['objects', 'Catalogued objects below 3° (OpenNGC, bright stars)', COLORS.object],
+  ]
+  return (
+    <section className="block">
+      <h2>Layers</h2>
+      <div className="toggles">
+        {rows.map(([k, label, c]) => (
+          <label key={k} className="toggle" htmlFor={`layer-${k}`}>
+            <input id={`layer-${k}`} type="checkbox" checked={p.layers[k]} onChange={() => t(k)} />
+            <span className="swatch" style={{ background: c }} />
+            {label}
+          </label>
+        ))}
+      </div>
+      <div className="selects">
+        <label htmlFor="survey">
+          Detail image
+          <select id="survey" value={p.survey} onChange={(e) => p.setSurvey(e.target.value)}>
+            {SURVEYS.map(([v, l]) => (
+              <option key={v} value={v}>
+                {l}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label htmlFor="projection">
+          Projection
+          <select id="projection" value={p.projection} onChange={(e) => p.setProjection(e.target.value)}>
+            {PROJECTIONS.map(([v, l]) => (
+              <option key={v} value={v}>
+                {l}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <label className="toggle" htmlFor="sky">
+        <input id="sky" type="checkbox" checked={p.sky} onChange={() => p.setSky(!p.sky)} />
+        Background sky images
+      </label>
+      <label className="toggle" htmlFor="blend">
+        <input id="blend" type="checkbox" checked={p.blend} disabled={!p.sky} onChange={() => p.setBlend(!p.blend)} />
+        Wide-field sky when zoomed out
+      </label>
+      <p className="fine">
+        Field of view {p.fov.toFixed(p.fov < 1 ? 2 : 1)}°.{' '}
+        {!p.sky
+          ? 'No background sky: only Roman imagery, outlines and markers show.'
+          : p.blend
+          ? p.fov >= 40
+            ? 'The sky is the Mellinger all-sky photo mosaic.'
+            : p.fov <= 8
+              ? 'The sky is the detail image.'
+              : 'The sky blends from the Mellinger mosaic to the detail image.'
+          : 'The sky is the detail image at all scales.'}
+      </p>
+    </section>
+  )
+}
+
+// ------------------------------------------------------------------ Selection
+
+function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[] }) {
+  // the catalogued objects of a selected skycell
+  const [cellObjects, setCellObjects] = useState<cat.CatObject[] | null>(null)
+  const cellName = sel.kind === 'skycell' ? sel.item.skycell : null
+  useEffect(() => {
+    setCellObjects(null)
+    if (!cellName) return
+    const ac = new AbortController()
+    cat.skycellObjects(cellName, 12, ac.signal).then(setCellObjects, () => {
+      if (!ac.signal.aborted) setCellObjects([])
+    })
+    return () => ac.abort()
+  }, [cellName])
+  let title = ''
+  let rows: [string, string][] = []
+  let pos: [number | null, number | null] = [null, null]
+  let fovGo = sel.kind === 'overlap' ? 0.4 : 1.2
+  let link: string | null = null
+  if (sel.kind === 'product') {
+    const p = sel.item
+    title = p.title
+    pos = [p.ra, p.dec]
+    fovGo = p.fov_deg
+    link = `${productUrl(data.imagery.base, p)}/properties`
+    rows = [
+      ['Program', String(p.program)],
+      ['Bands', p.rgb ? `${p.filters.join(', ')} (red, green, blue)` : p.filters.join(', ')],
+      ['Kind', `${p.kind}${p.n_cells ? `, ${p.n_cells} skycells` : ''}${p.binning ? `, binning ${p.binning}` : ''}`],
+      ['Display', p.profile_name ? `profile ${p.profile_name}` : p.balance ? `balance ${p.balance}` : 'not recorded'],
+      ['Image', `${p.image_shape[1].toLocaleString()} × ${p.image_shape[0].toLocaleString()} px at ${p.image_pixel_arcsec.toFixed(3)}″/px`],
+      ['HiPS', `orders ${p.hips_order_min} to ${p.hips_order} (${p.hips_pixel_arcsec.toFixed(3)}″/px), ${p.tiles.toLocaleString()} ${p.format} tiles`],
+      ['Coverage', `${p.area_deg2.toFixed(3)} deg² (written tiles)`],
+      ['Built', fmtUtc(p.built)],
+      ['Center', fmtRaDec(p.ra, p.dec)],
+    ]
+  } else if (sel.kind === 'object') {
+    const o = sel.item
+    const n = cat.skycellCount(o)
+    title = o.name
+    pos = [o.ra, o.dec]
+    fovGo = cat.objectFov(o)
+    const info = Object.entries(o.info ?? {})
+      .filter(([k]) => ['Hubble', 'Redshift', 'Const', 'SpType'].includes(k))
+      .map(([k, v]) => `${k} ${v}`)
+    rows = [
+      ['Type', cat.typeText(o.type)],
+      ...(o.aliases?.length ? [['Also', [...new Set(o.aliases)].slice(0, 4).join(', ')] as [string, string]] : []),
+      ...(o.major_arcmin ? [['Size', `${o.major_arcmin.toFixed(1)}′ × ${(o.minor_arcmin ?? o.major_arcmin).toFixed(1)}′${o.pa_deg != null ? `, PA ${o.pa_deg}°` : ''}`] as [string, string]] : []),
+      ...(o.mag != null ? [['Magnitude', `${o.mag}${o.mag_band ? ` (${o.mag_band})` : ''}`] as [string, string]] : []),
+      ...(info.length ? [['Data', info.join(', ')] as [string, string]] : []),
+      ['Roman skycells', o.skycells ? (n.all ? `${n.all} overlap the catalogue ellipse${n.inside ? `, ${n.inside} ${n.inside === 1 ? 'contains' : 'contain'} the centre` : ''}` : 'none known') : 'see the list after a search'],
+      ['Center', fmtRaDec(o.ra, o.dec)],
+      ['Catalogue', o.catalog],
+    ]
+  } else if (sel.kind === 'skycell') {
+    const c = sel.item
+    const where: Record<string, string> = { local: 'on the pipeline server', registered: 'in MAST (download)', mast: 'in MAST (download)' }
+    title = `Roman skycell ${c.skycell}`
+    pos = [c.ra, c.dec]
+    fovGo = 0.12
+    rows = [
+      ['Program', String(c.program)],
+      ...Object.keys(c.filters)
+        .sort()
+        .map((f): [string, string] => [f, `${where[c.filters[f]] ?? c.filters[f]}${c.exptime?.[f] ? `, ${Math.round(c.exptime[f])} s` : ''}`]),
+      ['Render', c.ready ? `ready with ${filters.join(', ')}` : c.renderable ? `${filters.join(', ')} after a download` : `not with ${filters.join(', ')}`],
+      [
+        'Objects',
+        cellObjects == null
+          ? 'loading…'
+          : cellObjects.length
+            ? cellObjects.map((o) => `${o.name} (${cat.typeText(o.type)}${o.inside === false ? ', edge' : ''})`).join(', ')
+            : 'no catalogued object',
+      ],
+      ['Center', fmtRaDec(c.ra, c.dec)],
+    ]
+  } else if (sel.kind === 'roman') {
+    const v = sel.item
+    title = `Roman visit ${v.id}`
+    pos = [v.ra, v.dec]
+    rows = [
+      ['Program', `${v.program}: ${v.title}`],
+      ['Elements', v.filters.join(', ')],
+      ['Exposure types', v.types.join(', ')],
+      ['Time', `${fmtUtc(v.t0)} to ${fmtUtc(v.t1)}`],
+      ['Exposures', `${v.n_exp} (${v.n_det} detector images)`],
+      ['Area', `${v.area_deg2.toFixed(3)} deg²`],
+      ['Center', fmtRaDec(v.ra, v.dec)],
+    ]
+  } else if (sel.kind === 'jwst') {
+    const v = sel.item
+    title = `JWST visit ${v.program}:${v.observation}:${v.visit}`
+    pos = [v.ra, v.dec]
+    rows = [
+      ['Target', v.target],
+      ['Instruments', v.instruments.join(', ')],
+      ['Elements', v.filters.join(', ') || 'none listed'],
+      ['Time', `${fmtUtc(v.t0)} to ${fmtUtc(v.t1)}`],
+      ['Exposures', String(v.n_exp)],
+      ['Center', fmtRaDec(v.ra, v.dec)],
+    ]
+  } else if (sel.kind === 'overlap') {
+    const o = sel.item
+    title = `Shared region: ${o.jwst_target}`
+    pos = [o.ra, o.dec]
+    rows = [
+      ['JWST', `${o.jwst} (program ${o.jwst_program}, ${o.jwst_instruments.join(', ')}, ${fmtUtc(o.jwst_t0)})`],
+      ['Roman', `programs ${o.roman_programs.join(', ')}; ${o.roman_visits} visits, ${fmtUtc(o.roman_t0)} to ${fmtUtc(o.roman_t1)}`],
+      ['Roman elements', o.roman_filters.join(', ')],
+      ['Newest Roman visit', o.roman_example],
+      ['Area', `${o.area_arcmin2.toFixed(2)} arcmin²`],
+      ['Center', fmtRaDec(o.ra, o.dec)],
+    ]
+  } else {
+    const v = sel.item
+    title = `JWST schedule ${v.visit_id}`
+    pos = [v.ra, v.dec]
+    rows = [
+      ['Target', `${v.target} (${v.category})`],
+      ['Instrument', v.instrument],
+      ['Parallels', v.parallels.join('; ') || 'none'],
+      ['Start', `${fmtUtc(v.start)} (${fmtAge(v.start, now)})`],
+      ['Duration', fmtDuration(v.duration_s * 1000)],
+      ['Position', `${fmtRaDec(v.ra, v.dec)} (source: ${v.coord_source || 'none'})`],
+    ]
+  }
+  if ((sel.kind === 'roman' || sel.kind === 'jwst' || sel.kind === 'overlap') && sel.count && sel.count > 1) {
+    rows.push(['Same outline', `${sel.count} ${sel.kind === 'overlap' ? 'regions' : 'visits'} share this outline; the newest shows here`])
+  }
+  const covering = sel.kind !== 'product' && pos[0] != null && pos[1] != null ? data.imagery.products.filter((p) => productContains(p, pos[0]!, pos[1]!)) : []
+  return (
+    <div className="selection" role="dialog" aria-label={title}>
+      <div className="sel-head">
+        <h3>{title}</h3>
+        <button className="icon-btn" onClick={close} aria-label="Close">
+          ×
+        </button>
+      </div>
+      <dl>
+        {rows.map(([k, v]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd>{v}</dd>
+          </div>
+        ))}
+      </dl>
+      {covering.length > 0 && (
+        <div className="sel-imagery">
+          <span className="fine">Pipeline imagery at this position:</span>
+          {covering.map((p) => (
+            <button key={p.id} className="row-btn small" onClick={() => { select({ kind: 'product', item: p }); goto(p.ra, p.dec, p.fov_deg) }}>
+              <span className="row-title">{p.title}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="sel-actions">
+        {pos[0] != null && (
+          <button className="action" onClick={() => goto(pos[0], pos[1], fovGo)}>
+            Go to position
+          </button>
+        )}
+        {sel.kind === 'object' && sel.item.skycells?.length !== 0 && (
+          <button
+            className="action"
+            onClick={() => {
+              // the catalogue extent with some sky around it; at least 2', at most the render limit
+              const side = Math.min(skybox.MAX_BOX_ARCMIN, Math.max(2, (sel.item.major_arcmin ?? 1) * 1.6))
+              renderBox({ ra: sel.item.ra, dec: sel.item.dec, w: side, h: side })
+            }}
+          >
+            Render this object
+          </button>
+        )}
+        {sel.kind === 'skycell' && sel.item.renderable && (
+          <button className="action" onClick={() => renderCell(sel.item)}>
+            Render this skycell
+          </button>
+        )}
+        {link && (
+          <a className="action" href={link} target="_blank" rel="noreferrer">
+            HiPS properties
+          </a>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ Legend and sources
+
+function Legend() {
+  const items: [string, string][] = [
+    [COLORS.roman, 'Roman'],
+    [COLORS.jwst, 'JWST'],
+    [COLORS.overlap, 'Overlap'],
+    [COLORS.now, 'JWST now'],
+    [COLORS.next, 'JWST next'],
+    [COLORS.imagery, 'Pipeline imagery'],
+    [COLORS.render, 'Skybox render'],
+  ]
+  return (
+    <div className="legend">
+      {items.map(([c, l]) => (
+        <span key={l}>
+          <i style={{ background: c }} />
+          {l}
+        </span>
+      ))}
+    </div>
+  )
+}
+
+const Sources = memo(function Sources({ data }: { data: SkyData }) {
+  return (
+    <section className="block sources">
+      <h2>Data sources and limits</h2>
+      <ul>
+        <li>
+          Roman: MAST Roman mission search, {data.meta.roman.detector_rows.toLocaleString()} detector images, {data.meta.roman.programs} programs. Only sky
+          exposures (WFI_IMAGE, WFI_SPECTRAL) make footprints. MAST adds L1 data within about 24 hours.
+        </li>
+        <li>
+          JWST footprints: MAST JWST mission search. All visits since 2026-09-01, plus all-time visits within 30 arcmin of each Roman field.
+        </li>
+        <li>
+          JWST schedule: STScI weekly observing schedule files. Coordinates come from the public APT files and, for moving targets, JPL Horizons
+          (observer JWST). The schedule is a plan, not telemetry.
+        </li>
+        <li>
+          Sky images: CDS HiPS surveys through Aladin Lite v3 (WebGL2). Wide fields use the Mellinger color mosaic (A. Mellinger); zoomed-in fields
+          use the detail image you select.
+        </li>
+        <li>
+          Pipeline imagery: HiPS tile sets that src/roman_pipeline/hips.py makes from the local mosaics (STScI L3 coadds, stretched on the big-dumb
+          GPUs). {data.imagery.products.length} products in the index.
+        </li>
+        <li>
+          Catalogued objects: OpenNGC (M. Verga, CC-BY-SA 4.0), the Yale Bright Star Catalogue (5th ed.) and the Harris (2010) globular cluster
+          catalogue, matched to the Roman skycells by the pipeline. The extent is the catalogue ellipse, not the real outline.
+        </li>
+        <li>Constellation lines and names: d3-celestial data (O. Frohn, BSD-3-Clause).</li>
+      </ul>
+    </section>
+  )
+})
