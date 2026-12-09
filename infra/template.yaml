@@ -14,6 +14,13 @@ Parameters:
     Type: String
     Description: Prefix of the Cognito hosted login domain (globally unique, lower case).
     AllowedPattern: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+  EnableCloudFront:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      false = no CloudFront (a new account needs AWS verification first); the API is then reached
+      at the ApiUrl output. An update with true adds CloudFront and leaves the rest unchanged.
   SiteDomain:
     Type: String
     Default: ""
@@ -50,7 +57,9 @@ Parameters:
 
 Conditions:
   HasBudgetEmail: !Not [!Equals [!Ref BudgetEmail, ""]]
-  HasSiteDomain: !And [!Not [!Equals [!Ref SiteDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
+  UseCloudFront: !Equals [!Ref EnableCloudFront, "true"]
+  HasSiteDomain: !And [!Condition UseCloudFront, !Not [!Equals [!Ref SiteDomain, ""]],
+                       !Not [!Equals [!Ref CertificateArn, ""]]]
   HasAuthDomain: !And [!Not [!Equals [!Ref AuthDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
 
 Globals:
@@ -105,6 +114,7 @@ Resources:
 
   OriginAccessControl:
     Type: AWS::CloudFront::OriginAccessControl
+    Condition: UseCloudFront
     Properties:
       OriginAccessControlConfig:
         Name: !Sub "${AWS::StackName}-oac"
@@ -122,16 +132,19 @@ Resources:
       Bucket: !Ref DataBucket
       PolicyDocument:
         Statement:
-          - Sid: CloudFrontReadsSiteAndPublicData   # not members/
-            Effect: Allow
-            Principal: {Service: cloudfront.amazonaws.com}
-            Action: s3:GetObject
-            Resource:
-              - !Sub "${DataBucket.Arn}/site/*"
-              - !Sub "${DataBucket.Arn}/data/*"
-            Condition:
-              StringEquals:
-                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+          - !If
+            - UseCloudFront
+            - Sid: CloudFrontReadsSiteAndPublicData   # not members/
+              Effect: Allow
+              Principal: {Service: cloudfront.amazonaws.com}
+              Action: s3:GetObject
+              Resource:
+                - !Sub "${DataBucket.Arn}/site/*"
+                - !Sub "${DataBucket.Arn}/data/*"
+              Condition:
+                StringEquals:
+                  AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+            - !Ref AWS::NoValue
           - Sid: TlsOnly
             Effect: Deny
             Principal: "*"
@@ -141,6 +154,7 @@ Resources:
 
   Distribution:
     Type: AWS::CloudFront::Distribution
+    Condition: UseCloudFront
     Properties:
       DistributionConfig:
         Enabled: true
@@ -200,6 +214,7 @@ Resources:
 
   ApiCachePolicy:
     Type: AWS::CloudFront::CachePolicy
+    Condition: UseCloudFront
     Properties:
       CachePolicyConfig:
         Name: !Sub "${AWS::StackName}-api"
@@ -431,15 +446,21 @@ Resources:
 
 Outputs:
   SiteUrl:
+    Condition: UseCloudFront
     Value: !If [HasSiteDomain, !Sub "https://${SiteDomain}/", !Sub "https://${Distribution.DomainName}/"]
   CloudFrontDomain:
+    Condition: UseCloudFront
     Description: CNAME target for SiteDomain (Cloudflare, proxy off).
     Value: !GetAtt Distribution.DomainName
+  ApiUrl:
+    Description: The HTTP API without CloudFront (routes /api/...).
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
   AuthCnameTarget:
     Condition: HasAuthDomain
     Description: CNAME target for AuthDomain (Cloudflare, proxy off).
     Value: !GetAtt AuthCustomDomain.CloudFrontDistribution
   DistributionId:
+    Condition: UseCloudFront
     Value: !Ref Distribution
   BucketName:
     Value: !Ref DataBucket

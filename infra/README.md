@@ -24,6 +24,11 @@ aws cloudformation execute-change-set --region $REGION --stack-name $STACK --cha
 aws cloudformation describe-stacks --region $REGION --stack-name $STACK --query 'Stacks[0].Outputs'
 ```
 
+A new account can get "Your account must be verified before you can add new CloudFront
+resources" (AWS Support case: Account and billing > Account). Until then, deploy with
+`EnableCloudFront=false`: everything except CloudFront is created, and the API is reached at
+the `ApiUrl` output. After the verification, update with `EnableCloudFront=true`.
+
 Then deploy again with `CallbackUrls=<SiteUrl output>,http://localhost:5173/`
 (the first deploy cannot know the CloudFront domain: circular reference).
 
