@@ -203,9 +203,9 @@ Resources:
     Properties:
       CachePolicyConfig:
         Name: !Sub "${AWS::StackName}-api"
-        Comment: >
-          Sends the Authorization header to the API. A header can only be forwarded through the
-          cache key, and a cache key needs MaxTTL > 0; the API answers Cache-Control no-store.
+        # A header reaches the origin only through the cache key, and a cache key needs MaxTTL > 0;
+        # the API answers Cache-Control no-store. (CloudFront limits Comment to 128 characters.)
+        Comment: Forward Authorization to the job API; no caching
         MinTTL: 0
         DefaultTTL: 0
         MaxTTL: 1
