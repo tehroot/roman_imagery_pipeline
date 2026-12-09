@@ -106,11 +106,9 @@ def _route(event: dict) -> dict:
         lim = _limits(who["admin"])
         spec = jobs.check_spec(str(body.get("kind", "")), body.get("spec"), lim)
         now = time.time()
-        if not c.take_quota(who["sub"], lim["jobs_per_day"], now):
-            return _resp(429, {"error": f"daily limit of {lim['jobs_per_day']} jobs reached"})
         item = jobs.new_job(body["kind"], spec, who["sub"], who["name"], body.get("label", ""), now)
-        c.put_job(item)
-        c.send(item["id"])
+        if not c.submit(item, who["sub"], lim["jobs_per_day"], now):   # quota + job in one transaction
+            return _resp(429, {"error": f"daily limit of {lim['jobs_per_day']} jobs reached"})
         return _resp(202, jobs.view(item))
     if len(parts) == 2 and method == "GET":
         q = event.get("queryStringParameters") or {}

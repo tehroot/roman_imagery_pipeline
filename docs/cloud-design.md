@@ -12,7 +12,7 @@ The running API on the C240 (port 8770) is not changed by this work.
 3. **Compute stays at home first** (C240 CPU + big-dumb A100s). No inbound
    connection to the home network: the home hosts only open outbound HTTPS.
 4. **Phase 3 uses the same design**: cloud GPU workers take jobs from the same
-   queue as the home workers.
+   job source (the job table) as the home workers.
 
 ## Architecture
 
@@ -23,11 +23,11 @@ The running API on the C240 (port 8770) is not changed by this work.
                          |                              catalog)  public        |
  member  --login------>  | Cognito (invite only; groups members, admins)        |
  member  --/api/*----->  | CloudFront -> HTTP API (JWT authorizer) -> Lambda    |
-                         |                 jobs table (DynamoDB) + queue (SQS)  |
+                         |                 jobs table (DynamoDB) = the queue    |
                          +------------------------------^-----------------------+
                                                         | outbound HTTPS only:
-                         home: rp cloud-worker (C240)   | SQS long poll, DynamoDB
-                           render_box / run_export -----+ updates, S3 uploads
+                         home: rp cloud-worker (C240)   | DynamoDB poll/claim,
+                           render_box / run_export -----+ S3 uploads
                            GPU daemon on big-dumb (unchanged)
 ```
 
@@ -36,9 +36,8 @@ The running API on the C240 (port 8770) is not changed by this work.
 | Static site and public data | S3 (private bucket) + CloudFront (origin access control) | App build under `site/` (its own `./data/*.json` too); worker output under `data/catalog/`, `data/skybox/`, `data/hips/`. Only those three paths go to `data/`, so a site deploy (`s3 sync --delete` into `site/`) cannot remove renders |
 | Member results that cost egress | S3 `members/` | Large exports; members get presigned URLs (15 min) |
 | Login | Cognito user pool | Admin creates users (no self sign-up). Group `members` may submit; `admins` see all jobs and have higher limits |
-| API | HTTP API + one Lambda (`roman_pipeline.cloud.api.handler`) | Validates, applies quotas, writes the job, sends the queue message |
-| Job state | DynamoDB `jobs` table | One item per job; quota counters; worker heartbeats |
-| Queue | SQS standard queue + dead-letter queue | Message = job id only; the job spec is in DynamoDB |
+| API | HTTP API + one Lambda (`roman_pipeline.cloud.api.handler`) | Validates, counts the quota and writes the job in one transaction |
+| Job state and queue | DynamoDB `jobs` table | One item per job; index `dispatch-lease` holds the claimable jobs; quota counters; worker heartbeats |
 | Home worker | `rp cloud-worker` on the C240 | Takes jobs, runs the existing pipeline code, uploads results |
 
 ## Job protocol
@@ -57,29 +56,48 @@ GET  /data/catalog/renders.json   public, static (CloudFront)
 ```
 
 Job item: `id, kind, owner, owner_name, status, label, spec (JSON), created,
-started, finished, worker, stage, detail, heartbeat, result (JSON), error,
-cancel, ttl`. Status: `queued -> running -> done | empty | error | cancelled`.
+started, finished, worker, attempts, stage, detail, heartbeat, dispatch,
+lease_until, result (JSON), error, cancel, ttl`.
+Status: `queued -> running -> done | empty | error | cancelled`.
+
+Why no SQS: the LAB egress allowlist can admit DynamoDB precisely (AWS publishes
+6 `DYNAMODB` prefixes for us-east-1) but not SQS (its addresses are only in the
+general EC2 ranges, and its DNS answers change too fast for an FQDN entry). Two
+independent reviews (2026-12-09) chose the table as the queue.
 
 Lifecycle:
 
 1. The API checks the request (`cloud/jobs.py`: types, ranges, sizes; no
-   pipeline imports) and the daily quota (atomic counter), writes the item
-   (`queued`) and sends `{"id": ...}` to SQS.
-2. A worker receives the message and claims the job with a conditional update
-   (`queued -> running`, or a `running` job whose heartbeat is older than 10
-   min: a dead worker). A message for a finished job is deleted. SQS delivers
-   at least once; the claim makes the run happen once.
-3. While it runs, a heartbeat thread extends the message visibility (5 min
-   steps) and writes `stage`, `detail` and `heartbeat` (at most every 5 s). A
-   `cancel` flag set by the API stops the job at the next check.
-4. The worker runs the pipeline code that the local API uses (`render_box`,
+   pipeline imports), then counts the daily quota and writes the item
+   (`queued`, `dispatch = "1"`, `lease_until = created`) in one
+   `TransactWriteItems`: a refused quota writes nothing.
+2. A worker polls the sparse index `dispatch-lease` every 5 s (jitter +-20 %):
+   `dispatch = "1" AND lease_until < now`, at most 10 ids, tried in random order.
+   That finds queued jobs and running jobs whose lease expired (dead worker,
+   network outage). The index is eventually consistent; the claim decides.
+3. Claim: a conditional update (`dispatch` exists, lease expired, no `cancel`
+   flag, status queued or running) sets `running`, the worker name, a lease of
+   10 min, and adds 1 to `attempts`. It returns the new item. `attempts` is the
+   fencing token: every later write of that run (progress, lease renewal,
+   finish) has the condition `status = running AND worker = me AND attempts =
+   mine`. A run that lost its job (another claim after an expired lease, also
+   with the same worker name) can never overwrite the new run, and stops.
+4. While it runs, a thread renews the lease every 60 s and checks the `cancel`
+   flag; stage and detail go into the item at most every 5 s.
+5. The worker runs the pipeline code that the local API uses (`render_box`,
    `run_export`, `composite_skybox`), with the authoritative validation
    (`BoxRequest.normalised`, `ExportRequest.layers`). A validation error ends the
    job with `error` and its text.
-5. Results go to S3 (`data/skybox/<key>.*`, `members/exports/<id>/*`); the
-   worker adds each render to `data/catalog/renders.json` (conditional write
-   with the ETag, retried, so several workers can update it). Then `done`.
-6. After 5 failed receives a message goes to the dead-letter queue.
+6. Results go to S3 (`data/skybox/<key>.*`, `members/exports/<id>/*`); the
+   worker adds each render to `data/catalog/renders.json` (ETag-conditional
+   write, retried with jittered backoff). The fenced finish sets the final
+   status, removes `dispatch` (out of the index) and sets `ttl` (90 days).
+   Only final jobs carry `ttl`, so a waiting job never expires.
+7. Cancel: the API first tries `queued -> cancelled` (out of the index); if the
+   job runs, it sets the `cancel` flag, which also blocks any new claim.
+8. Attempt limit: a claim that brings `attempts` above 5 ends the job with
+   `error` (a job that crashes or loses its worker every time).
+9. Worker outages: a failed poll waits 15 s, doubling to 5 min (with jitter).
 
 Results:
 
@@ -102,14 +120,17 @@ Results:
 ## Security
 
 - No inbound path to the home network. The worker needs outbound HTTPS to
-  `sqs.us-east-1.amazonaws.com`, `dynamodb.us-east-1.amazonaws.com` and S3
-  us-east-1 (already allowed for MAST downloads). This is a firewall change
-  for the user to approve (egress list), recorded in the network changelog.
-- Worker credentials: an IAM user with one policy (receive/delete/visibility on
-  the queue; get/update/put on the jobs table; put/get on `data/` and
-  `members/`). Its access key lives only on the C240, in a file readable only by
-  the worker user. Later option: IAM Roles Anywhere (certificates, short-lived
-  credentials) instead of a long-lived key.
+  DynamoDB us-east-1 (published `DYNAMODB` ranges, source the C240 only) and S3
+  us-east-1 (already allowed for MAST downloads). The worker client pins the
+  regional endpoint (`account_id_endpoint_mode = disabled`), which lies in those
+  ranges. Firewall changes need the user's approval and go into the network
+  changelog.
+- Worker credentials: an IAM user with one policy: `GetItem`/`UpdateItem` on the
+  jobs table, `Query` on the `dispatch-lease` index, `PutObject`/`GetObject` on
+  `data/` and `members/`, `ListBucket` (404 for missing objects). No IP
+  condition: the home address is not static. The access key lives only on the
+  C240, in a file readable only by the worker user. Later option: IAM Roles
+  Anywhere (certificates, short-lived credentials) instead of a long-lived key.
 - The bucket is private; CloudFront reads it through origin access control.
   `members/` is not served by CloudFront.
 - Members are created by an admin (Cognito `AllowAdminCreateUserOnly`). The
@@ -129,10 +150,10 @@ Results:
 | Phase | Content | State |
 |---|---|---|
 | 1a | Job format, API Lambda, home worker, SAM template, tests with simulated AWS | In development |
-| 1b | Deploy to AWS (user's account, after review of the change set); firewall egress for SQS/DynamoDB; worker as a systemd service on the C240 | Needs the user's go |
+| 1b | Deploy to AWS (stack up without CloudFront until AWS verifies the account); firewall egress for DynamoDB; worker as a systemd service on the C240 | In progress |
 | 1c | App: login, member controls, public catalog layer; publish the HiPS layers to `data/hips/` | Sky-map session |
 | 2 | Member HiPS tiles through the queue; worker writes tiles to S3 | Later |
-| 3 | Cloud GPU workers: container image of the worker + GPU daemon, scale from zero on queue depth (spot), data read from the MAST S3 bucket in us-east-1, caches in S3 or instance NVMe; the job table replaces the SQLite work tables | To design with the user |
+| 3 | Cloud GPU workers: container image of the worker + GPU daemon, scale from zero on the number of claimable jobs (a scheduled count of the dispatch index, or SQS as a wake-up hint for cloud workers only; the table stays the only claim source) (spot), data read from the MAST S3 bucket in us-east-1, caches in S3 or instance NVMe; the job table replaces the SQLite work tables | To design with the user |
 
 ## Not in Phase 1
 

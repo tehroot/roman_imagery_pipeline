@@ -370,7 +370,7 @@ shows the shells and tidal structure of Fornax A (40' box, 12 s).
 
 Public viewing and invite-only renders through AWS, with the compute at home:
 members submit jobs to an API Lambda; `rp cloud-worker` on the C240 takes them
-from SQS (outbound HTTPS only), runs the pipeline and uploads the results to S3
+from the DynamoDB job table (outbound HTTPS only), runs the pipeline and uploads the results to S3
 behind CloudFront. Design: `docs/cloud-design.md`. AWS template and deploy
 steps: `infra/`. Code: `src/roman_pipeline/cloud/`. Tests run against simulated
 AWS (`tests/test_cloud.py`, moto). The local API on port 8770 is not changed.

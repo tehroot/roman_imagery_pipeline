@@ -2,7 +2,7 @@
 # Copy to /etc/systemd/system/ and replace REPLACE_WITH_RP_USER with RP_USER (deploy/local.env).
 # Absolute paths: in a system unit %h is root's home, not the home of User=.
 [Unit]
-Description=Roman pipeline: cloud job worker (SQS -> pipeline -> S3)
+Description=Roman pipeline: cloud job worker (DynamoDB job table -> pipeline -> S3)
 After=network-online.target roman-gpu-tunnel.service
 Wants=network-online.target
 

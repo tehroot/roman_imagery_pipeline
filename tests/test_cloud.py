@@ -10,8 +10,8 @@ import pytest
 boto3 = pytest.importorskip("boto3")
 moto = pytest.importorskip("moto")
 
-from roman_pipeline.cloud import api, jobs
-from roman_pipeline.config import Config
+from roman_pipeline.cloud import api, jobs  # noqa: E402
+from roman_pipeline.config import Config  # noqa: E402
 
 LIM = {"max_budget_gb": 20.0}
 MEMBER = {"sub": "u-1", "email": "a@example.org", "cognito:groups": "[members]"}
@@ -30,16 +30,21 @@ def aws(monkeypatch, tmp_path):
             TableName="jobs", BillingMode="PAY_PER_REQUEST",
             AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"},
                                   {"AttributeName": "owner", "AttributeType": "S"},
-                                  {"AttributeName": "created", "AttributeType": "N"}],
+                                  {"AttributeName": "created", "AttributeType": "N"},
+                                  {"AttributeName": "dispatch", "AttributeType": "S"},
+                                  {"AttributeName": "lease_until", "AttributeType": "N"}],
             KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
-            GlobalSecondaryIndexes=[{"IndexName": "owner-created", "Projection": {"ProjectionType": "ALL"},
-                                     "KeySchema": [{"AttributeName": "owner", "KeyType": "HASH"},
-                                                   {"AttributeName": "created", "KeyType": "RANGE"}]}])
-        q = s.client("sqs").create_queue(QueueName="jobs")["QueueUrl"]
+            GlobalSecondaryIndexes=[
+                {"IndexName": "owner-created", "Projection": {"ProjectionType": "ALL"},
+                 "KeySchema": [{"AttributeName": "owner", "KeyType": "HASH"},
+                               {"AttributeName": "created", "KeyType": "RANGE"}]},
+                {"IndexName": "dispatch-lease", "Projection": {"ProjectionType": "KEYS_ONLY"},
+                 "KeySchema": [{"AttributeName": "dispatch", "KeyType": "HASH"},
+                               {"AttributeName": "lease_until", "KeyType": "RANGE"}]}])
         s.client("s3").create_bucket(Bucket="roman-test-bucket")
         from roman_pipeline.cloud.aws import Cloud
 
-        c = Cloud("jobs", q, "roman-test-bucket", session=s)
+        c = Cloud("jobs", "roman-test-bucket", session=s)
         monkeypatch.setattr(api, "_CLOUD", c)
         yield c
 
@@ -61,6 +66,16 @@ def call(*a, **k):
 
 
 SKY = {"ra": 50.6, "dec": -37.2, "w": 2, "h": 2, "scale": 0.11, "filters": "F213,F158,F062"}
+
+
+def submit(kind="skybox", spec=SKY):
+    code, v = call("POST", "/api/jobs", MEMBER, {"kind": kind, "spec": spec})
+    assert code == 202, v
+    return v["id"]
+
+
+def raw(aws, jid):
+    return aws.table.get_item(Key={"id": jid}, ConsistentRead=True).get("Item")
 
 
 # --- format and checks ---------------------------------------------------------------------
@@ -96,6 +111,12 @@ def test_check_spec():
     assert b["skycells"] == ["052m38x10y10"] and b["scale"] == 0.22
 
 
+def test_worker_client_config_pins_the_regional_endpoint():
+    from roman_pipeline.cloud.worker import worker_client_config
+
+    assert worker_client_config().account_id_endpoint_mode == "disabled"
+
+
 # --- API Lambda ------------------------------------------------------------------------------
 
 def test_api_submit_view_cancel_quota(aws, monkeypatch):
@@ -104,8 +125,9 @@ def test_api_submit_view_cancel_quota(aws, monkeypatch):
     assert call("POST", "/api/jobs", {"sub": "u-2", "cognito:groups": "[]"}, {"kind": "skybox", "spec": SKY})[0] == 403
     code, v = call("POST", "/api/jobs", MEMBER, {"kind": "skybox", "spec": SKY, "label": "t"})
     assert code == 202 and v["status"] == "queued" and v["spec"]["filters"] == ["F213", "F158", "F062"]
-    msgs = aws.receive(wait_s=0)
-    assert json.loads(msgs[0]["Body"]) == {"id": v["id"]}
+    it = raw(aws, v["id"])
+    assert it["dispatch"] == "1" and "ttl" not in it                    # a waiting job never expires
+    assert aws.poll(time.time() + 1) == [v["id"]]
     assert call("POST", "/api/jobs", MEMBER, {"kind": "skybox", "spec": {**SKY, "w": 900}})[0] == 400
     assert call("GET", f"/api/jobs/{v['id']}", MEMBER)[1]["id"] == v["id"]
     assert call("GET", f"/api/jobs/{v['id']}", {**MEMBER, "sub": "u-3"})[0] == 404       # not the owner
@@ -113,8 +135,12 @@ def test_api_submit_view_cancel_quota(aws, monkeypatch):
     assert [j["id"] for j in call("GET", "/api/jobs", MEMBER)[1]["jobs"]] == [v["id"]]
     code, c = call("POST", f"/api/jobs/{v['id']}/cancel", MEMBER)
     assert code == 200 and c["status"] == "cancelled"
+    it = raw(aws, v["id"])
+    assert "dispatch" not in it and "ttl" in it and aws.poll(time.time() + 1) == []
     assert call("POST", "/api/jobs", MEMBER, {"kind": "skybox", "spec": SKY})[0] == 202
     assert call("POST", "/api/jobs", MEMBER, {"kind": "skybox", "spec": SKY})[0] == 429  # 2 per day
+    # the refused submit wrote no job (quota and job are one transaction)
+    assert len(call("GET", "/api/jobs", MEMBER)[1]["jobs"]) == 2
     code, h = call("GET", "/api/health")
     assert code == 200 and h["online"] is False
 
@@ -144,12 +170,6 @@ def fake_render(calls, empty=False, fail=None):
     return render_box
 
 
-def submit(kind, spec):
-    code, v = call("POST", "/api/jobs", MEMBER, {"kind": kind, "spec": spec})
-    assert code == 202, v
-    return v["id"]
-
-
 def worker(aws, tmp_path, name="w1"):
     from roman_pipeline.cloud.worker import Worker
 
@@ -163,49 +183,86 @@ def test_worker_skybox_to_s3_and_catalog(aws, tmp_path, monkeypatch):
     monkeypatch.setattr(skybox, "render_box", fake_render(calls))
     jid = submit("skybox", {**SKY, "budget_gb": 5})
     w = worker(aws, tmp_path)
-    assert w.handle(aws.receive(wait_s=0)[0]) == "done"
+    assert w.poll_once() == "done"
+    assert w.poll_once() is None                                    # nothing left to claim
     assert calls[0][1] == 5.0 and calls[0][0].filters == ("F213", "F158", "F062")
     v = call("GET", f"/api/jobs/{jid}", MEMBER)[1]
-    assert v["status"] == "done" and v["worker"] == "w1"
+    assert v["status"] == "done" and v["worker"] == "w1" and v["attempts"] == 1
     names = {f["name"]: f for f in v["result"]["files"]}
     key = v["result"]["key"]
     assert set(names) == {f"{key}.png", f"{key}.json"} and names[f"{key}.png"]["url"] == f"/data/skybox/{key}.png"
     assert aws.exists(f"data/skybox/{key}.png")
     cat = json.loads(aws.s3.get_object(Bucket=aws.bucket, Key="data/catalog/renders.json")["Body"].read())
     assert [r["key"] for r in cat["renders"]] == [key] and "owner" not in cat["renders"][0]
-    assert aws.receive(wait_s=0) == []                       # message deleted
+    it = raw(aws, jid)
+    assert "dispatch" not in it and int(it["ttl"]) > time.time() + 80 * 86400
 
 
-def test_worker_errors_cancel_and_duplicates(aws, tmp_path, monkeypatch):
+def test_worker_error_empty_and_cancel(aws, tmp_path, monkeypatch):
     from roman_pipeline import skybox
 
     monkeypatch.setattr(skybox, "render_box", fake_render([], fail="unknown ROMAN filter(s) F999"))
-    jid = submit("skybox", SKY)
+    jid = submit()
     w = worker(aws, tmp_path)
-    m = aws.receive(wait_s=0)[0]
-    assert w.handle(m) == "error"
+    assert w.poll_once() == "error"
     assert "F999" in call("GET", f"/api/jobs/{jid}", MEMBER)[1]["error"]
-    assert w.handle(m) == "already finished"                 # a duplicate delivery of the same message
     monkeypatch.setattr(skybox, "render_box", fake_render([], empty=True))
-    jid2 = submit("skybox", SKY)
-    assert w.handle(aws.receive(wait_s=0)[0]) == "empty"
-    jid3 = submit("skybox", SKY)
+    jid2 = submit()
+    assert w.poll_once() == "empty"
+    jid3 = submit()
     call("POST", f"/api/jobs/{jid3}/cancel", MEMBER)
-    assert w.handle(aws.receive(wait_s=0)[0]) == "already finished"
+    assert w.poll_once() is None                                    # a cancelled job is out of the index
     assert call("GET", f"/api/jobs/{jid3}", MEMBER)[1]["status"] == "cancelled"
     assert call("GET", f"/api/jobs/{jid2}", MEMBER)[1]["status"] == "empty"
 
 
-def test_claim_takeover_of_a_dead_worker(aws):
-    item = jobs.new_job("skybox", SKY, "u-1", "a")
-    aws.put_job(item)
+def test_cancel_race_claim_refuses_a_flagged_job(aws):
     now = time.time()
-    assert aws.claim(item["id"], "w1", now - 3600)["worker"] == "w1"
-    assert aws.claim(item["id"], "w2", now - 3000) is None   # heartbeat 10 min old only at now
-    assert aws.claim(item["id"], "w2", now)["worker"] == "w2"
-    assert aws.progress(item["id"], "w1", "gpu", "", now) is False
-    assert aws.finish(item["id"], "w1", "done", now) is False
-    assert aws.finish(item["id"], "w2", "done", now) is True
+    item = jobs.new_job("skybox", SKY, "u-1", "a", now=now - 10)
+    assert aws.submit(item, "u-1", 50, now - 10)
+    assert aws.claim(item["id"], "w1", now - 5, lease_s=1)["attempts"] == 1   # lease ends at now - 4
+    aws.request_cancel(item["id"], now)                                         # running: flag only
+    assert raw(aws, item["id"])["cancel"] is True
+    assert aws.claim(item["id"], "w2", now) is None                             # expired lease, but cancelled
+    assert aws.cancel_requested(item["id"])
+
+
+def test_lease_takeover_and_fencing(aws):
+    t0 = time.time()
+    item = jobs.new_job("skybox", SKY, "u-1", "a", now=t0)
+    assert aws.submit(item, "u-1", 50, t0)
+    jid = item["id"]
+    assert aws.claim(jid, "w1", t0 + 1)["attempts"] == 1
+    assert aws.poll(t0 + 100) == []                                  # lease valid: not offered
+    assert aws.claim(jid, "w2", t0 + 100) is None
+    assert aws.progress(jid, "w1", 1, "gpu", "", t0 + 60)             # renews to t0 + 660
+    assert aws.poll(t0 + 650) == [] and aws.poll(t0 + 700) == [jid]  # w1 went silent
+    assert aws.claim(jid, "w2", t0 + 700)["attempts"] == 2
+    assert aws.progress(jid, "w1", 1, "gpu", "", t0 + 701) is False   # w1 comes back: fenced off
+    assert aws.finish(jid, "w1", 1, "done", t0 + 702) is False
+    # same worker name after an outage (the ABA case): only the attempt number tells the runs apart
+    assert aws.claim(jid, "w1", t0 + 2000)["attempts"] == 3
+    assert aws.finish(jid, "w2", 2, "done", t0 + 2001) is False
+    assert aws.progress(jid, "w1", 1, "gpu", "", t0 + 2002) is False
+    assert aws.finish(jid, "w1", 3, "done", t0 + 2003) is True
+    it = raw(aws, jid)
+    assert it["status"] == "done" and it["worker"] == "w1" and "dispatch" not in it
+    assert aws.claim(jid, "w2", t0 + 9999) is None                   # a finished job is never claimed
+
+
+def test_attempt_limit_ends_the_job(aws, tmp_path):
+    from roman_pipeline.cloud.aws import MAX_ATTEMPTS
+
+    t0 = time.time() - 100000
+    item = jobs.new_job("skybox", SKY, "u-1", "a", now=t0)
+    assert aws.submit(item, "u-1", 50, t0)
+    for k in range(MAX_ATTEMPTS):                                    # each run dies without renewing
+        assert aws.claim(item["id"], f"w{k}", t0 + 1 + k * 1000)["attempts"] == k + 1
+    w = worker(aws, tmp_path, "w-last")
+    assert w.poll_once() == "error"                                  # the 6th claim ends it
+    it = raw(aws, item["id"])
+    assert it["status"] == "error" and "attempts" in it["error"] and "dispatch" not in it
+    assert w.poll_once() is None
 
 
 def test_batch_budget_and_export_presigned(aws, tmp_path, monkeypatch):
@@ -216,7 +273,7 @@ def test_batch_budget_and_export_presigned(aws, tmp_path, monkeypatch):
     tiles = [{"ra": 50.6 + i * 0.05, "dec": -37.2, "w": 2, "h": 2, "scale": 0.11} for i in range(3)]
     jid = submit("batch", {"tiles": tiles, "filters": ["F213", "F158", "F062"], "budget_gb": 2})
     w = worker(aws, tmp_path)
-    assert w.handle(aws.receive(wait_s=0)[0]) == "done"
+    assert w.poll_once() == "done"
     v = call("GET", f"/api/jobs/{jid}", MEMBER)[1]
     assert v["result"]["counts"] == {"done": 3} and len(v["result"]["files"]) == 6
     # 1.5 GB per tile against a 2 GB budget: the third tile (at least) renders local data only
@@ -232,11 +289,31 @@ def test_batch_budget_and_export_presigned(aws, tmp_path, monkeypatch):
 
     monkeypatch.setattr(export, "run_export", fake_export)
     jid = submit("export", SKY)
-    assert w.handle(aws.receive(wait_s=0)[0]) == "done"
+    assert w.poll_once() == "done"
     v = call("GET", f"/api/jobs/{jid}", MEMBER)[1]
     files = {f["name"]: f for f in v["result"]["files"]}
     assert set(files) == {"image.tif", "meta.json"} and files["image.tif"]["s3_key"] == f"members/exports/{jid}/image.tif"
     assert files["image.tif"]["url"].startswith("https://") and "Signature" in files["image.tif"]["url"]
+
+
+def test_two_workers_never_run_one_job_twice(aws, tmp_path, monkeypatch):
+    from roman_pipeline import skybox
+
+    calls = []
+    monkeypatch.setattr(skybox, "render_box", fake_render(calls))
+    ids = [submit("skybox", {**SKY, "ra": 50 + i * 0.1}) for i in range(6)]
+    ws = [worker(aws, tmp_path / f"w{k}", f"w{k}") for k in range(3)]
+    results = []
+
+    def drain(w):
+        while (r := w.poll_once()) is not None:
+            results.append((w.name, r))
+
+    th = [threading.Thread(target=drain, args=(w,)) for w in ws]
+    [t.start() for t in th]
+    [t.join() for t in th]
+    assert sorted(r for _, r in results) == ["done"] * 6 and len(calls) == 6
+    assert all(raw(aws, j)["status"] == "done" and int(raw(aws, j)["attempts"]) == 1 for j in ids)
 
 
 def test_catalog_concurrent_writers(aws):

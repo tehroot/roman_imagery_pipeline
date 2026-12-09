@@ -28,7 +28,6 @@ MAX_EXPORT_PX = 2.2e9         # export.MAX_EXPORT_PX
 EXPORT_FORMATS = ("tiff", "png", "fits")
 
 MAX_BODY_BYTES = 64 * 1024
-JOB_TTL_DAYS = 90
 FILTER_RE = re.compile(r"^F\d{3,4}[A-Z0-9]{0,3}$")
 SKYCELL_RE = re.compile(r"^\d{3}[pm]\d{2}x\d{2}y\d{2}$")
 KEY_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -183,16 +182,18 @@ def check_spec(kind: str, spec, limits: dict) -> dict:
 
 
 def new_job(kind: str, spec: dict, owner: str, owner_name: str, label: str = "", now: float | None = None) -> dict:
+    """A queued job. "dispatch" puts it in the dispatch-lease index; lease_until = created makes it
+    claimable at once. No "ttl": only a final job expires (aws.Cloud.finish sets it)."""
     now = now or time.time()
     return {"id": "j" + uuid.uuid4().hex[:15], "kind": kind, "owner": owner, "owner_name": owner_name[:120],
             "status": "queued", "label": str(label)[:200], "spec": json.dumps(spec), "created": now,
-            "stage": "queued", "ttl": int(now + JOB_TTL_DAYS * 86400)}
+            "stage": "queued", "dispatch": "1", "lease_until": now}
 
 
 def view(item: dict, url_for=None) -> dict:
     """The public JSON form of a job item. url_for(s3_key) -> URL (presigned for members/)."""
     v = {k: item.get(k) for k in ("id", "kind", "status", "label", "owner_name", "created", "started",
-                                  "finished", "stage", "detail", "worker", "error")}
+                                  "finished", "stage", "detail", "worker", "error", "attempts")}
     v = {k: (float(x) if hasattr(x, "as_tuple") else x) for k, x in v.items() if x is not None}  # Decimal
     v["spec"] = json.loads(item.get("spec") or "{}")
     if item.get("cancel") and item.get("status") in ("queued", "running"):

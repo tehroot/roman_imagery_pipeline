@@ -55,13 +55,12 @@ Cognito sends the invitation with a temporary password. Remove a member with
    AWS_SECRET_ACCESS_KEY=...
    AWS_REGION=us-east-1
    ROMAN_JOBS_TABLE=<JobsTableName output>
-   ROMAN_QUEUE_URL=<QueueUrl output>
    ROMAN_BUCKET=<BucketName output>
    ```
 
 2. Firewall (user's approval, network changelog): the C240 needs HTTPS egress to
-   `sqs.us-east-1.amazonaws.com` and `dynamodb.us-east-1.amazonaws.com`. S3
-   us-east-1 is already allowed (MAST downloads).
+   DynamoDB us-east-1: a urljson alias with the published `DYNAMODB` prefixes (like the S3
+   one), TCP 443, source the C240 only. S3 us-east-1 is already allowed (MAST downloads).
 3. Test in the foreground: `rp cloud-worker --name c240`, then submit a job.
 4. Service (user's go): `deploy/cloud-worker/roman-cloud-worker.service`.
 

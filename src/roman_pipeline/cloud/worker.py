@@ -1,9 +1,11 @@
-"""Home worker: takes cloud jobs from SQS, runs the pipeline, uploads results to S3.
+"""Home worker: takes cloud jobs from the DynamoDB job table, runs the pipeline, uploads results to S3.
 
-Runs next to the local API (separate process, same data root, same GPU daemon);
-it opens only outbound HTTPS connections. docs/cloud-design.md, "Job protocol".
+Runs next to the local API (separate process, same data root, same GPU daemon); it opens only
+outbound HTTPS connections (DynamoDB and S3 us-east-1). docs/cloud-design.md, "Job protocol":
+poll the dispatch-lease index, claim with a conditional write (attempts = fencing token),
+renew the lease every minute, end the job with a fenced write.
 
-    rp cloud-worker --name c240      (environment: ROMAN_JOBS_TABLE, ROMAN_QUEUE_URL, ROMAN_BUCKET)
+    rp cloud-worker --name c240      (environment: ROMAN_JOBS_TABLE, ROMAN_BUCKET, AWS credentials)
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import random
 import socket
 import threading
 import time
@@ -20,15 +23,27 @@ from pathlib import Path
 
 from ..config import Config
 from ..skybox import Progress
-from . import jobs
 
 log = logging.getLogger(__name__)
 
-HEARTBEAT_S = 60          # worker heartbeat and message lease
+HEARTBEAT_S = 60          # worker heartbeat and job lease renewal (the lease lasts aws.LEASE_S)
 PROGRESS_MIN_S = 5        # DynamoDB progress writes: at most this often (and at each stage change)
+POLL_S = 5                # wait between empty polls (with +-20 % jitter)
+POLL_LIMIT = 10           # candidates per poll; tried in random order (several workers spread out)
+BACKOFF_MIN_S, BACKOFF_MAX_S = 15, 300   # after a failed poll (network outage): doubles, with jitter
 BATCH_PARALLEL = 2        # as the local queue (batch.BATCH_PARALLEL)
 CONTENT_TYPES = {".png": "image/png", ".json": "application/json", ".tif": "image/tiff",
                  ".fits": "application/fits", ".bin": "application/octet-stream"}
+
+
+def worker_client_config():
+    """botocore client settings of the home worker. account_id_endpoint_mode="disabled" keeps the
+    endpoint dynamodb.<region>.amazonaws.com (inside the published DYNAMODB ranges that the LAB
+    firewall allows), whatever credentials are used later."""
+    from botocore.config import Config as BotoConfig
+
+    return BotoConfig(connect_timeout=5, read_timeout=30, retries={"mode": "standard", "max_attempts": 4},
+                      account_id_endpoint_mode="disabled")
 
 
 def content_type(p: Path) -> str:
@@ -66,13 +81,17 @@ class Worker:
     def run_forever(self) -> None:
         threading.Thread(target=self._beat, name="cloud-worker-heartbeat", daemon=True).start()
         log.info("cloud worker %s: waiting for jobs", self.name)
+        backoff = 0.0
         while not self.stop.is_set():
             try:
-                for m in self.cloud.receive(wait_s=20):
-                    self.handle(m)
+                done = self.poll_once()
+                backoff = 0.0
+                if done is None:
+                    self.stop.wait(POLL_S * random.uniform(0.8, 1.2))
             except Exception:
-                log.exception("cloud worker loop")
-                self.stop.wait(15)
+                backoff = min(BACKOFF_MAX_S, max(BACKOFF_MIN_S, backoff * 2))
+                log.exception("cloud worker poll failed; next try in about %.0f s", backoff)
+                self.stop.wait(backoff * random.uniform(0.8, 1.2))
 
     def _beat(self) -> None:
         while not self.stop.is_set():
@@ -82,26 +101,27 @@ class Worker:
                 log.warning("worker heartbeat failed", exc_info=True)
             self.stop.wait(HEARTBEAT_S)
 
-    # --- one message ------------------------------------------------------------------
-    def handle(self, msg: dict) -> str:
-        """Returns what happened (for logs and tests)."""
-        receipt = msg["ReceiptHandle"]
-        try:
-            jid = json.loads(msg["Body"])["id"]
-        except (KeyError, ValueError, TypeError):
-            self.cloud.delete(receipt)
-            return "bad message"
-        item = self.cloud.claim(jid, self.name, time.time())
-        if item is None:
-            cur = self.cloud.get_job(jid)
-            if cur is None or cur["status"] in jobs.FINAL:
-                self.cloud.delete(receipt)
-                return "already finished"
-            return "running elsewhere"   # the message comes back after its visibility timeout
-        if item.get("cancel"):
-            self.cloud.finish(jid, self.name, "cancelled", time.time())
-            self.cloud.delete(receipt)
-            return "cancelled"
+    def poll_once(self) -> str | None:
+        """Claim and run one job; None when there was nothing to claim."""
+        ids = self.cloud.poll(time.time(), POLL_LIMIT)
+        random.shuffle(ids)
+        for jid in ids:
+            item = self.cloud.claim(jid, self.name, time.time())
+            if item is not None:
+                return self.run(item)
+        return None
+
+    # --- one job ------------------------------------------------------------------------
+    def run(self, item: dict) -> str:
+        """Run a claimed job. Returns what happened (for logs and tests)."""
+        from .aws import MAX_ATTEMPTS
+
+        jid, attempt = item["id"], int(item["attempts"])
+        if attempt > MAX_ATTEMPTS:
+            self.cloud.finish(jid, self.name, attempt, "error", time.time(),
+                              error=f"stopped after {MAX_ATTEMPTS} attempts: the worker failed or lost the job "
+                                    "each time (crash, outage or a job that stops the worker)")
+            return "error"
         self.current = jid
         lost = threading.Event()
         cancel = threading.Event()
@@ -109,7 +129,7 @@ class Worker:
 
         def push(stage, detail):
             try:
-                if not self.cloud.progress(jid, self.name, stage, detail, time.time()):
+                if not self.cloud.progress(jid, self.name, attempt, stage, detail, time.time()):
                     lost.set()
             except Exception:
                 log.warning("progress write failed", exc_info=True)
@@ -117,18 +137,16 @@ class Worker:
         def lease():
             while not lease_stop.wait(HEARTBEAT_S):
                 try:
-                    self.cloud.extend(receipt)
                     if self.cloud.cancel_requested(jid):
                         cancel.set()
-                    if not self.cloud.progress(jid, self.name, prog.stage, prog.detail, time.time()):
+                    if not self.cloud.progress(jid, self.name, attempt, prog.stage, prog.detail, time.time()):
                         lost.set()
                 except Exception:
                     log.warning("lease renewal failed", exc_info=True)
 
         prog = CloudProgress(push)
-        t = threading.Thread(target=lease, name=f"lease-{jid}", daemon=True)
-        t.start()
-        log.info("cloud job %s (%s) started", jid, item["kind"])
+        threading.Thread(target=lease, name=f"lease-{jid}", daemon=True).start()
+        log.info("cloud job %s (%s) attempt %d started", jid, item["kind"], attempt)
         try:
             spec = json.loads(item["spec"])
             res = RUNNERS[item["kind"]](self, jid, spec, prog, lambda: cancel.is_set() or lost.is_set())
@@ -137,19 +155,18 @@ class Worker:
                 return "lost"
             if cancel.is_set():
                 status = "cancelled"
-            self.cloud.finish(jid, self.name, status, time.time(), result=res)
+            if not self.cloud.finish(jid, self.name, attempt, status, time.time(), result=res):
+                return "lost"
             return status
         except Exception as e:  # noqa: BLE001 - the job fails, the worker goes on
             log.error("cloud job %s failed\n%s", jid, traceback.format_exc())
-            self.cloud.finish(jid, self.name, "error", time.time(), error=str(e)[:2000] or type(e).__name__)
+            if not self.cloud.finish(jid, self.name, attempt, "error", time.time(),
+                                     error=str(e)[:2000] or type(e).__name__):
+                return "lost"
             return "error"
         finally:
             lease_stop.set()
             self.current = None
-            try:
-                self.cloud.delete(receipt)
-            except Exception:
-                log.warning("delete of the message for %s failed", jid, exc_info=True)
 
     # --- results ----------------------------------------------------------------------
     def upload_render(self, info: dict) -> tuple[list[dict], dict]:

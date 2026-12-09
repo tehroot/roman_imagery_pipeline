@@ -299,29 +299,17 @@ Resources:
         - {AttributeName: id, AttributeType: S}
         - {AttributeName: owner, AttributeType: S}
         - {AttributeName: created, AttributeType: N}
+        - {AttributeName: dispatch, AttributeType: S}
+        - {AttributeName: lease_until, AttributeType: N}
       KeySchema: [{AttributeName: id, KeyType: HASH}]
       GlobalSecondaryIndexes:
         - IndexName: owner-created
           KeySchema: [{AttributeName: owner, KeyType: HASH}, {AttributeName: created, KeyType: RANGE}]
           Projection: {ProjectionType: ALL}
+        - IndexName: dispatch-lease          # the job queue: only queued/running jobs carry "dispatch"
+          KeySchema: [{AttributeName: dispatch, KeyType: HASH}, {AttributeName: lease_until, KeyType: RANGE}]
+          Projection: {ProjectionType: KEYS_ONLY}
       TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
-
-  JobsDeadLetterQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  JobsQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      VisibilityTimeout: 300
-      MessageRetentionPeriod: 345600
-      ReceiveMessageWaitTimeSeconds: 20
-      SqsManagedSseEnabled: true
-      RedrivePolicy:
-        deadLetterTargetArn: !GetAtt JobsDeadLetterQueue.Arn
-        maxReceiveCount: 5
 
   # --- API ----------------------------------------------------------------------------------------
   HttpApi:
@@ -355,7 +343,6 @@ Resources:
       Environment:
         Variables:
           ROMAN_JOBS_TABLE: !Ref JobsTable
-          ROMAN_QUEUE_URL: !Ref JobsQueue
           ROMAN_BUCKET: !Ref DataBucket
           JOBS_PER_DAY: !Ref JobsPerDay
           MAX_BUDGET_GB: !Ref MaxBudgetGb
@@ -373,16 +360,13 @@ Resources:
   ApiPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
-      Description: Roman job API Lambda - job table, queue send, presigned reads of member exports
+      Description: Roman job API Lambda - job table (quota + job in one transaction), presigned export reads
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
           - Effect: Allow
             Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query]
             Resource: [!GetAtt JobsTable.Arn, !Sub "${JobsTable.Arn}/index/*"]
-          - Effect: Allow
-            Action: sqs:SendMessage
-            Resource: !GetAtt JobsQueue.Arn
           - Effect: Allow                                       # presigned URLs for member exports
             Action: s3:GetObject
             Resource: !Sub "${DataBucket.Arn}/members/*"
@@ -402,25 +386,26 @@ Resources:
     Type: AWS::IAM::User
     Metadata:
       com.aws.cloudformation.Context:
-        why: The home worker (C240) pulls jobs and uploads results with outbound HTTPS only.
+        why: The home worker (C240) polls the job table and uploads results with outbound HTTPS only.
         must: >
           No access key in this template (made by hand, stored only on the C240). Least privilege:
-          this queue, this table, data/ and members/ only.
+          this table and its dispatch index, data/ and members/ only. No IP condition: the home
+          address is not static.
 
   WorkerPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
-      Description: Roman home worker - receive jobs, update job items, upload results
+      Description: Roman home worker - poll and claim jobs in the job table, upload results
       Users: [!Ref WorkerUser]
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
-          - Effect: Allow
-            Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
-            Resource: !GetAtt JobsQueue.Arn
-          - Effect: Allow
-            Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem]
+          - Effect: Allow                                       # claim, lease, progress, finish, heartbeat
+            Action: [dynamodb:GetItem, dynamodb:UpdateItem]
             Resource: !GetAtt JobsTable.Arn
+          - Effect: Allow                                       # find claimable jobs
+            Action: dynamodb:Query
+            Resource: !Sub "${JobsTable.Arn}/index/dispatch-lease"
           - Effect: Allow
             Action: [s3:PutObject, s3:GetObject]
             Resource: [!Sub "${DataBucket.Arn}/data/*", !Sub "${DataBucket.Arn}/members/*"]
@@ -464,8 +449,6 @@ Outputs:
     Value: !Ref Distribution
   BucketName:
     Value: !Ref DataBucket
-  QueueUrl:
-    Value: !Ref JobsQueue
   JobsTableName:
     Value: !Ref JobsTable
   UserPoolId:
