@@ -14,6 +14,8 @@ ExecStart=/home/REPLACE_WITH_RP_USER/roman_imagery_pipeline/.venv/bin/rp cloud-w
 Restart=on-failure
 RestartSec=30
 Nice=5
+NoNewPrivileges=true
+ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target
