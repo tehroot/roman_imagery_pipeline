@@ -311,6 +311,25 @@ Resources:
           Projection: {ProjectionType: KEYS_ONLY}
       TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
 
+  # Unused since 2026-12-09 (the job table is the queue). Removed in a later update: CloudFormation
+  # validation (SQS_QUEUE_IN_USE_REMOVED) refuses the removal of a queue with traffic in the last 24 h.
+  JobsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  JobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 300
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
   # --- API ----------------------------------------------------------------------------------------
   HttpApi:
     Type: AWS::Serverless::HttpApi
@@ -360,7 +379,7 @@ Resources:
   ApiPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
-      Description: Roman job API Lambda - job table (quota + job in one transaction), presigned export reads
+      Description: Roman job API Lambda - job table, queue send, presigned reads of member exports
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -395,7 +414,7 @@ Resources:
   WorkerPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
-      Description: Roman home worker - poll and claim jobs in the job table, upload results
+      Description: Roman home worker - receive jobs, update job items, upload results
       Users: [!Ref WorkerUser]
       PolicyDocument:
         Version: "2012-10-17"
