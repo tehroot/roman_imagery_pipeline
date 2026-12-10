@@ -400,3 +400,15 @@ def resolve(man: Manifest, name: str) -> list[dict]:
         o["skycells"] = [{"skycell": c[0], "inside": bool(c[1])} for c in cells]
         out.append(o)
     return out
+
+
+def all_objects(man: Manifest) -> dict:
+    """Every catalogued object (the fields of /objects) with its skycell links, best first: the public
+    site's static object search and skycell cards (cloud/publish.py)."""
+    man.db.executescript(SCHEMA)
+    cells: dict[str, list] = {}
+    for sky, oid, inside in man.db.execute("SELECT skycell, object_id, inside FROM skycell_objects"):
+        cells.setdefault(oid, []).append({"skycell": sky, "inside": bool(inside)})
+    rows = man.db.execute("SELECT * FROM objects ORDER BY score DESC").fetchall()
+    return {"count": len(rows), "objects": [{**_obj_row(r), "score": r["score"], "skycells": cells.get(r["id"], [])}
+                                            for r in rows]}

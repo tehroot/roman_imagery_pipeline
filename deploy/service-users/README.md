@@ -9,7 +9,8 @@ keys. Decision of 2026-12-10 (security review, item 2): two service users.
 | `roman-skybox-api` | `roman-api` | `/tank/roman` (read-write) | `/etc/roman/api.env` (`RP_API_TOKEN`) |
 | `roman-cloud-worker` | `roman-worker` | `/tank/roman` (read-write) | `/etc/roman/cloud-worker.env` (AWS key) |
 | `roman-gpu-tunnel` | `roman-worker` | nothing | tunnel-only key for big-dumb (port 8771 only) |
-| `roman-inventory` (timer unchanged) | `roman-worker` | `/tank/roman` (read-write) | none |
+| `roman-inventory` (timer unchanged; on success starts `roman-publish`) | `roman-worker` | `/tank/roman` (read-write) | none |
+| `roman-publish` + `roman-publish.timer` (every 15 min; uploads only changes) | `roman-worker` | `/tank/roman` (read-write) | `/etc/roman/cloud-worker.env` (writes S3 `data/catalog/`) |
 
 - Both users: primary group `roman`, no other groups, shell `nologin`, home `/var/lib/<user>`.
   The API is in a different user from the AWS key: an API compromise cannot read the worker's

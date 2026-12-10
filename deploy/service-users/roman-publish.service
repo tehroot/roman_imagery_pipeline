@@ -1,0 +1,44 @@
+[Unit]
+Description=Roman pipeline: publish the public site's static catalog to S3 data/catalog/ (user roman-worker, sandboxed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=roman-worker
+Group=roman
+UMask=0002
+WorkingDirectory=/opt/roman-pipeline
+Environment=HOME=/var/lib/roman-worker
+# The worker AWS key (may write data/ only); root-owned, mode 0600, read by systemd only.
+EnvironmentFile=/etc/roman/cloud-worker.env
+ExecStart=/opt/roman-pipeline/.venv/bin/rp cloud-publish-manifest
+Nice=10
+ReadWritePaths=/var/lib/roman-worker /tank/roman
+# Of the tank datasets, only /tank/roman is visible.
+TemporaryFileSystem=/tank:ro
+BindPaths=/tank/roman
+# --- sandbox (deploy/service-users/README.md) ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+InaccessiblePaths=-/srv

@@ -1,6 +1,8 @@
 [Unit]
 Description=Roman pipeline: refresh the MAST inventory of L3 skycell datasets (user roman-worker, sandboxed)
 After=network-online.target
+# After a successful inventory run: publish the static catalog at once (cloud/publish.py).
+OnSuccess=roman-publish.service
 
 [Service]
 Type=oneshot

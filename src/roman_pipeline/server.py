@@ -249,18 +249,9 @@ _RENDERABLE_LOCK = threading.Lock()
 
 
 def _data_version(man: Manifest) -> str:
-    """Fingerprint of everything /renderable reads (milliseconds)."""
-    q = man.db.execute
-    parts = [
-        q("SELECT count(*), max(fetched_at) FROM files WHERE suffix='coadd' AND status='done'").fetchone(),
-        q("SELECT count(*) FROM datasets WHERE category='skycell'").fetchone(),
-        q("SELECT count(*), max(refreshed_at) FROM inventory_runs").fetchone(),
-    ]
-    try:
-        parts.append(q("SELECT value FROM objects_meta WHERE key='associated_at'").fetchone())
-    except Exception:  # noqa: BLE001 - objects not built yet
-        parts.append(None)
-    return json.dumps([tuple(p) if p else None for p in parts])
+    from .renderable import data_version
+
+    return data_version(man)
 
 
 def _renderable_bytes(fl: list[str] | None, cone, mast: bool) -> tuple[bytes, bytes]:
@@ -478,26 +469,17 @@ def resolve_get(name: str):
 @app.get("/datasets")
 def datasets():
     """STScI recommended commissioning datasets (A-R) with program IDs, and the inventory state per program."""
-    from .inventory import RECOMMENDED, RECOMMENDED_SOURCE
+    from .inventory import datasets_view
 
-    m = _man()
-    runs = {r[0]: {"skycell_datasets": r[1], "refreshed_at": r[2]} for r in
-            m.db.execute("SELECT program, n, refreshed_at FROM inventory_runs")}
-    return {"source": RECOMMENDED_SOURCE, "note": "Mosaics on the STScI pages are illustrations; MAST has the "
-            "L3 skycells. Spectroscopic data (GRISM, PRISM) have no L3 product.",
-            "datasets": [{**d, "inventory": {p: runs.get(p) for p in d["programs"]}} for d in RECOMMENDED]}
+    return datasets_view(_man())
 
 
 @app.get("/profiles")
 def profiles(filters: str = "F213,F158,F062"):
     """The preset profiles for these filters (weights resolved). Formulas: docs/profiles.md."""
-    from .profile_core import presets, psf_fwhm_arcsec
+    from .profile_core import profiles_view
 
-    fl = [f.strip().upper() for f in filters.split(",") if f.strip()]
-    ps = presets(fl)
-    if len(fl) != 3:
-        ps = {k: v for k, v in ps.items() if v["mode"] != "rgb"}
-    return {"filters": fl, "presets": ps, "psf_fwhm_arcsec": {f: psf_fwhm_arcsec(f) for f in fl}}
+    return profiles_view([f.strip().upper() for f in filters.split(",") if f.strip()])
 
 
 @app.get("/skybox")

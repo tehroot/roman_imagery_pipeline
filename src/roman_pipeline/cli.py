@@ -374,5 +374,18 @@ def cloud_worker(name: str = typer.Option(None, help="Worker name in the heartbe
     Worker(cfg, Cloud(client_config=worker_client_config()), name).run_forever()
 
 
+@app.command("cloud-publish-manifest")
+def cloud_publish_manifest(force: bool = typer.Option(False, help="Upload all files, also when unchanged")):
+    """Publish the public site's static catalog (renderable, datasets) to S3 data/catalog/.
+
+    Environment as rp cloud-worker (the worker IAM user may write data/). Only changed files are uploaded."""
+    from .cloud.aws import Cloud
+    from .cloud.publish import publish
+    from .cloud.worker import worker_client_config
+
+    cfg, man = _ctx()
+    _print(publish(Cloud(client_config=worker_client_config()), man, force=force))
+
+
 if __name__ == "__main__":
     app()

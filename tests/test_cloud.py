@@ -563,3 +563,34 @@ def test_monitor_worker_silent(aws):
     line = json.loads(monitor.emf_line({"waiting": True, "last_seen_age_s": 5, "silent": True}, "ns", now))
     m = line["_aws"]["CloudWatchMetrics"][0]
     assert m["Namespace"] == "ns" and m["Dimensions"] == [[]] and line["WorkerSilent"] == 1
+
+
+# --- static catalog of the public site (cloud/publish.py) --------------------------------------------
+
+def test_publish_uploads_only_changes(aws, monkeypatch):
+    import gzip as gz
+
+    from roman_pipeline.cloud import publish as pub
+
+    state = {"cells": [1, 2]}
+
+    def fake_build(man):
+        return {"renderable.json": {"generated": time.time(), "seconds": 0.1, "skycells": state["cells"]},
+                "datasets.json": {"datasets": ["A"]}}
+
+    monkeypatch.setattr(pub, "build", fake_build)
+    r = pub.publish(aws, None)
+    assert sorted(r["changed"]) == ["datasets.json", "renderable.json"]
+    get = lambda k: aws.s3.get_object(Bucket=aws.bucket, Key="data/catalog/" + k)  # noqa: E731
+    m = json.loads(get("manifest.json")["Body"].read())
+    assert m["version"] == 1 and set(m["files"]) == {"renderable.json", "datasets.json"}
+    o = get("renderable.json")
+    assert o["CacheControl"] == "no-cache" and json.loads(o["Body"].read())["skycells"] == [1, 2]
+    time.sleep(0.01)
+    assert pub.publish(aws, None)["changed"] == []                  # only the volatile fields changed
+    state["cells"] = [1, 2, 3]
+    assert pub.publish(aws, None)["changed"] == ["renderable.json"]
+    monkeypatch.setattr(pub, "GZIP_ABOVE", 10)                       # a large file is stored gzipped
+    assert set(pub.publish(aws, None, force=True)["changed"]) == {"renderable.json", "datasets.json"}
+    o = get("renderable.json")
+    assert o.get("ContentEncoding") == "gzip" and json.loads(gz.decompress(o["Body"].read()))["skycells"] == [1, 2, 3]

@@ -172,3 +172,13 @@ def refresh(man: Manifest, programs: list[int] | None = None, scan: tuple[int, i
         except Exception as e:  # noqa: BLE001 - the inventory must not fail on this
             out["objects_error"] = str(e)[:200]
     return out
+
+
+def datasets_view(man: Manifest) -> dict:
+    """The body of GET /datasets: the recommended commissioning datasets and the inventory state per program
+    (also published to the public site's static catalog, cloud/publish.py)."""
+    runs = {r[0]: {"skycell_datasets": r[1], "refreshed_at": r[2]} for r in
+            man.db.execute("SELECT program, n, refreshed_at FROM inventory_runs")}
+    return {"source": RECOMMENDED_SOURCE, "note": "Mosaics on the STScI pages are illustrations; MAST has the "
+            "L3 skycells. Spectroscopic data (GRISM, PRISM) have no L3 product.",
+            "datasets": [{**d, "inventory": {p: runs.get(p) for p in d["programs"]}} for d in RECOMMENDED]}

@@ -344,3 +344,12 @@ def apply(xp, bands: list, filters: list[str], p: dict, stats: list | None = Non
 
 def to_u8(xp, y):
     return (xp.clip(y, 0, 1) * 255 + 0.5).astype(xp.uint8)
+
+
+def profiles_view(filters: list[str]) -> dict:
+    """The body of GET /profiles: the preset profiles for these filters (weights resolved), and the
+    PSF FWHM per filter. Also published to the public site's static catalog (cloud/publish.py)."""
+    ps = presets(filters)
+    if len(filters) != 3:
+        ps = {k: v for k, v in ps.items() if v["mode"] != "rgb"}
+    return {"filters": filters, "presets": ps, "psf_fwhm_arcsec": {f: psf_fwhm_arcsec(f) for f in filters}}

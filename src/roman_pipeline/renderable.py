@@ -10,6 +10,8 @@ A skybox request with fetch=true downloads "registered" and "mast" skycells
 
 from __future__ import annotations
 
+import json
+
 import math
 import time
 from datetime import datetime, timezone
@@ -85,3 +87,20 @@ def renderable(man: Manifest, filters: list[str] | None = None, cone: tuple[floa
     return {"generated": datetime.now(timezone.utc).isoformat(), "inventory_refreshed": inv_time,
             "filters_requested": req, "cone": list(cone) if cone else None, "count": len(out),
             "seconds": round(time.time() - t0, 3), "skycells": out}
+
+
+def data_version(man: Manifest) -> str:
+    """Fingerprint of everything renderable() reads: local coadds, skycell datasets, inventory runs and
+    the object index. Equal fingerprints give equal results (the server cache and the published
+    catalog use it)."""
+    q = man.db.execute
+    parts = [
+        q("SELECT count(*), max(fetched_at) FROM files WHERE suffix='coadd' AND status='done'").fetchone(),
+        q("SELECT count(*) FROM datasets WHERE category='skycell'").fetchone(),
+        q("SELECT count(*), max(refreshed_at) FROM inventory_runs").fetchone(),
+    ]
+    try:
+        parts.append(q("SELECT value FROM objects_meta WHERE key='associated_at'").fetchone())
+    except Exception:  # noqa: BLE001 - objects not built yet
+        parts.append(None)
+    return json.dumps([tuple(p) if p else None for p in parts])
