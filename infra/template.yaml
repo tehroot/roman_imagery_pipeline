@@ -54,6 +54,13 @@ Parameters:
   MaxBudgetGb:
     Type: Number
     Default: 20
+  SiteContentSecurityPolicy:
+    Type: String
+    # The sky-map session tests this string in the Vite preview first; change it in one place here.
+    # Tested by the sky-map session against the production build (2026-12-10): 0 CSP violations.
+    Default: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://alasky.unistra.fr; connect-src 'self' data: https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://alasky.unistra.fr; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'"
+    MaxLength: 1783
+    Description: Content-Security-Policy of the site and /data/* (enforced, when CloudFront is on).
 
 Conditions:
   HasBudgetEmail: !Not [!Equals [!Ref BudgetEmail, ""]]
@@ -189,28 +196,51 @@ Resources:
           ViewerProtocolPolicy: redirect-to-https
           Compress: true
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # Managed-CachingOptimized
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
         CacheBehaviors:
           - PathPattern: /data/catalog/*                             # worker output (S3 data/catalog/)
             TargetOriginId: data
             ViewerProtocolPolicy: redirect-to-https
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
           - PathPattern: /data/skybox/*                             # worker output (S3 data/skybox/)
             TargetOriginId: data
             ViewerProtocolPolicy: redirect-to-https
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
           - PathPattern: /data/hips/*                             # worker output (S3 data/hips/)
             TargetOriginId: data
             ViewerProtocolPolicy: redirect-to-https
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
           - PathPattern: /api/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
             AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
             CachePolicyId: !Ref ApiCachePolicy                          # forwards Authorization; no caching
             OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Condition: UseCloudFront
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Security review 2026-12-10 (front end), accepted by the user. Site and /data/* only; /api/* is JSON.
+        must: CSP enforced (not report-only); no HSTS preload until the user decides it.
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "${AWS::StackName}-security-headers"
+        Comment: HSTS, nosniff, frame deny, referrer policy, CSP (site and /data/*)
+        SecurityHeadersConfig:
+          StrictTransportSecurity: {AccessControlMaxAgeSec: 31536000, IncludeSubdomains: true, Preload: false,
+                                    Override: true}
+          ContentTypeOptions: {Override: true}
+          FrameOptions: {FrameOption: DENY, Override: true}
+          ReferrerPolicy: {ReferrerPolicy: strict-origin-when-cross-origin, Override: true}
+          ContentSecurityPolicy: {ContentSecurityPolicy: !Ref SiteContentSecurityPolicy, Override: true}
 
   ApiCachePolicy:
     Type: AWS::CloudFront::CachePolicy

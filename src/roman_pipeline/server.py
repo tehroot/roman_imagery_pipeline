@@ -21,6 +21,7 @@ Run: uvicorn roman_pipeline.server:app --host 0.0.0.0 --port 8770
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -33,6 +34,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from datetime import datetime, timezone
 
 import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -613,6 +615,128 @@ def export_delete(wid: str):
 @app.get("/exports")
 def exports(limit: int = Query(50, ge=1, le=500)):
     return _queue().list("export", limit)
+
+
+# --- stored renders, composites and exports (GET /renders) ---------------------------------------
+
+EXPORT_FILES = ("image.tif", "image.png", "image.fits", "meta.json")
+_RENDERS = {"sig": None, "items": []}
+_RENDERS_LOCK = threading.Lock()
+
+
+def _iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _profile_name(p) -> str | None:
+    return p.get("name") if isinstance(p, dict) else p
+
+
+def _wcs_part(w) -> dict | None:
+    if not isinstance(w, dict):
+        return None
+    return {k: w[k] for k in ("crval", "cdelt", "naxis", "corners_display_order") if k in w} or None
+
+
+def _stored_items() -> list[dict]:
+    """Every stored render, composite and finished export, newest first. Rebuilt only when the
+    directory listings change (a new render or export changes its directory's mtime)."""
+    sky, exp = CFG.products_dir / "skybox", CFG.products_dir / "exports"
+    subdirs = sorted((x.name, x.stat().st_mtime_ns) for x in exp.iterdir() if x.is_dir()) if exp.is_dir() else []
+    sig = (sky.stat().st_mtime_ns if sky.is_dir() else 0, tuple(subdirs))
+    with _RENDERS_LOCK:
+        if _RENDERS["sig"] == sig:
+            return _RENDERS["items"]
+    items = []
+    for j in (sky.glob("*.json") if sky.is_dir() else []):
+        try:
+            m = json.loads(j.read_text())
+            png = sky / m["png"]
+            st_png = png.stat()
+        except (OSError, ValueError, KeyError, TypeError):
+            continue                                   # half-written or foreign file
+        key = m.get("key") or j.stem
+        req = m.get("request") or {}
+        comp = isinstance(m.get("base"), dict) and isinstance(m.get("top"), dict)
+        it = {"key": key, "kind": "composite" if comp else "render", "t": j.stat().st_mtime,
+              "telescope": "composite" if comp else (m.get("telescope") or req.get("telescope") or "roman"),
+              "filters": req.get("filters"), "profile": _profile_name(m.get("profile") or req.get("profile")),
+              "skycells": sorted({c for v in (m.get("cells") or {}).values() for c in v}),
+              "programs": m.get("programs"), "wcs": _wcs_part(m.get("wcs")),
+              "png_url": f"/files/{png.name}", "json_url": f"/files/{j.name}",
+              "bytes": st_png.st_size + j.stat().st_size}
+        bands = (m.get("bands") or {}).get("file") if isinstance(m.get("bands"), dict) else None
+        if bands and (sky / bands).exists():
+            it["bands_url"] = f"/files/{bands}"
+            it["bytes"] += (sky / bands).stat().st_size
+        if comp:
+            it["base"], it["top"] = m["base"].get("key"), m["top"].get("key")
+        items.append(it)
+    for name, _ in subdirs:
+        d = exp / name
+        try:
+            m = json.loads((d / "meta.json").read_text())    # written last: only finished exports
+        except (OSError, ValueError):
+            continue
+        req = m.get("request") or {}
+        files = {f: {"url": f"/exports/{name}/{f}", "bytes": (d / f).stat().st_size}
+                 for f in EXPORT_FILES if (d / f).is_file()}
+        items.append({"key": name, "kind": "export", "t": (d / "meta.json").stat().st_mtime,
+                      "telescope": req.get("telescope") or "roman", "filters": req.get("filters"),
+                      "profile": _profile_name(req.get("profile")), "skycells": [], "size": m.get("size"),
+                      "wcs": _wcs_part(m.get("wcs")), "files": files})
+    items.sort(key=lambda x: (-x["t"], x["key"]))
+    with _RENDERS_LOCK:
+        _RENDERS.update(sig=sig, items=items)
+    return items
+
+
+def _since(v: str | None) -> float | None:
+    if not v:
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        pass
+    try:
+        t = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(400, "since must be ISO 8601 or epoch seconds") from None
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _cursor_enc(it: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps([it["t"], it["key"]]).encode()).decode().rstrip("=")
+
+
+def _cursor_dec(c: str) -> tuple[float, str]:
+    try:
+        t, k = json.loads(base64.urlsafe_b64decode(c + "=" * (-len(c) % 4)))
+        return float(t), str(k)
+    except (ValueError, TypeError):
+        raise HTTPException(400, "bad cursor") from None
+
+
+@app.get("/renders")
+def renders_list(limit: int = Query(200, ge=1, le=1000), cursor: str | None = None, kind: str | None = None,
+                 telescope: str | None = None, skycell: str | None = None, since: str | None = None):
+    """Stored renders, composites and finished exports, newest first, paged. No owner filter yet:
+    renders are content-addressed and shared; a per-owner view needs an ownership record."""
+    if kind is not None and kind not in ("render", "composite", "export"):
+        raise HTTPException(400, "kind must be render, composite or export")
+    t0 = _since(since)
+    sel = [x for x in _stored_items()
+           if (kind is None or x["kind"] == kind) and (telescope is None or x["telescope"] == telescope)
+           and (skycell is None or skycell in x["skycells"]) and (t0 is None or x["t"] >= t0)]
+    if cursor:
+        ct, ck = _cursor_dec(cursor)
+        sel_after = [x for x in sel if (-x["t"], x["key"]) > (-ct, ck)]
+    else:
+        sel_after = sel
+    page = sel_after[:limit]
+    nxt = _cursor_enc(page[-1]) if len(sel_after) > limit else None
+    out = [{**{k: v for k, v in x.items() if k != "t"}, "created": _iso(x["t"])} for x in page]
+    return {"renders": out, "next": nxt, "total": len(sel)}
 
 
 @app.get("/exports/{wid}/{name}")
