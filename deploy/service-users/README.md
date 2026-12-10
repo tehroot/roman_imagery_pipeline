@@ -8,7 +8,7 @@ keys. Decision of 2026-12-10 (security review, item 2): two service users.
 |---|---|---|---|
 | `roman-skybox-api` | `roman-api` | `/tank/roman` (read-write) | `/etc/roman/api.env` (`RP_API_TOKEN`) |
 | `roman-cloud-worker` | `roman-worker` | `/tank/roman` (read-write) | `/etc/roman/cloud-worker.env` (AWS key) |
-| `roman-gpu-tunnel` | `roman-worker` | nothing | big-dumb SSH key (only this user has it) |
+| `roman-gpu-tunnel` | `roman-worker` | nothing | tunnel-only key for big-dumb (port 8771 only) |
 | `roman-inventory` (timer unchanged) | `roman-worker` | `/tank/roman` (read-write) | none |
 
 - Both users: primary group `roman`, no other groups, shell `nologin`, home `/var/lib/<user>`.
@@ -16,10 +16,12 @@ keys. Decision of 2026-12-10 (security review, item 2): two service users.
   environment.
 - `/etc/roman/*.env`: root, mode 0600. systemd reads them before it drops privileges; the
   services cannot read the files.
-- Only `roman-worker` has a copy of the `roman_pipeline` SSH key (for the GPU tunnel); the API
-  needs no SSH (`rp mosaic`, the only other SSH user, is a CLI command of the main user).
-  big-dumb accepts the key only from the C240's addresses (`from=` in its `authorized_keys`). Note: on big-dumb that key logs in as
-  the main user there (groups `sudo`, `docker`): not changed here.
+- Only `roman-worker` has an SSH key: its own `roman_tunnel` key (since 2026-12-10). big-dumb
+  accepts it only as user `roman-gpu`, only for a forward to 127.0.0.1:8771, with no shell
+  (`deploy/gpu-daemon/README.md`). The API needs no SSH; `rp mosaic` and `rp gpu-detect` (the only
+  SSH command paths) are CLI commands of the main user with its own key. big-dumb accepts the keys
+  only from the C240's addresses (`from=` in its `authorized_keys`). The main user's own
+  `roman_pipeline` key still logs in as the main user on big-dumb, for those CLI commands.
 - Data: ACL `group:roman:rwX` on `/tank/roman`, with default ACLs on every directory, so files
   that either side writes (the services, or the main user's `rp` CLI) stay group-writable.
 - Code: `/opt/roman-pipeline` (owner: the main user; the services only read it), with its own

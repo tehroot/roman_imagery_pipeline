@@ -3,7 +3,7 @@
 #     sudo sh prepare.sh <main login user>
 # Idempotent. Changes: group roman; users roman-api, roman-worker (no login shell, no other
 # groups); the main user joins group roman; ACLs on /tank/roman; /etc/roman (secrets);
-# /var/lib/roman-*/.ssh (the restricted big-dumb key); /opt/roman-pipeline (empty, owned by the
+# /var/lib/roman-worker/.ssh (its own tunnel-only key for big-dumb); /opt/roman-pipeline (empty, owned by the
 # main user). It does not touch the running units.
 set -eu
 MAIN=${1:?usage: prepare.sh <main login user>}
@@ -28,9 +28,13 @@ for u in roman-api roman-worker; do
     # Only roman-worker (GPU tunnel) uses SSH; the LAN-facing API gets no key to big-dumb.
     if [ "$u" = roman-api ]; then rm -rf "/var/lib/$u/.ssh"; continue; fi
     install -d -m 700 -o "$u" -g roman "/var/lib/$u/.ssh"
-    install -m 600 -o "$u" -g roman "$MH/.ssh/roman_pipeline" "/var/lib/$u/.ssh/roman_pipeline"
+    # Its own tunnel-only key (big-dumb accepts it only as roman-gpu, only a forward to
+    # 127.0.0.1:8771, no shell: deploy/gpu-daemon/README.md). Not the main user's roman_pipeline key.
+    [ -f "/var/lib/$u/.ssh/roman_tunnel" ] || ssh-keygen -q -t ed25519 -N "" -C roman-tunnel@c240 -f "/var/lib/$u/.ssh/roman_tunnel"
+    chown "$u:roman" "/var/lib/$u/.ssh/roman_tunnel" "/var/lib/$u/.ssh/roman_tunnel.pub"
+    chmod 600 "/var/lib/$u/.ssh/roman_tunnel"
     awk '/^Host /{p=($2=="big-dumb")} p' "$MH/.ssh/config" \
-        | sed -E "s#^([[:space:]]*IdentityFile[[:space:]]+).*#\1/var/lib/$u/.ssh/roman_pipeline#" \
+        | sed -E "s#^([[:space:]]*IdentityFile[[:space:]]+).*#\1/var/lib/$u/.ssh/roman_tunnel#; s#^([[:space:]]*User[[:space:]]+).*#\1roman-gpu#" \
         > "/var/lib/$u/.ssh/config"
     printf '    BatchMode yes\n    StrictHostKeyChecking yes\n' >> "/var/lib/$u/.ssh/config"
     ssh-keygen -F "$BD_KEYNAME" -f "$MH/.ssh/known_hosts" | grep -v "^#" > "/var/lib/$u/.ssh/known_hosts" || true

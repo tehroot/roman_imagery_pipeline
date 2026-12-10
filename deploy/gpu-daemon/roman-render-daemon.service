@@ -1,0 +1,53 @@
+# big-dumb: the skybox GPU render daemon as service user roman-gpu (sandboxed).
+# Security review 2026-12-10 (user decision): no sudo/docker/kvm owner. Install: deploy/gpu-daemon/README.md.
+[Unit]
+Description=Roman pipeline: skybox GPU render daemon (127.0.0.1:8771; user roman-gpu, sandboxed)
+After=network-online.target
+
+[Service]
+User=roman-gpu
+Group=roman-gpu
+UMask=0077
+Environment=HOME=/var/lib/roman-gpu
+WorkingDirectory=/srv_big/roman-gpu
+ExecStart=/srv_big/roman-gpu/.venv/bin/python /srv_big/roman-gpu/gpu_render_daemon.py --port 8771 --device 0
+Restart=always
+RestartSec=5
+# Writable: only its home (CuPy kernel cache, CUDA compute cache).
+ReadWritePaths=/var/lib/roman-gpu
+# Of /srv_big only the daemon's code and venv, read only; /srv (docker, models) hidden.
+TemporaryFileSystem=/srv_big:ro
+BindReadOnlyPaths=/srv_big/roman-gpu
+InaccessiblePaths=-/srv
+# GPU access: PrivateDevices would hide the GPU; allow only the NVIDIA devices.
+DevicePolicy=closed
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia0 rw
+DeviceAllow=/dev/nvidia1 rw
+DeviceAllow=/dev/nvidia-uvm rw
+DeviceAllow=/dev/nvidia-uvm-tools rw
+DeviceAllow=/dev/nvidia-modeset rw
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
