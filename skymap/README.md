@@ -488,6 +488,11 @@ git tag skymap-v0.1.0 && git push origin skymap-v0.1.0
 ```
 
 - A tag with a suffix (`skymap-v0.2.0-rc.1`) makes a pre-release.
+- A release tag cannot be deleted or moved (tag ruleset "release tags: no move,
+  no delete" on `skymap-v*` and `backend-v*`, no bypass, since 2026-12-10).
+  After a wrong tag, make the next version number.
+- A manual run (`workflow_dispatch`) builds only. From a branch it cannot use
+  the environment `aws-production`, so it cannot get the AWS role.
 - The build has `version.json` (version, commit, build time) next to `index.html`.
 - The release holds the app only (user decision 2026-12-09). The footprint data
   (`public/data/*.json`) is not in git and not in the release. The fixed sky
@@ -503,15 +508,16 @@ The `deploy` job copies the build to `s3://<bucket>/site/` and invalidates
 CloudFront. The stack `roman-sky-cicd` (`infra/cicd.yaml`) gives the AWS role.
 The role trusts only the GitHub environment `aws-production`.
 
-To turn it on, after both stacks are deployed:
+The environment `aws-production` exists (2026-12-10). It accepts only tags
+`skymap-v*` and `backend-v*`. Each deploy job waits for the owner's approval on
+the GitHub run page; admins cannot bypass it.
 
-1. In the repository settings, make the environment `aws-production`. Allow
-   only `main` and tags `skymap-v*`. Add yourself as a required reviewer if
-   each deploy must wait for your approval.
-2. Add environment secrets (not variables: they hold the account ID):
+To turn the deploy on, after both stacks are deployed:
+
+1. Add environment secrets (not variables: they hold the account ID):
    `AWS_SITE_DEPLOY_ROLE_ARN` (output `SiteDeployRoleArn`), `AWS_SITE_BUCKET`
    (output `BucketName`), `AWS_DISTRIBUTION_ID` (output `DistributionId`).
-3. Add the repository variable `SKYMAP_DEPLOY` = `true`. Without it the
+2. Add the repository variable `SKYMAP_DEPLOY` = `true`. Without it the
    deploy job is skipped and only the GitHub Release is made.
 
 Upload order and cache:
