@@ -59,7 +59,7 @@ Parameters:
     # The sky-map session tests this string in the Vite preview first; change it in one place here.
     # Tested by the sky-map session against the production build (2026-12-10, fonts in the build):
     # 0 CSP violations. Its copy: skymap/app/csp.txt.
-    Default: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://alasky.unistra.fr; connect-src 'self' data: https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr https://alasky.unistra.fr; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'"
+    Default: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr; connect-src 'self' data: https://alasky.cds.unistra.fr https://alaskybis.cds.unistra.fr; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'"
     MaxLength: 1783
     Description: Content-Security-Policy of the site and /data/* (enforced, when CloudFront is on).
 
