@@ -11,6 +11,7 @@ Outputs (skymap/app/public/data/):
     overlaps.json       Roman x JWST visit pairs that intersect, with area
     schedule.json       JWST weekly schedule with resolved coordinates
     roman_moc.json, jwst_moc.json, overlap_moc.json   HEALPix coverage (MOC)
+    depth_moc.json      revisit depth: one MOC per visit-count band, Roman and JWST
     meta.json           build time, counts, sources, latest exposures
 """
 
@@ -41,6 +42,10 @@ CACHE = HERE / ".cache"
 JWST_RECENT_START = "2026-09-01"
 ROMAN_SKY_TYPES = {"WFI_IMAGE", "WFI_SPECTRAL"}
 MOC_DEPTH = 12  # HEALPix order 12: cell size about 0.86 arcmin
+# Revisit depth: visits per cell, in fixed bands (inclusive; None: no upper end). Roman cells of order 11
+# (about 1.7 arcmin) keep the file small over 235 deg2; JWST detectors are smaller than that, so order 12.
+DEPTH_BANDS = [(1, 1), (2, 5), (6, 20), (21, 100), (101, None)]
+DEPTH_ORDER = {"roman": 11, "jwst": 12}
 
 ROMAN_COLS = ["fileSetName", "program", "program_title", "exposure_type", "optical_element",
               "exposure_start_time", "exposure_time", "s_region", "visit_id"]
@@ -435,6 +440,43 @@ def moc_to_aladin_json(moc) -> dict:
     return s if isinstance(s, dict) else json.loads(s)
 
 
+def depth_mocs(visits: list[dict], order: int) -> dict:
+    """Visits per HEALPix cell (each visit counts once per cell, over the union of its rings), as one MOC per band."""
+    from astropy.coordinates import SkyCoord
+    from mocpy import MOC
+
+    cells = []
+    for v in visits:
+        mine = []
+        for ring in v["rings"]:
+            p = np.array(ring)
+            try:
+                mine.append(MOC.from_polygon_skycoord(SkyCoord(p[:, 0], p[:, 1], unit="deg"), max_depth=order).flatten())
+            except Exception:  # noqa: BLE001, S112  a degenerate polygon: skip it, as moc_json does
+                continue
+        if mine:
+            cells.append(np.unique(np.concatenate(mine)))
+    if not cells:
+        return {"order": order, "cells": 0, "max": 0, "bands": []}
+    ipix, count = np.unique(np.concatenate(cells), return_counts=True)
+    bands = []
+    for lo, hi in DEPTH_BANDS:
+        sel = ipix[(count >= lo) & (count <= (hi if hi is not None else count.max()))]
+        moc = MOC.from_healpix_cells(sel.astype(np.uint64), np.full(len(sel), order, dtype=np.uint8), max_depth=order) if len(sel) else None
+        bands.append({"min": lo, "max": hi, "cells": int(len(sel)), "moc": moc_to_aladin_json(moc) if moc is not None else {}})
+    return {"order": order, "cells": int(len(ipix)), "max": int(count.max()), "bands": bands}
+
+
+def write_depth(rv: list[dict], jv: list[dict]) -> dict:
+    out = {"generated": datetime.now(UTC).isoformat()[:19] + "Z", "rule": "visits whose outline covers the cell"}
+    for name, vs in (("roman", rv), ("jwst", jv)):
+        t = time.time()
+        out[name] = depth_mocs(vs, DEPTH_ORDER[name])
+        log(f"depth {name}: {out[name]['cells']} cells, max {out[name]['max']} visits, {time.time() - t:.1f} s")
+    (OUT / "depth_moc.json").write_text(json.dumps(out, separators=(",", ":")))
+    return out
+
+
 # ---------------------------------------------------------------- main
 
 def strip(vs):
@@ -446,8 +488,12 @@ def main():
     ap.add_argument("--refresh", action="store_true", help="re-query all Roman rows, not only new ones")
     ap.add_argument("--no-horizons", action="store_true")
     ap.add_argument("--reuse-jwst", action="store_true", help="reuse the cached all-time JWST rows near Roman fields")
+    ap.add_argument("--depth-only", action="store_true", help="only depth_moc.json, from the visit files already in the output")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
+    if args.depth_only:
+        write_depth(json.loads((OUT / "roman_visits.json").read_text()), json.loads((OUT / "jwst_visits.json").read_text()))
+        return
 
     log("JWST schedule")
     sched = jwst_schedule.build_schedule(CACHE, n_weeks=2, use_horizons=not args.no_horizons)
@@ -493,6 +539,7 @@ def main():
     oarea = omoc.sky_fraction * 41252.96 if omoc is not None else 0.0
     for name, moc in (("roman_moc", rmoc), ("jwst_moc", jmoc), ("overlap_moc", omoc)):
         (OUT / f"{name}.json").write_text(json.dumps(moc_to_aladin_json(moc) if moc is not None else {}))
+    write_depth(rv, jv)
 
     (OUT / "roman_visits.json").write_text(json.dumps(strip(rv)))
     (OUT / "jwst_visits.json").write_text(json.dumps(strip(jv)))

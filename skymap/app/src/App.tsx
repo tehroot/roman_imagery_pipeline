@@ -4,10 +4,11 @@ import * as cat from './objects'
 import * as skybox from './skybox'
 import * as batchLib from './batch'
 import * as zipdl from './zipdl'
+import { DEPTH_COLORS } from './depth'
 import type { Box, Region, SplitMode } from './batch'
 import type { RenderJob } from './skybox'
 import { fmtAge, fmtDuration, fmtRaDec, fmtUtc, loadSkyData } from './data'
-import type { Layers, OverlapGroup, RomanProduct, RomanVisit, ScheduleVisit, Selection, SkyData } from './types'
+import type { JwstVisit, Layers, OverlapGroup, RomanProduct, RomanVisit, ScheduleVisit, Selection, SkyData } from './types'
 
 const SURVEYS: [string, string][] = [
   ['P/DSS2/color', 'DSS2 color (optical)'],
@@ -220,6 +221,7 @@ export default function App() {
     imagery: true,
     renderable: true,
     objects: true,
+    depth: false,
   })
   // Pipeline imagery: null = not yet initialised from the index (then all products show).
   const [imageryShown, setImageryShown] = useState<string[] | null>(null)
@@ -743,6 +745,7 @@ export default function App() {
             projection={projection}
             setProjection={setProjection}
             fov={fov}
+            depthAvailable={!!data.depth}
           />
           <Sources data={data} />
         </div>
@@ -776,7 +779,7 @@ export default function App() {
           onSelect={select}
           onFov={setFov}
         />
-        <Legend />
+        <Legend depth={layers.depth && !!data.depth} />
         <nav className="sky-nav" aria-label="Move the view">
           <button onClick={nav.jwst}>
             <i style={{ background: COLORS.jwst }} />
@@ -2473,6 +2476,7 @@ const OverlapSummary = memo(function OverlapSummary({ data, goto, select }: { da
 // ------------------------------------------------------------------ Layers
 
 function LayerControls(p: {
+  depthAvailable: boolean
   layers: Layers
   setLayers: (l: Layers) => void
   survey: string
@@ -2488,6 +2492,14 @@ function LayerControls(p: {
   const t = (k: keyof Layers) => p.setLayers({ ...p.layers, [k]: !p.layers[k] })
   const rows: [keyof Layers, string, string, string?][] = [
     ['romanMoc', 'Roman coverage map', COLORS.roman],
+    [
+      'depth',
+      'Revisit depth (visits per position)',
+      DEPTH_COLORS.roman[3],
+      p.depthAvailable
+        ? 'In place of the Roman and JWST coverage fills. A click lists the visits at that position.'
+        : 'Not in this data build: run skymap/build_footprints.py --depth-only.',
+    ],
     ['jwstMoc', 'JWST coverage map', COLORS.jwst],
     ['overlapMoc', 'Overlap coverage map', COLORS.overlap],
     ['romanFoot', 'Roman visit footprints', COLORS.roman],
@@ -2505,7 +2517,7 @@ function LayerControls(p: {
       <div className="toggles">
         {rows.map(([k, label, c, hint]) => (
           <label key={k} className="toggle" htmlFor={`layer-${k}`} title={hint}>
-            <input id={`layer-${k}`} type="checkbox" checked={p.layers[k]} onChange={() => t(k)} />
+            <input id={`layer-${k}`} type="checkbox" checked={p.layers[k]} onChange={() => t(k)} disabled={k === 'depth' && !p.depthAvailable} />
             <span className="swatch" style={{ background: c }} />
             {label}
           </label>
@@ -2558,6 +2570,41 @@ function LayerControls(p: {
 }
 
 // ------------------------------------------------------------------ Selection
+
+/** Visits listed in the revisit depth card, per telescope, newest first. */
+const DEPTH_LIST_MAX = 25
+
+function DepthVisits({ roman, jwst, select }: { roman: RomanVisit[]; jwst: JwstVisit[]; select: (s: Selection) => void }) {
+  const [all, setAll] = useState(false)
+  const n = all ? Infinity : DEPTH_LIST_MAX
+  const day = (t: string) => fmtUtc(t).slice(0, 10)
+  const more = Math.max(0, roman.length - DEPTH_LIST_MAX) + Math.max(0, jwst.length - DEPTH_LIST_MAX)
+  return (
+    <div className="sel-imagery depth-visits">
+      {roman.slice(0, n).map((v) => (
+        <button key={v.id} className="row-btn small" onClick={() => select({ kind: 'roman', item: v })}>
+          <span className="row-meta">
+            <i className="dot" style={{ background: COLORS.roman }} />
+            {day(v.t0)} · Roman {v.program} · {v.filters.join(', ')}
+          </span>
+        </button>
+      ))}
+      {jwst.slice(0, n).map((v) => (
+        <button key={v.id} className="row-btn small" onClick={() => select({ kind: 'jwst', item: v })}>
+          <span className="row-meta">
+            <i className="dot" style={{ background: COLORS.jwst }} />
+            {day(v.t0)} · JWST {v.program}:{v.observation}:{v.visit} · {v.instruments.join(', ')}
+          </span>
+        </button>
+      ))}
+      {!all && more > 0 && (
+        <button className="link-btn" onClick={() => setAll(true)}>
+          Show {more} more
+        </button>
+      )}
+    </div>
+  )
+}
 
 function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean }) {
   // the catalogued objects of a selected skycell
@@ -2680,6 +2727,17 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
       ['Area', `${o.area_arcmin2.toFixed(2)} arcmin²`],
       ['Center', fmtRaDec(o.ra, o.dec)],
     ]
+  } else if (sel.kind === 'depth') {
+    const { ra, dec, roman, jwst } = sel.item
+    const span = (vs: { t0: string }[]) => (vs.length ? `${vs.length} ${vs.length === 1 ? 'visit' : 'visits'}, ${fmtUtc(vs[vs.length - 1].t0)} to ${fmtUtc(vs[0].t0)}` : 'none')
+    title = 'Visits at this position'
+    pos = [ra, dec]
+    fovGo = 0.5
+    rows = [
+      ['Roman', span(roman)],
+      ['JWST', span(jwst)],
+      ['Position', fmtRaDec(ra, dec)],
+    ]
   } else {
     const v = sel.item
     title = `JWST schedule ${v.visit_id}`
@@ -2713,6 +2771,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
           </div>
         ))}
       </dl>
+      {sel.kind === 'depth' && <DepthVisits roman={sel.item.roman} jwst={sel.item.jwst} select={select} />}
       {covering.length > 0 && (
         <div className="sel-imagery">
           <span className="fine">Pipeline imagery at this position:</span>
@@ -2770,7 +2829,9 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
 
 // ------------------------------------------------------------------ Legend and sources
 
-function Legend() {
+const DEPTH_BAND_TEXT = ['1 visit', '2-5', '6-20', '21-100', 'more than 100']
+
+function Legend({ depth }: { depth: boolean }) {
   const items: [string, string][] = [
     [COLORS.roman, 'Roman'],
     [COLORS.jwst, 'JWST'],
@@ -2788,6 +2849,18 @@ function Legend() {
           {l}
         </span>
       ))}
+      {depth && (
+        <>
+          <span className="legend-head">Visits (Roman, JWST)</span>
+          {DEPTH_BAND_TEXT.map((l, i) => (
+            <span key={l}>
+              <i style={{ background: DEPTH_COLORS.roman[i] }} />
+              <i style={{ background: DEPTH_COLORS.jwst[i] }} />
+              {l}
+            </span>
+          ))}
+        </>
+      )}
     </div>
   )
 }

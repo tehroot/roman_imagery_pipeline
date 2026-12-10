@@ -28,8 +28,11 @@ async function get<T>(name: string): Promise<T> {
   return r.json() as Promise<T>
 }
 
+/** An optional data file: null when it is missing or does not load (the app then works without that layer). */
+const getOptional = <T,>(name: string): Promise<T | null> => get<T>(name).catch(() => null)
+
 export async function loadSkyData(): Promise<SkyData> {
-  const [meta, roman, jwst, overlaps, groups, schedule, rm, jm, om, cLines, cNames, imagery] = await Promise.all([
+  const [meta, roman, jwst, overlaps, groups, schedule, rm, jm, om, cLines, cNames, imagery, depth] = await Promise.all([
     get<SkyData['meta']>('meta.json'),
     get<SkyData['roman']>('roman_visits.json'),
     get<SkyData['jwst']>('jwst_visits.json'),
@@ -42,8 +45,9 @@ export async function loadSkyData(): Promise<SkyData> {
     get<SkyData['constellations']['lines']>('sky/constellation_lines.json'),
     get<SkyData['constellations']['names']>('sky/constellation_names.json'),
     loadImagery(),
+    getOptional<SkyData['depth']>('depth_moc.json'),
   ])
-  return { meta, roman, jwst, overlaps, groups, schedule, mocs: { roman: rm, jwst: jm, overlap: om }, constellations: { lines: cLines, names: cNames }, imagery }
+  return { meta, roman, jwst, overlaps, groups, schedule, mocs: { roman: rm, jwst: jm, overlap: om }, depth, constellations: { lines: cLines, names: cNames }, imagery }
 }
 
 // ---------- formatting helpers

@@ -186,11 +186,33 @@ export interface SkyData {
   groups: OverlapGroup[]
   schedule: Schedule
   mocs: { roman: object; jwst: object; overlap: object }
+  /** Revisit depth maps (depth_moc.json); null when the file is missing (older data builds). */
+  depth: DepthData | null
   imagery: ProductIndex
   constellations: { lines: [number, number][][]; names: { id: string; name: string; rank: number; ra: number; dec: number }[] }
 }
 
 /** count: entries that share the clicked outline (repeat visits of one field); item is the newest. */
+/** One visit-count band of the revisit depth: a MOC of the cells with min..max visits (max null: no upper end). */
+export interface DepthBand {
+  min: number
+  max: number | null
+  cells: number
+  moc: object
+}
+export interface DepthSet {
+  order: number
+  cells: number
+  max: number
+  bands: DepthBand[]
+}
+export interface DepthData {
+  generated: string
+  rule: string
+  roman: DepthSet
+  jwst: DepthSet
+}
+
 export type Selection =
   | { kind: 'roman'; item: RomanVisit; count?: number }
   | { kind: 'jwst'; item: JwstVisit; count?: number }
@@ -199,6 +221,8 @@ export type Selection =
   | { kind: 'product'; item: RomanProduct }
   | { kind: 'skycell'; item: RenderableCell }
   | { kind: 'object'; item: CatObject }
+  /** The visits whose outlines contain a clicked position (revisit depth layer), newest first. */
+  | { kind: 'depth'; item: { ra: number; dec: number; roman: RomanVisit[]; jwst: JwstVisit[] } }
   | null
 
 export interface Layers {
@@ -217,4 +241,6 @@ export interface Layers {
   renderable: boolean
   /** Catalogued objects (OpenNGC, bright stars) in the view, below OBJ_MAX_FOV. */
   objects: boolean
+  /** Revisit depth: visit-count bands in place of the Roman and JWST coverage fills. */
+  depth: boolean
 }

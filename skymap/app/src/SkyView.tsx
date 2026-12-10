@@ -1,6 +1,7 @@
 import A from 'aladin-lite'
 import { useEffect, useRef, useState, type MutableRefObject, type PointerEvent as RPointerEvent } from 'react'
 import { buildOutlines, hullRing, needRefresh, selectOutlines, sepDeg, type CoverState, type Outline } from './footprints'
+import { DEPTH_COLORS } from './depth'
 import { packRings, ringContains } from './healpix'
 import { ellipseRing, objectsNear, typeText, type CatObject } from './objects'
 import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, type RenderJob, type SkyboxWcs } from './skybox'
@@ -182,7 +183,7 @@ type Any = any
 const sameRing = (a: Ring | null, b: Ring | null) =>
   a === b || (!!a && !!b && a.length === b.length && a.every(([ra, dec], i) => ra === b[i][0] && dec === b[i][1]))
 /** An item under the pointer: what a click selects, and the edge that the hover highlights. */
-type Pick = { sel: NonNullable<Selection>; ring: Ring }
+type Pick = { sel: NonNullable<Selection>; ring: Ring | null }
 
 /** Start-up timing, readable in the console as window.__skyPerf (milliseconds). */
 const perf: Record<string, number> = {}
@@ -585,12 +586,34 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       // - overlap regions and older JWST visits above DENSE_FOV, where they show only as maps
       // Where the skycell outlines show, a skycell comes first; where both show as maps, the dense layer comes first.
       // A click on a drawn outline or marker (Aladin's events above) wins over both.
-      const pickAt = (ra: number, dec: number): Pick | null => {
+      // The visits whose outlines contain (ra, dec), newest first: the click list of the revisit depth layer.
+      // About 10,000 visits: a distance test, then the rings of the near ones (each visit's radius is made once).
+      let visitRadius: { roman: number[]; jwst: number[] } | null = null
+      const radiusOf = (v: { ra: number; dec: number; rings: Ring[] }) => {
+        let r = 0
+        for (const ring of v.rings) for (const [a, d] of ring) r = Math.max(r, sepDeg(v.ra, v.dec, a, d))
+        return r
+      }
+      const pickDepth = (ra: number, dec: number): Pick | null => {
+        visitRadius ??= { roman: data.roman.map(radiusOf), jwst: data.jwst.map(radiusOf) }
+        const hits = <V extends { ra: number; dec: number; rings: Ring[]; t0: string }>(vs: V[], rad: number[]) =>
+          vs
+            .filter((v, i) => sepDeg(ra, dec, v.ra, v.dec) <= rad[i] && v.rings.some((r) => ringContains(r, ra, dec)))
+            .sort((x, y) => y.t0.localeCompare(x.t0))
+        const roman = hits(data.roman, visitRadius.roman)
+        const jwst = hits(data.jwst, visitRadius.jwst)
+        return roman.length || jwst.length ? { sel: { kind: 'depth', item: { ra, dec, roman, jwst } }, ring: null } : null
+      }
+      // - with the revisit depth layer on and a click (not hover: it tests every visit): above DENSE_FOV the visits
+      //   at the position come first; at and below it the outlines show, so the depth list is the last choice
+      const pickAt = (ra: number, dec: number, click = false): Pick | null => {
         const f = aladin.getFov()[0]
-        if (f > POLY_MAX_FOV) return null
+        const depth = () => (click && layersRef.current.depth ? pickDepth(ra, dec) : null)
+        if (f > POLY_MAX_FOV) return depth()
         const cell = () => (cellsActive.current ? pickCell.current(ra, dec) : null)
         const dense = () => (f > DENSE_FOV ? pickDense.current(ra, dec) : null)
-        return f <= CELL_LINE_FOV ? (cell() ?? dense()) : (dense() ?? cell())
+        if (f > DENSE_FOV && click && layersRef.current.depth) return depth() ?? dense() ?? cell()
+        return (f <= CELL_LINE_FOV ? (cell() ?? dense()) : (dense() ?? cell())) ?? depth()
       }
       // debug and test hook (as window.__skyPolys): the item that a click at (ra, dec) selects
       ;(window as unknown as { __skyPick: unknown }).__skyPick = (ra: number, dec: number) => {
@@ -602,7 +625,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         const t = performance.now()
         window.setTimeout(() => {
           if (Math.abs(hitAt - t) < 50) return
-          const p = pickAt(e.ra, e.dec)
+          const p = pickAt(e.ra, e.dec, true)
           if (p) selectRef.current(p.sel)
         }, 0)
       })
@@ -740,8 +763,32 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         if (x.overlayItems) setItemsShowing(x, on) // graphic overlays only; catalogs check their own state
         shown.current[k] = on
       }
-      vis('romanMoc', layers.romanMoc && !clean)
-      vis('jwstMoc', layers.jwstMoc && !clean)
+      // revisit depth: its band maps take the place of the plain coverage fill of each telescope (made on first use)
+      const depthOn = layers.depth && !!data.depth
+      if (depthOn && !o.depthMade) {
+        o.depthMade = true
+        for (const tel of ['roman', 'jwst'] as const) {
+          const name = tel === 'roman' ? 'Roman' : 'JWST'
+          data.depth![tel].bands.forEach((b, i) => {
+            const k = `depth_${tel}_${i}`
+            if (!b.moc || !Object.keys(b.moc).length) return
+            const range = b.max == null ? `more than ${b.min - 1}` : b.min === b.max ? `${b.min}` : `${b.min}-${b.max}`
+            const m = A.MOCFromJSON(
+              b.moc,
+              { color: DEPTH_COLORS[tel][i], opacity: tel === 'roman' ? 0.55 : 0.75, lineWidth: 1, fill: true, edge: false, name: `${name} revisit depth: ${range} visits` },
+              () => applyLayers.current(),
+            )
+            o[k] = m
+            // a new MOC starts shown: record it so the first vis() call can hide it
+            shown.current[k] = true
+            al.current.addMOC(m)
+          })
+        }
+      }
+      vis('romanMoc', layers.romanMoc && !clean && !depthOn)
+      vis('jwstMoc', layers.jwstMoc && !clean && !depthOn)
+      for (const tel of ['roman', 'jwst'] as const)
+        for (let i = 0; i < DEPTH_COLORS[tel].length; i++) vis(`depth_${tel}_${i}`, depthOn && !clean && (tel === 'roman' ? layers.romanMoc : layers.jwstMoc))
       vis('overlapMoc', layers.overlapMoc && !clean)
       vis('roman', layers.romanFoot && detail)
       vis('jwstRecent', layers.jwstFoot && detail)
@@ -773,7 +820,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     }
     applyLayers.current()
     mark('effect_layers')
-  }, [ready, layers, fov, building, imageryInView, imageryClean, dynUrl])
+  }, [ready, layers, fov, building, imageryInView, imageryClean, dynUrl, data.depth])
 
   useEffect(() => {
     if (ready) checkInView.current()

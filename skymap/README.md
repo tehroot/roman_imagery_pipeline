@@ -431,6 +431,8 @@ uv run --with mocpy --with shapely python -I skymap/build_footprints.py
 - The cache is in `skymap/.cache/` (Roman rows per detector, APT target lists).
 - Use `--refresh` to query all Roman rows again.
 - Use `--no-horizons` to skip the JPL Horizons positions of moving targets.
+- Use `--depth-only` to make only `depth_moc.json` (revisit depth) from the
+  visit files already in the output, with no MAST query (about 20 s).
 
 ## Run the app
 
@@ -644,6 +646,37 @@ Start-up, measured earlier in headless Chrome (Apple M2 Pro):
 - Console: `window.__skyPerf` (start-up), `window.__skyPolys` (outlines in the
   overlays now, last refresh), `window.__skyOutlineBuildMs`, `window.__skyPick`, `window.__skyCellMoc`
   (skycell state maps: worker, main thread and total ms), `window.aladin`.
+
+### Revisit depth (2026-12-10)
+
+"Revisit depth (visits per position)" in the Layers tab shows how many visits
+cover each position, in place of the plain Roman and JWST coverage fills (the
+Roman and JWST coverage switches still choose the telescope). Off by default.
+
+| Band (visits) | 1 | 2-5 | 6-20 | 21-100 | more than 100 |
+|---|---|---|---|---|---|
+| Roman, share of the covered cells (order 11) | 47 % | 30 % | 16 % | 5.0 % | 1.4 % |
+| JWST, share of the covered cells (order 12) | 43 % | 34 % | 19 % | 4.1 % | 0.2 % |
+
+- Data: `depth_moc.json`, made by `build_footprints.py` (also `--depth-only`).
+  A visit counts once in each HEALPix cell that its outline touches: Roman
+  order 11 (1.7′), JWST order 12 (0.86′; a JWST detector is smaller than 1.7′).
+  One MOC per band; the bands do not overlap. Maximum on 2026-12-10: 1,668
+  Roman visits (LMC deep field), 311 JWST visits. 958 kB.
+- Colours (`src/depth.ts`): one ramp per telescope, dim to bright, checked with
+  the dataviz palette validator on the app background (ordinal, dark).
+- The band maps are made on the first switch-on, not at start-up. With the
+  file missing (an older data build), the switch is off and greyed.
+- A click above 3° lists every Roman and JWST visit whose outline contains the
+  position, newest first (25 per telescope, then "Show N more"); a visit row
+  opens that visit. A click on a drawn marker or outline still selects that
+  item. At and below 3° the outlines come first and the list is the last
+  choice. The hover does not run the list (it tests about 10,000 visits).
+- Over shown pipeline imagery below 3°, the depth fill hides, as the other
+  coverage fills do.
+- Measured 2026-12-10 (headless Chrome, LMC): frame time while the view moves
+  16.7 ms median with the layer off and on, at 8° and at 40°; a click list
+  30-70 ms (1,474 Roman visits at the deepest point).
 
 ### Skycell hover and click (2026-12-09)
 
