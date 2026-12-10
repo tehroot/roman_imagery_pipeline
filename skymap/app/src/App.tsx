@@ -1017,13 +1017,15 @@ function PlanCard(p: {
   const [exFits, setExFits] = useState(false)
   const r = p.region
   const nTel = batchLib.telescopes(p.tel).length
-  // counted from each cell's filter list: the counts follow a new filter choice at once
-  const ready = r ? r.cells.filter((c) => skybox.cellHasLocal(c, p.filters)).length : 0
-  const download = r ? r.cells.filter((c) => !skybox.cellHasLocal(c, p.filters) && skybox.cellHas(c, p.filters)).length : 0
-  const other = r ? r.cells.length - ready - download : 0
+  // one cell per footprint (the batch plan renders one tile per footprint), counted from each cell's filter list:
+  // the counts follow a new filter choice at once
+  const cells = useMemo(() => (r ? skybox.mergeFootprints(r.cells, []) : []), [r])
+  const ready = cells.filter((c) => skybox.cellHasLocal(c, p.filters)).length
+  const download = cells.filter((c) => !skybox.cellHasLocal(c, p.filters) && skybox.cellHas(c, p.filters)).length
+  const other = cells.length - ready - download
   // the filter choices that render at least one skycell of the box: first those that render all of them
-  const nCells = r?.cells.length ?? 0
-  const fits = useMemo(() => (r ? skybox.choiceFits(r.cells) : []), [r])
+  const nCells = cells.length
+  const fits = useMemo(() => skybox.choiceFits(cells), [cells])
   const avail = (x: skybox.ChoiceFit) => (p.fetchData ? x.known : x.local)
   const fitAll = fits.filter((x) => avail(x) === nCells)
   const fitSome = fits.filter((x) => avail(x) < nCells).sort((a, b) => avail(b) - avail(a) || b.known - a.known)
@@ -1054,9 +1056,9 @@ function PlanCard(p: {
             <p className="fine">JWST only: the tiles cover the whole box. Tiles without public JWST images end as "no data".</p>
           ) : (
           <p className="fine">
-            {r.cells.length ? (
+            {nCells ? (
               <>
-                {r.cells.length} skycells in the box: {ready} ready, {download} need a MAST download{other ? `, ${other} without all of ${p.filters.join(', ')}` : ''}.
+                {nCells} skycells in the box: {ready} ready, {download} need a MAST download{other ? `, ${other} without all of ${p.filters.join(', ')}` : ''}.
               </>
             ) : (
               'No Roman skycell has its centre in the box.'

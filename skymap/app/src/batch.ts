@@ -2,7 +2,7 @@
 // skycell, or a grid) and sends them as one POST /batch per telescope. The server owns the queue (2 tiles in
 // parallel, a per-file download lock, a download budget per batch).
 
-import { cellHas, cellHasLocal, type RenderableCell } from './skybox'
+import { cellHas, cellHasLocal, mergeFootprints, type RenderableCell } from './skybox'
 
 /** One render box: centre in degrees, sides in arcmin. */
 export interface Box {
@@ -87,7 +87,8 @@ export const usableCells = (r: Region, fetch: boolean, filters: string[]) =>
 export function planTiles(r: Region, mode: SplitMode, fetch: boolean, filters: string[], tel: TelescopeSet = 'roman'): Box[] {
   const [ra0, dec0] = r.center
   if (tel === 'jwst') return gridOverBox(r, mode === 'skycell' ? 10 : { grid10: 10, grid20: 20, grid30: 30 }[mode])
-  const cells = usableCells(r, fetch, filters)
+  // one tile per footprint: a footprint has one row per program, and some footprints have two skycell names
+  const cells = mergeFootprints(r.cells, filters).filter((c) => (fetch ? cellHas(c, filters) : cellHasLocal(c, filters)))
   if (mode === 'skycell') return cells.map(cellBox)
   const side = { grid10: 10, grid20: 20, grid30: 30 }[mode]
   const pts = cells.map((c) => project(ra0, dec0, c.ra, c.dec)).filter((p): p is [number, number] => !!p)

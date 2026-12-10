@@ -392,6 +392,54 @@ export function choiceFits(cells: Pick<RenderableCell, 'filters'>[]): ChoiceFit[
   })).filter((x) => x.known > 0)
 }
 
+const STATE_RANK: Record<CellFilterState, number> = { mast: 0, registered: 1, local: 2 }
+
+/** The key of a footprint: its corners rounded to 1e-5 deg and sorted, so the corner order does not matter. */
+const footprintKey = (s: [number, number][]) =>
+  s
+    .map(([ra, dec]) => `${ra.toFixed(5)},${dec.toFixed(5)}`)
+    .sort()
+    .join(';')
+
+/**
+ * One cell per footprint. /renderable has one row per skycell and program, and MAST lists some footprints under two
+ * skycell names (the same corners, the x/y index turned by 90 degrees). The API renders one dataset per footprint and
+ * filter (the deepest of all programs), under the alphabetically first name. Thus merge all rows of one footprint into
+ * one cell with that name, the best state and the longest exposure per filter. `program` is the program of the first row.
+ */
+export function mergeFootprints(cells: RenderableCell[], filters: string[]): RenderableCell[] {
+  const by = new Map<string, RenderableCell>()
+  const out: RenderableCell[] = []
+  for (const c of cells) {
+    if (!c.s_region?.length) {
+      out.push(c)
+      continue
+    }
+    const k = footprintKey(c.s_region)
+    const a = by.get(k)
+    if (!a) {
+      const copy = { ...c, filters: { ...c.filters }, exptime: c.exptime && { ...c.exptime } }
+      by.set(k, copy)
+      out.push(copy)
+      continue
+    }
+    if (c.skycell < a.skycell) {
+      a.skycell = c.skycell
+      a.ra = c.ra
+      a.dec = c.dec
+      a.s_region = c.s_region
+    }
+    for (const [f, st] of Object.entries(c.filters)) if (a.filters[f] == null || STATE_RANK[st] > STATE_RANK[a.filters[f]]) a.filters[f] = st
+    if (c.exptime) {
+      a.exptime ??= {}
+      for (const [f, t] of Object.entries(c.exptime)) a.exptime[f] = Math.max(a.exptime[f] ?? 0, t)
+    }
+    a.ready = a.ready || c.ready || cellHasLocal(a, filters)
+    a.renderable = a.renderable || c.renderable || cellHas(a, filters)
+  }
+  return out
+}
+
 export async function renderable(filters: string[], signal?: AbortSignal): Promise<RenderableIndex> {
   try {
     const r = await fetch(`${SKYBOX_URL}/renderable?filters=${encodeURIComponent(filters.join(','))}`, { signal })
