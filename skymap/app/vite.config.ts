@@ -1,4 +1,6 @@
+import fs from 'node:fs'
 import http from 'node:http'
+import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig, loadEnv, type Connect, type Plugin } from 'vite'
 
@@ -48,6 +50,18 @@ const noTokenInBuild = (token: string | undefined): Plugin => ({
   },
 })
 
+/**
+ * The Content-Security-Policy of the public site: csp.txt (one line), the single source for the CloudFront security
+ * headers policy. The preview server sends it too, so a build that breaks it shows violations before a release.
+ * The preview adds the loopback origins of the live tiles (src/skybox.ts tileUrl), which the public site does not have.
+ */
+function previewCsp(): string {
+  const tiles = ['127.0.0.1', 'localhost'].map((h) => `http://${h}:${PREVIEW_PORT}`).join(' ')
+  const csp = fs.readFileSync(path.join(import.meta.dirname, 'csp.txt'), 'utf8').trim()
+  if (csp.includes('\n')) throw new Error('csp.txt must be one line')
+  return csp.replace(/(^|; )(img-src|connect-src) ([^;]*)/g, (_, sep, d, v) => `${sep}${d} ${v} ${tiles}`)
+}
+
 // Proxy targets and the API token come from the environment or from the git-ignored file .env.local in this
 // directory (see skymap/README.md). The defaults are local ports: an ssh tunnel or a local server.
 export default defineConfig(({ mode }) => {
@@ -78,7 +92,8 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), proxyGuard, noTokenInBuild(token)],
     // loopback only: on another address, each device on that network could use the token through the proxy
     server: { host: '127.0.0.1', port: DEV_PORT, strictPort: true, proxy },
-    preview: { host: '127.0.0.1', port: PREVIEW_PORT, strictPort: true, proxy },
-    build: { chunkSizeWarningLimit: 4000 },
+    preview: { host: '127.0.0.1', port: PREVIEW_PORT, strictPort: true, proxy, headers: { 'Content-Security-Policy': previewCsp() } },
+    // fonts stay separate files (Vite inlines small files as data: URLs): the CSP has font-src 'self', no data:
+    build: { chunkSizeWarningLimit: 4000, assetsInlineLimit: (file: string) => (/\.woff2?$/.test(file) ? false : undefined) },
   }
 })

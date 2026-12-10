@@ -431,7 +431,32 @@ npm run preview    # serve the build at http://127.0.0.1:4174/
 
 The build is a static folder. Any web server can serve it (`base` is `./`).
 The browser must reach `alasky.cds.unistra.fr` (or a CDS mirror) for the sky
-images, and the browser must support WebGL2.
+images, and the browser must support WebGL2. The fonts (Inter, Space Grotesk,
+JetBrains Mono; SIL Open Font License, `@fontsource`) are in the build, so the
+app calls no font service.
+
+### Content-Security-Policy
+
+`skymap/app/csp.txt` holds the policy of the public site, on one line. The
+CloudFront security headers policy uses the same value (stack parameter
+`SiteContentSecurityPolicy`). `npm run preview` sends it too, plus the two
+loopback origins of the live tiles, so a change that breaks the policy shows
+as a console violation before a release.
+
+| Source | Why |
+|---|---|
+| `script-src 'wasm-unsafe-eval'` | Aladin compiles its WebAssembly. No `unsafe-eval`, no `unsafe-inline` for scripts. |
+| `connect-src data:` | Aladin loads its `.wasm` from a `data:` URL. |
+| `worker-src blob:` | Aladin starts a worker from a blob. |
+| `img-src data:` | The favicon is a `data:` SVG. |
+| `style-src 'unsafe-inline'` | React style attributes and Aladin's own styles. |
+| `alasky.cds.unistra.fr`, `alaskybis.cds.unistra.fr`, `alasky.unistra.fr` | The CDS sky surveys and Aladin's mirrors for them. |
+
+Font files stay separate files in the build (`assetsInlineLimit`), because
+`font-src` allows only `'self'`. When the app gets a new external host, add it
+to `csp.txt` and send the new value to the stack parameter. The login phase
+will add the Cognito domain, the API origin and the S3 domain for presigned
+downloads to `connect-src`.
 
 ## Release and deploy (GitHub Actions)
 
