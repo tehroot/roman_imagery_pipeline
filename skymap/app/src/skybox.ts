@@ -340,6 +340,32 @@ export interface RenderableIndex {
   error: string | null
 }
 
+/** Every filter of `filters` is known for the cell (on the C240 or in MAST): it renders, with the MAST download on. */
+export const cellHas = (c: Pick<RenderableCell, 'filters'>, filters: string[]) => filters.length > 0 && filters.every((f) => c.filters[f] != null)
+/** Every filter of `filters` is on the C240 for the cell: it renders now, without a download. */
+export const cellHasLocal = (c: Pick<RenderableCell, 'filters'>, filters: string[]) => filters.length > 0 && filters.every((f) => c.filters[f] === 'local')
+
+/** The short name of a Roman filter choice, as the filter lists show it. */
+export const choiceName = (c: { id: string; label: string }) => (c.id === 'rgb' ? 'F213 / F158 / F062' : c.label)
+
+/** A Roman filter choice and the number of skycells it renders: `known` with the MAST download, `local` without. */
+export interface ChoiceFit {
+  id: string
+  label: string
+  filters: string[]
+  known: number
+  local: number
+}
+
+/** The Roman filter choices for a set of skycells, with their counts; choices that fit no skycell are left out. */
+export function choiceFits(cells: Pick<RenderableCell, 'filters'>[]): ChoiceFit[] {
+  return FILTER_CHOICES.map((ch) => ({
+    ...ch,
+    known: cells.filter((c) => cellHas(c, ch.filters)).length,
+    local: cells.filter((c) => cellHasLocal(c, ch.filters)).length,
+  })).filter((x) => x.known > 0)
+}
+
 export async function renderable(filters: string[], signal?: AbortSignal): Promise<RenderableIndex> {
   try {
     const r = await fetch(`${SKYBOX_URL}/renderable?filters=${encodeURIComponent(filters.join(','))}`, { signal })

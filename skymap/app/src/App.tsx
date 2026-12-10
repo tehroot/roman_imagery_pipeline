@@ -400,7 +400,7 @@ export default function App() {
   const [region, setRegion] = useState<Region | null>(null)
   const [regionMsg, setRegionMsg] = useState<string | null>(null)
   const [split, setSplit] = useState<SplitMode>('skycell')
-  const planTiles = useMemo(() => (region ? batchLib.planTiles(region, split, renderFetch, renderTel) : []), [region, split, renderFetch, renderTel])
+  const planTiles = useMemo(() => (region ? batchLib.planTiles(region, split, renderFetch, renderFilters, renderTel) : []), [region, split, renderFetch, renderFilters, renderTel])
   const onRegion = useCallback((r: Region | null, why?: string) => {
     setRegionMode(false)
     setRegion(r)
@@ -446,7 +446,7 @@ export default function App() {
         pair: tels.length > 1 ? `${id}-${i}` : undefined,
       })),
     )
-    const progs = renderTel === 'jwst' ? [] : [...new Set(batchLib.usableCells(region, renderFetch).map((c) => c.program))].sort((a, b) => a - b)
+    const progs = renderTel === 'jwst' ? [] : [...new Set(batchLib.usableCells(region, renderFetch, renderFilters).map((c) => c.program))].sort((a, b) => a - b)
     const radius = Math.max(...region.corners.map(([a, d]) => sepDeg(region.center[0], region.center[1], a, d)))
     const label = `${progs.length ? `Roman ${progs.join(', ')}` : 'Region'} · ${planTiles.length} ${bySkycell ? 'skycells' : 'tiles'}${
       renderTel === 'both' ? ', Roman + JWST' : renderTel === 'jwst' ? ', JWST' : renderTel === 'mix' ? `, mixed ${mixFilters.join(' / ')}` : ''
@@ -478,7 +478,7 @@ export default function App() {
           setBatches((bs) => bs.map((b) => (b.id !== id ? b : { ...b, server: b.server.map((x) => (x.tel === tel ? { ...x, status: 'error', error: msg } : x)) })))
         })
     }
-  }, [region, planTiles, renderProfile, renderFetch, filtersFor, mixFilters, renderTel, split, closePlan, applyBatch])
+  }, [region, planTiles, renderProfile, renderFetch, renderFilters, filtersFor, mixFilters, renderTel, split, closePlan, applyBatch])
   const cancelBatch = useCallback(
     (id: string) => {
       // queued tiles become "cancelled" on the server; running tiles finish. The follow loop gets the new states.
@@ -829,6 +829,8 @@ export default function App() {
             setSplit={setSplit}
             fetchData={renderFetch}
             filters={renderFilters}
+            filterId={renderFilterId}
+            setFilterId={setRenderFilterId}
             jwstFilters={jwstFilters}
             mixFilters={mixFilters}
             tel={renderTel}
@@ -839,7 +841,7 @@ export default function App() {
           />
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
-        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} />}
+        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} />}
       </main>
     </div>
   )
@@ -930,7 +932,7 @@ const RenderBar = memo(function RenderBar(p: {
           <select value={p.filterId} onChange={(e) => p.setFilterId(e.target.value)}>
             {skybox.FILTER_CHOICES.map((c) => (
               <option key={c.id} value={c.id}>
-                {c.id === 'rgb' ? 'F213 / F158 / F062' : c.label}
+                {skybox.choiceName(c)}
               </option>
             ))}
           </select>
@@ -997,6 +999,8 @@ function PlanCard(p: {
   setSplit: (s: SplitMode) => void
   fetchData: boolean
   filters: string[]
+  filterId: string
+  setFilterId: (s: string) => void
   jwstFilters: string[]
   mixFilters: string[]
   tel: batchLib.TelescopeSet
@@ -1009,9 +1013,19 @@ function PlanCard(p: {
   const [exFits, setExFits] = useState(false)
   const r = p.region
   const nTel = batchLib.telescopes(p.tel).length
-  const ready = r ? r.cells.filter((c) => c.ready).length : 0
-  const download = r ? r.cells.filter((c) => !c.ready && c.renderable).length : 0
+  // counted from each cell's filter list: the counts follow a new filter choice at once
+  const ready = r ? r.cells.filter((c) => skybox.cellHasLocal(c, p.filters)).length : 0
+  const download = r ? r.cells.filter((c) => !skybox.cellHasLocal(c, p.filters) && skybox.cellHas(c, p.filters)).length : 0
   const other = r ? r.cells.length - ready - download : 0
+  // the filter choices that render at least one skycell of the box: first those that render all of them
+  const nCells = r?.cells.length ?? 0
+  const fits = useMemo(() => (r ? skybox.choiceFits(r.cells) : []), [r])
+  const avail = (x: skybox.ChoiceFit) => (p.fetchData ? x.known : x.local)
+  const fitAll = fits.filter((x) => avail(x) === nCells)
+  const fitSome = fits.filter((x) => avail(x) < nCells).sort((a, b) => avail(b) - avail(a) || b.known - a.known)
+  const curFits = fits.some((x) => x.id === p.filterId)
+  const fitText = (x: skybox.ChoiceFit) =>
+    `${skybox.choiceName(x)} · ${avail(x)} of ${nCells}${!p.fetchData && x.known > x.local ? `, ${x.known} with MAST download` : ''}`
   const n = p.tiles.length
   const jobs = n * nTel
   const tooMany = jobs > batchLib.BATCH_MAX
@@ -1044,6 +1058,32 @@ function PlanCard(p: {
               'No Roman skycell has its centre in the box.'
             )}
           </p>
+          )}
+          {(p.tel === 'roman' || p.tel === 'both') && nCells > 0 && (
+            <label className="plan-split" title="Only the filter choices with data in this box. The number is the skycells that each choice renders.">
+              Roman filters
+              <select value={p.filterId} onChange={(e) => p.setFilterId(e.target.value)}>
+                {!curFits && <option value={p.filterId}>{skybox.choiceName(skybox.FILTER_CHOICES.find((c) => c.id === p.filterId) ?? skybox.FILTER_CHOICES[0])} · no skycell</option>}
+                {fitAll.length > 0 && (
+                  <optgroup label={`All ${nCells} skycells`}>
+                    {fitAll.map((x) => (
+                      <option key={x.id} value={x.id}>
+                        {fitText(x)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {fitSome.length > 0 && (
+                  <optgroup label="Some skycells">
+                    {fitSome.map((x) => (
+                      <option key={x.id} value={x.id}>
+                        {fitText(x)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </label>
           )}
           <label className="plan-split">
             Split
@@ -2274,7 +2314,7 @@ function LayerControls(p: {
 
 // ------------------------------------------------------------------ Selection
 
-function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[] }) {
+function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean }) {
   // the catalogued objects of a selected skycell
   const [cellObjects, setCellObjects] = useState<cat.CatObject[] | null>(null)
   const cellName = sel.kind === 'skycell' ? sel.item.skycell : null
@@ -2339,7 +2379,15 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
       ...Object.keys(c.filters)
         .sort()
         .map((f): [string, string] => [f, `${where[c.filters[f]] ?? c.filters[f]}${c.exptime?.[f] ? `, ${Math.round(c.exptime[f])} s` : ''}`]),
-      ['Render', c.ready ? `ready with ${filters.join(', ')}` : c.renderable ? `${filters.join(', ')} after a download` : `not with ${filters.join(', ')}`],
+      // from the cell's filter list, not its ready flags: those follow the filter choice only after the list reloads
+      [
+        'Render',
+        skybox.cellHasLocal(c, filters)
+          ? `ready with ${filters.join(', ')}`
+          : skybox.cellHas(c, filters)
+            ? `${filters.join(', ')} after a download${fetchData ? '' : ': turn on MAST download'}`
+            : `not with ${filters.join(', ')}; works with ${skybox.choiceFits([c]).map(skybox.choiceName).join(', ')}`,
+      ],
       [
         'Objects',
         cellObjects == null
@@ -2448,11 +2496,23 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
             Render this object
           </button>
         )}
-        {sel.kind === 'skycell' && sel.item.renderable && (
+        {sel.kind === 'skycell' && skybox.cellHas(sel.item, filters) && (
           <button className="action" onClick={() => renderCell(sel.item)}>
             Render this skycell
           </button>
         )}
+        {sel.kind === 'skycell' &&
+          !skybox.cellHas(sel.item, filters) &&
+          skybox
+            .choiceFits([sel.item])
+            // on the C240 first, then the deepest exposure
+            .sort((a, b) => b.local - a.local || (sel.item.exptime?.[b.filters[0]] ?? 0) - (sel.item.exptime?.[a.filters[0]] ?? 0))
+            .slice(0, 3)
+            .map((x) => (
+            <button key={x.id} className="action" onClick={() => setFilterId(x.id)}>
+              Use {skybox.choiceName(x)}
+            </button>
+          ))}
         {link && (
           <a className="action" href={link} target="_blank" rel="noreferrer">
             HiPS properties

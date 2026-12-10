@@ -2,7 +2,7 @@
 // skycell, or a grid) and sends them as one POST /batch per telescope. The server owns the queue (2 tiles in
 // parallel, a per-file download lock, a download budget per batch).
 
-import type { RenderableCell } from './skybox'
+import { cellHas, cellHasLocal, type RenderableCell } from './skybox'
 
 /** One render box: centre in degrees, sides in arcmin. */
 export interface Box {
@@ -73,17 +73,21 @@ function unproject(ra0: number, dec0: number, xi: number, eta: number): [number,
   return [(((ra / d2r) % 360) + 360) % 360, dec / d2r]
 }
 
-/** The cells a batch renders: all cells with every filter known, or only the ready cells without MAST downloads. */
-export const usableCells = (r: Region, fetch: boolean) => r.cells.filter((c) => (fetch ? c.renderable : c.ready))
+/**
+ * The cells a batch renders for `filters`: all cells with every filter known, or without MAST downloads only the cells
+ * with every filter on the C240. Read from each cell's filter list, so a change of the filter choice applies at once.
+ */
+export const usableCells = (r: Region, fetch: boolean, filters: string[]) =>
+  r.cells.filter((c) => (fetch ? cellHas(c, filters) : cellHasLocal(c, filters)))
 
 /**
  * Tiles for a region. Skycell mode: one tile per usable skycell. Grid mode: square tiles of `side` arcmin on the
  * tangent plane at the region centre, over the extent of the usable skycells; only tiles that touch one are kept.
  */
-export function planTiles(r: Region, mode: SplitMode, fetch: boolean, tel: TelescopeSet = 'roman'): Box[] {
+export function planTiles(r: Region, mode: SplitMode, fetch: boolean, filters: string[], tel: TelescopeSet = 'roman'): Box[] {
   const [ra0, dec0] = r.center
   if (tel === 'jwst') return gridOverBox(r, mode === 'skycell' ? 10 : { grid10: 10, grid20: 20, grid30: 30 }[mode])
-  const cells = usableCells(r, fetch)
+  const cells = usableCells(r, fetch, filters)
   if (mode === 'skycell') return cells.map(cellBox)
   const side = { grid10: 10, grid20: 20, grid30: 30 }[mode]
   const pts = cells.map((c) => project(ra0, dec0, c.ra, c.dec)).filter((p): p is [number, number] => !!p)

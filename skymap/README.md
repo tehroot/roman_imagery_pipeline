@@ -218,6 +218,16 @@ as dotted white boxes.
   30′ tile is capped at 8,192 px a side (0.22″/px).
 - Usable skycells: with MAST download on, all skycells with every chosen
   filter known; with it off, only the ready skycells.
+- Roman filters (on the plan card): only the filter choices with data in the
+  box. Each shows the number of skycells it renders ("F146 only · 153 of
+  186"). The group "All N skycells" holds the choices that render every
+  skycell; "Some skycells" holds the rest, most first. Mixed fields often
+  have no choice that fits all skycells (2026-12-09, a 0.6° LMC box: 186
+  skycells, best F146 with 153). The choice is the same as the one in the
+  render bar.
+- Skycell panel: a skycell without the chosen filters shows the choices that
+  work ("works with F146 only") and up to 3 "Use …" buttons (filters on the
+  C240 first, then the deepest exposure). A button sets the filter choice.
 - Limit: 400 renders per batch (the limit of the planned `POST /batch`). With
   Roman + JWST, each tile is 2 renders.
 - JWST only: the Roman skycells do not apply, so the tiles are a grid over the
