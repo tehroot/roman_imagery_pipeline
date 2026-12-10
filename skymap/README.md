@@ -88,7 +88,7 @@ product also has an outline (pale yellow) and, at wide fields, a marker.
 Data flow:
 
 ```
-gpu_mosaic (C240 + big-dumb)  ->  products/mosaics/<prog>/dzi/<name>.json   (sidecar: wcs block)
+gpu_mosaic (C240 + GPU host) ->  products/mosaics/<prog>/dzi/<name>.json   (sidecar: wcs block)
                                                          <name>_valid.png    (coverage mask, display order)
                                                          <name>_files/       (Deep Zoom tiles)
 python -m roman_pipeline.hips mosaic <sidecar>  ->  products/hips/<name>/   (HiPS: properties, Norder*/, Moc.fits, Moc.json, hips.json)
@@ -330,7 +330,7 @@ as dotted white boxes.
 
 The pipeline has a render API on the C240 (`src/roman_pipeline/server.py`,
 port 8770, owned by the pipeline session; the dev server reaches it at `SKYBOX_API_PROXY`). It renders an RA/Dec
-box from the Roman L3 coadds on demand; the GPU part runs on big-dumb. The app
+box from the Roman L3 coadds on demand; the GPU part runs on a separate GPU host. The app
 (`src/skybox.ts`, "Render view" in the map's render bar):
 
 - The box is the current view (at most 60′ per side), one output pixel per
@@ -342,6 +342,19 @@ box from the Roman L3 coadds on demand; the GPU part runs on big-dumb. The app
 - While the job runs, a dashed green box marks it on the map, and the panel
   shows the stage. When it ends, the PNG shows as an image layer. The panel
   links the PNG and its JSON (request, profile, WCS: the provenance).
+- Progress (local API since 2026-12-10, commit 14e6fad). A queued job shows
+  its place in the queue. During a MAST download or a partial read, the row
+  shows a bar and "3 of 12 coadds · 1.4 GB of 4.2 GB · 38 MB/s · about 1 min
+  left", and a warning when the transfer stays below 1 MB/s for 30 s. A batch
+  shows the same line for its whole download, and an export shows a bar for its
+  blocks. While a job runs, the Renders view lists the MAST transfers of the
+  whole server (`GET /downloads`, every 2 s), so that a job that waits for the
+  transfer of another job shows why.
+  - The long polls send `since=<seq>`: the API answers when the job changes, at
+    most once a second, not only at the end. An API without these fields still
+    works: the row then shows the API's detail text.
+  - The time left is known only for whole-file downloads (the manifest has the
+    file sizes). A partial read shows the bytes read and the rate.
 - Measured 2026-12-09: a 4.4′ × 3.8′ box on NGC 1316 at 0.24″/px in 2.3 s; a box
   with no Roman data ends in about 2 s with the API's reason.
 - The PNG overlay uses the API WCS as delivered: Aladin takes PNG row 0 as the

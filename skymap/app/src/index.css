@@ -233,6 +233,7 @@ a.action { text-decoration: none; }
 .batch { display: flex; flex-direction: column; gap: 4px; padding: 8px; border-radius: 6px; background: #101a2c; }
 .progress { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
 .progress i { display: block; height: 100%; background: #7dffb0; }
+.progress.thin { height: 3px; margin: 3px 0 1px; }
 .batch-tiles { max-height: 260px; overflow-y: auto; font-size: 12px; gap: 2px; }
 
 /* public JWST images in the view: a list above the render bar */
@@ -285,3 +286,4 @@ a.action { text-decoration: none; }
 .legend span i + i { margin-left: -4px; }
 .depth-visits { max-height: 220px; overflow-y: auto; }
 .depth-visits .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: baseline; }
+.server-dl { display: flex; flex-direction: column; gap: 1px; margin: 0 0 8px; }

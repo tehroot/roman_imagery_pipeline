@@ -1,5 +1,5 @@
 // Client for the skybox render API of the pipeline (src/roman_pipeline/server.py, on the C240).
-// The API renders an RA/Dec box from the Roman L3 coadds on demand (the GPU part runs on big-dumb) and
+// The API renders an RA/Dec box from the Roman L3 coadds on demand (the GPU part runs on a separate GPU host) and
 // returns an RGBA PNG (alpha 0 where Roman has no data) plus its TAN WCS.
 //
 // Endpoints used: GET /health, GET /profiles, GET /skybox (starts a job), GET /jobs/{id}?wait=<s> (long poll),
@@ -90,11 +90,37 @@ export interface SkyboxRequest {
 
 export type JobStage = 'queued' | 'running' | 'select' | 'mast_search' | 'mast_register' | 'download' | 'bin' | 'gpu' | 'done' | 'empty' | 'error' | string
 
+/**
+ * Progress of the step that runs now (the local API since 2026-12-10, commit 14e6fad; every field is optional, so an
+ * API without it still works). bytes_total is known at the start of a download (the manifest has each file's size).
+ */
+export interface JobProgress {
+  step?: string
+  files_done?: number
+  files_total?: number
+  bytes_done?: number
+  bytes_total?: number
+  /** Moving average, bytes per second. */
+  rate_bps?: number
+  eta_s?: number | null
+  /** Files that another job downloads now: this job waits for them. */
+  shared_files?: number
+  /** The transfer has been slow (below about 1 MB/s) for some time. */
+  slow?: boolean
+  /** Increases on each change; the long poll sends it back as `since`. */
+  seq?: number
+}
+
 export interface JobView {
   job: string
   status: string
   stage: JobStage
   detail?: string
+  progress?: JobProgress | null
+  /** 1 = the next job to start. */
+  queue_position?: number | null
+  /** Increases on each change of stage, detail or progress (when the API has it at the top level). */
+  seq?: number
   elapsed_s?: number
   png_url?: string
   error?: string
@@ -189,10 +215,14 @@ export async function start(q: SkyboxRequest, signal?: AbortSignal): Promise<Job
 
 /** Long-poll a job until it ends (done, empty, error). onUpdate gets every intermediate view. */
 export async function follow(job: string, onUpdate: (v: JobView) => void, signal?: AbortSignal): Promise<JobView> {
+  // `since`: an API with progress answers as soon as the stage, detail or progress changes (at most once a
+  // second); an older API ignores it and answers at the end or at the timeout
+  let since = 0
   for (;;) {
-    const r = await fetch(`${SKYBOX_URL}/jobs/${encodeURIComponent(job)}?wait=20`, { signal })
+    const r = await fetch(`${SKYBOX_URL}/jobs/${encodeURIComponent(job)}?wait=20&since=${since}`, { signal })
     if (!r.ok) throw new Error(`/jobs/${job}: HTTP ${r.status}`)
     const v = (await r.json()) as JobView
+    since = v.seq ?? v.progress?.seq ?? since
     onUpdate(v)
     if (['done', 'empty', 'error'].includes(v.status)) return v
   }
@@ -257,6 +287,8 @@ export interface RenderJob {
   status: string
   stage: JobStage
   detail?: string
+  progress?: JobProgress | null
+  queuePosition?: number | null
   elapsedS?: number
   error?: string
   result?: JobView['result']
@@ -328,11 +360,36 @@ export const STAGE_TEXT: Record<string, string> = {
   mast_search: 'searching MAST',
   mast_register: 'registering MAST files',
   download: 'downloading coadds from MAST',
-  bin: 'loading and binning skycells (C240)',
-  gpu: 'resampling and stretching (big-dumb GPU)',
+  partial: 'reading the rows of the box from MAST coadds',
+  bin: 'loading and binning skycells',
+  gpu: 'resampling and stretching (GPU)',
   done: 'done',
   empty: 'no Roman data in this box',
   error: 'failed',
+}
+
+const fmtSecs = (s: number) => (s < 90 ? `${Math.max(1, Math.round(s))} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`)
+
+/** The fraction done (0..1) of a progress, by bytes when known, else by files; null when neither is known. */
+export function progressFraction(p: JobProgress | null | undefined): number | null {
+  if (!p) return null
+  if (p.bytes_total) return Math.min(1, (p.bytes_done ?? 0) / p.bytes_total)
+  if (p.files_total) return Math.min(1, (p.files_done ?? 0) / p.files_total)
+  return null
+}
+
+/** One line for a progress: "3 of 12 coadds · 1.4 of 4.2 GB · 38 MB/s · about 1 min left". Only the known parts show. */
+const STEP_UNIT: Record<string, string> = { download: 'coadds', partial: 'skycells', bin: 'skycells', blocks: 'blocks' }
+
+export function progressText(p: JobProgress | null | undefined, unit = STEP_UNIT[p?.step ?? ''] ?? 'files'): string {
+  if (!p) return ''
+  const parts: string[] = []
+  if (p.files_total) parts.push(`${p.files_done ?? 0} of ${p.files_total} ${unit}`)
+  if (p.bytes_total) parts.push(`${fmtBytes(p.bytes_done ?? 0)} of ${fmtBytes(p.bytes_total)}`)
+  if (p.rate_bps) parts.push(`${fmtBytes(p.rate_bps)}/s`)
+  if (p.eta_s != null && p.eta_s > 0) parts.push(`about ${fmtSecs(p.eta_s)} left`)
+  if (p.shared_files) parts.push(`${p.shared_files} shared with another job`)
+  return parts.join(' · ')
 }
 
 /** Filter choices for a render: the colour set (red, green, blue = longest to shortest) or one filter (gray). */
@@ -620,6 +677,8 @@ export interface BatchJob {
   /** Files this tile downloaded from MAST. */
   downloaded: number
   error: string | null
+  progress?: JobProgress | null
+  queue_position?: number | null
 }
 
 export interface BatchView {
@@ -633,6 +692,11 @@ export interface BatchView {
   budget_gb: number
   /** The download budget is used up: the remaining tiles render with fetch=false. */
   budget_reached: boolean
+  /** The MAST download of the whole batch (optional). */
+  download?: JobProgress | null
+  /** 1 = the next batch to start, while it waits. */
+  queue_position?: number | null
+  seq?: number
   elapsed_s: number
   jobs?: BatchJob[]
   error?: string
@@ -660,12 +724,36 @@ export const cancelBatch = (id: string) => send<BatchView>('DELETE', `/batch/${e
 
 /** Long-poll a batch until it ends; onUpdate gets each view (with the jobs list). */
 export async function followBatch(id: string, onUpdate: (v: BatchView) => void, signal?: AbortSignal): Promise<BatchView> {
+  // `since`: see follow(); an API without it answers at the end or at the timeout
+  let since = 0
   for (;;) {
-    const v = await getJson<BatchView>(`/batch/${encodeURIComponent(id)}?wait=60`, signal)
+    const v = await getJson<BatchView>(`/batch/${encodeURIComponent(id)}?wait=60&since=${since}`, signal)
+    since = v.seq ?? since
     onUpdate(v)
     if (BATCH_ENDED.has(v.status)) return v
   }
 }
+
+/** One active MAST transfer on the server (GET /downloads): a whole file, or the range reads of a partial render. */
+export interface ServerDownload {
+  filename: string
+  kind: 'file' | 'partial' | string
+  bytes_done: number
+  bytes_total: number | null
+  rate_bps: number
+  /** The jobs that wait for this transfer. */
+  jobs: string[]
+}
+
+/** The active MAST transfers of the server; an empty list when the API does not have the endpoint. */
+export const serverDownloads = (signal?: AbortSignal) =>
+  getJson<{ downloads: ServerDownload[] }>('/downloads', signal).then(
+    (v) => v.downloads ?? [],
+    (e) => {
+      if (e instanceof DOMException && e.name === 'AbortError') throw e
+      return [] as ServerDownload[]
+    },
+  )
 
 export interface ExportFile {
   bytes: number
@@ -680,6 +768,9 @@ export interface ExportView {
   stage?: string
   /** For example "12/64 blocks, 80 s, about 340 s left". */
   detail?: string | null
+  /** Blocks done and total (step "blocks"; optional). */
+  progress?: JobProgress | null
+  seq?: number
   size_px?: [number, number]
   files?: Record<string, ExportFile>
   meta_url?: string
@@ -719,8 +810,10 @@ export const startExport = (q: ExportRequest) =>
 export const cancelExport = (id: string) => send<ExportView>('DELETE', `/export/${encodeURIComponent(id)}`)
 
 export async function followExport(id: string, onUpdate: (v: ExportView) => void, signal?: AbortSignal): Promise<ExportView> {
+  let since = 0
   for (;;) {
-    const v = await getJson<ExportView>(`/export/${encodeURIComponent(id)}?wait=60`, signal)
+    const v = await getJson<ExportView>(`/export/${encodeURIComponent(id)}?wait=60&since=${since}`, signal)
+    since = v.seq ?? since
     onUpdate(v)
     if (['done', 'error', 'cancelled'].includes(v.status)) return v
   }

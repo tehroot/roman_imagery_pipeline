@@ -173,7 +173,7 @@ export interface BatchInfo {
   dec: number
   fov: number
   /** The server batch per telescope (POST /batch): a Roman + JWST pair is two server batches with the same tiles. */
-  server: { tel: skybox.Telescope; id: string | null; status?: string; error?: string; downloadGb?: number; budgetReached?: boolean }[]
+  server: { tel: skybox.Telescope; id: string | null; status?: string; error?: string; downloadGb?: number; budgetReached?: boolean; download?: skybox.JobProgress | null; queuePosition?: number | null }[]
 }
 
 /** One stitched export of this session (POST /export). */
@@ -303,11 +303,11 @@ export default function App() {
       patchRender(id, (r) => ({ ...r, status: 'queued', stage: 'queued', started: Date.now() }))
       try {
         const j = await skybox.start(req)
-        patchRender(id, (r) => ({ ...r, job: j.job, status: j.status, stage: j.stage }))
+        patchRender(id, (r) => ({ ...r, job: j.job, status: j.status, stage: j.stage, queuePosition: j.queue_position ?? null }))
         let downloaded = false
         const end = await skybox.follow(j.job, (u) => {
           if (u.stage === 'download') downloaded = true
-          patchRender(id, (r) => ({ ...r, status: u.status, stage: u.stage, detail: u.detail, elapsedS: u.elapsed_s }))
+          patchRender(id, (r) => ({ ...r, status: u.status, stage: u.stage, detail: u.detail, progress: u.progress ?? null, queuePosition: u.queue_position ?? null, elapsedS: u.elapsed_s }))
         })
         downloaded ||= (end.result?.fetch?.download?.done ?? 0) > 0
         patchRender(id, (r) => ({
@@ -315,6 +315,8 @@ export default function App() {
           status: end.status,
           stage: end.stage,
           detail: end.detail,
+          progress: null,
+          queuePosition: null,
           elapsedS: end.elapsed_s,
           result: end.result,
           downloaded,
@@ -382,6 +384,8 @@ export default function App() {
             status: j.status,
             stage: j.stage,
             detail: j.detail ?? undefined,
+            progress: j.progress ?? null,
+            queuePosition: j.queue_position ?? null,
             pngUrl: j.png_url ?? undefined,
             key: j.key ?? undefined,
             downloaded: j.downloaded > 0,
@@ -394,7 +398,7 @@ export default function App() {
         bs.map((b) =>
           b.id !== local
             ? b
-            : { ...b, server: b.server.map((x) => (x.tel === tel ? { ...x, id: v.id, status: v.status, downloadGb: v.download_gb, budgetReached: v.budget_reached } : x)) },
+            : { ...b, server: b.server.map((x) => (x.tel === tel ? { ...x, id: v.id, status: v.status, downloadGb: v.download_gb, budgetReached: v.budget_reached, download: skybox.BATCH_ENDED.has(v.status) ? null : (v.download ?? null), queuePosition: v.queue_position ?? null } : x)) },
         ),
       )
     },
@@ -1540,6 +1544,80 @@ const DataPanel = memo(function DataPanel(p: {
 
 /** Saves finished renders as a zip (PNG, JSON and a manifest); shows the progress and a cancel button while it runs. */
 /** A zip of this browser's finished renders (`renders`), or of a list that loads after the click (`source`). */
+/** Downloads shown in the Renders view: the newest transfers first, at most this many. */
+const SERVER_DL_MAX = 5
+
+/** The MAST transfers on the server (GET /downloads), polled every 2 s while a job of this browser runs. */
+function ServerDownloads({ active }: { active: boolean }) {
+  const [list, setList] = useState<skybox.ServerDownload[]>([])
+  useEffect(() => {
+    if (!active) return
+    const ac = new AbortController()
+    let t = 0
+    const tick = () =>
+      skybox.serverDownloads(ac.signal).then(
+        (d) => {
+          setList(d)
+          t = window.setTimeout(tick, 2000)
+        },
+        () => {},
+      )
+    tick()
+    return () => {
+      ac.abort()
+      window.clearTimeout(t)
+      setList([])
+    }
+  }, [active])
+  if (!list.length) return null
+  const done = list.reduce((a, d) => a + d.bytes_done, 0)
+  const rate = list.reduce((a, d) => a + (d.rate_bps || 0), 0)
+  return (
+    <div className="server-dl">
+      <span className="row-meta">
+        MAST transfers on the server: {list.length} · {skybox.fmtBytes(done)} so far{rate ? ` · ${skybox.fmtBytes(rate)}/s` : ''}
+      </span>
+      {list.slice(0, SERVER_DL_MAX).map((d) => (
+        <span key={d.filename} className="row-meta" title={d.filename}>
+          {d.filename.replace(/_coadd\.asdf$/, '')} · {d.kind === 'partial' ? 'partial read' : 'whole file'} · {skybox.fmtBytes(d.bytes_done)}
+          {d.bytes_total ? ` of ${skybox.fmtBytes(d.bytes_total)}` : ''}
+          {d.jobs.length > 1 ? ` · ${d.jobs.length} jobs wait for it` : ''}
+        </span>
+      ))}
+      {list.length > SERVER_DL_MAX && <span className="row-meta">and {list.length - SERVER_DL_MAX} more</span>}
+    </div>
+  )
+}
+
+/** A progress bar (when the fraction is known) and its line of text. */
+function ProgressLine({ p, label, barOnly = false }: { p: skybox.JobProgress; label?: string; barOnly?: boolean }) {
+  const f = skybox.progressFraction(p)
+  const text = barOnly ? '' : skybox.progressText(p)
+  return (
+    <>
+      {f != null && (
+        <div className="progress thin" role="progressbar" aria-label={label ?? 'Progress'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(f * 100)}>
+          <i style={{ width: `${(100 * f).toFixed(1)}%` }} />
+        </div>
+      )}
+      {text && (
+        <span className={`row-meta ${p.slow ? 'warn' : ''}`}>
+          {label ? `${label}: ` : ''}
+          {text}
+          {p.slow ? ' · slow transfer from MAST' : ''}
+        </span>
+      )}
+    </>
+  )
+}
+
+/** The state of a job that has not ended: its queue place, its progress, or the API's detail text. */
+function JobState({ r }: { r: RenderJob }) {
+  if (r.stage === 'queued' && r.queuePosition) return <span className="row-meta">Number {r.queuePosition} in the queue</span>
+  if (r.progress && (r.progress.files_total || r.progress.bytes_total)) return <ProgressLine p={r.progress} />
+  return r.detail ? <span className="row-meta">{r.detail}</span> : null
+}
+
 function ZipButton({ label, renders, source, text }: { label: string; renders?: RenderJob[]; source?: () => Promise<zipdl.ZipItem[]>; text: string }) {
   const [st, setSt] = useState<{ ac?: AbortController; p?: zipdl.ZipProgress; err?: string; done?: string } | null>(null)
   const n = renders ? zipdl.zipRenders(renders).length : 1
@@ -1810,6 +1888,7 @@ const RenderPanel = memo(function RenderPanel(p: {
     <section className="block">
       <h2>Renders</h2>
       {p.api && !p.api.ok && <p className="warn">{p.api.detail}</p>}
+      <ServerDownloads active={p.renders.some((r) => !skybox.isEnded(r.status) && r.status !== 'planned')} />
       {zipdl.zipRenders(p.renders).length > 1 && (
         <div className="render-actions">
           <ZipButton label="renders" renders={p.renders} text={`Download all as zip (${zipdl.zipRenders(p.renders).length})`} />
@@ -1867,6 +1946,7 @@ const RenderPanel = memo(function RenderPanel(p: {
                     {r.result?.cached ? ' · from cache' : ''}
                     {r.result?.programs?.length ? ` · programs ${r.result.programs.join(', ')}` : ''}
                   </span>
+                  {!ended && <JobState r={r} />}
                   {r.error && <span className="row-meta warn">{r.error}</span>}
                   <span className="render-actions">
                     {r.pair && skybox.telescopeOf(r.req) === 'roman' && pairsDone.has(r.pair) && (
@@ -1986,6 +2066,18 @@ function BatchRow({ b, tiles, setRenders, cancel, remove, stitch, goto, pairsDon
         <i style={{ width: `${(100 * ended) / Math.max(1, tiles.length)}%` }} />
       </div>
       <span className="row-meta">{parts.join(', ')}</span>
+      {b.server
+        .filter((x) => x.queuePosition && x.status === 'queued')
+        .map((x) => (
+          <span key={`q-${x.tel}`} className="row-meta">
+            {b.server.length > 1 ? `${skybox.TELESCOPE_TEXT[x.tel]}: ` : ''}Number {x.queuePosition} in the queue
+          </span>
+        ))}
+      {b.server
+        .filter((x) => x.download && (x.download.files_total || x.download.bytes_total))
+        .map((x) => (
+          <ProgressLine key={x.tel} p={x.download!} label={`${b.server.length > 1 ? `${skybox.TELESCOPE_TEXT[x.tel]} ` : ''}MAST download`} />
+        ))}
       {budget && <span className="row-meta warn">The download budget is used up ({budget.downloadGb?.toFixed(1)} GB): the remaining tiles render from local data only.</span>}
       {serverErr.map((x) => (
         <span key={x.tel} className="row-meta warn">
@@ -2038,6 +2130,8 @@ function BatchRow({ b, tiles, setRenders, cancel, remove, stitch, goto, pairsDon
               {t.pair && <span className="row-meta">{skybox.TELESCOPE_TEXT[skybox.telescopeOf(t.req)]} </span>}
               <span className={`row-meta ${t.status === 'error' ? 'warn' : ''}`}>
                 {skybox.isEnded(t.status) ? (skybox.STAGE_TEXT[t.status] ?? t.status) : (skybox.STAGE_TEXT[t.stage] ?? t.stage)}
+                {!skybox.isEnded(t.status) && t.progress ? ` · ${skybox.progressText(t.progress)}` : ''}
+                {!skybox.isEnded(t.status) && t.stage === 'queued' && t.queuePosition ? ` · number ${t.queuePosition} in the queue` : ''}
                 {t.error ? `: ${t.error}` : ''}
               </span>{' '}
               {t.pngUrl && (
@@ -2080,6 +2174,8 @@ function ExportRow({ e, show, cancel, remove }: { e: ExportInfo; show: (id: stri
         {v.elapsed_s ? ` · ${Math.round(v.elapsed_s)} s` : ''}
         {!ended && v.detail ? ` · ${v.detail}` : ''}
       </span>
+      {/* the detail text already gives the blocks and the time left */}
+      {!ended && v.progress && <ProgressLine p={v.progress} label="Export" barOnly />}
       {(e.error || v.error) && <span className="row-meta warn">{e.error ?? v.error}</span>}
       <span className="render-actions">
         {files.map(([name, f]) => (
@@ -2930,7 +3026,7 @@ const Sources = memo(function Sources({ data }: { data: SkyData }) {
           use the detail image you select.
         </li>
         <li>
-          Pipeline imagery: HiPS tile sets that src/roman_pipeline/hips.py makes from the local mosaics (STScI L3 coadds, stretched on the big-dumb
+          Pipeline imagery: HiPS tile sets that src/roman_pipeline/hips.py makes from the local mosaics (STScI L3 coadds, stretched on the
           GPUs). {data.imagery.products.length} products in the index.
         </li>
         <li>
