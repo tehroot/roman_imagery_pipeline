@@ -3,6 +3,7 @@ import SkyView, { CELL_LINE_FOV, CLEAN_FOV, COLORS, DENSE_FOV, productUrl, sepDe
 import * as cat from './objects'
 import * as skybox from './skybox'
 import * as batchLib from './batch'
+import * as zipdl from './zipdl'
 import type { Box, Region, SplitMode } from './batch'
 import type { RenderJob } from './skybox'
 import { fmtAge, fmtDuration, fmtRaDec, fmtUtc, loadSkyData } from './data'
@@ -1530,6 +1531,47 @@ const DataPanel = memo(function DataPanel(p: {
 
 // ------------------------------------------------------------------ Skybox renders
 
+/** Saves finished renders as a zip (PNG, JSON and a manifest); shows the progress and a cancel button while it runs. */
+function ZipButton({ label, renders, text }: { label: string; renders: RenderJob[]; text: string }) {
+  const [st, setSt] = useState<{ ac?: AbortController; p?: zipdl.ZipProgress; err?: string; done?: string } | null>(null)
+  const n = zipdl.zipRenders(renders).length
+  if (!n && !st) return null
+  const go = () => {
+    const ac = new AbortController()
+    setSt({ ac })
+    // straight from the click: the file picker needs it
+    zipdl.saveRendersZip(label, renders, (p) => setSt({ ac, p }), ac.signal).then(
+      (k) => setSt({ done: `${k} ${k === 1 ? 'render' : 'renders'} saved` }),
+      (e) => setSt(e instanceof DOMException && e.name === 'AbortError' ? null : { err: e instanceof Error ? e.message : String(e) }),
+    )
+  }
+  if (st?.ac) {
+    const p = st.p
+    return (
+      <>
+        <span className="row-meta">
+          {p ? `Zip: ${p.done} of ${p.total}, ${skybox.fmtBytes(p.bytes)}${p.part ? `, part ${p.part}` : ''}` : 'Zip: choose a file…'}
+        </span>
+        <button className="link-btn" onClick={() => st.ac!.abort()}>
+          Cancel
+        </button>
+      </>
+    )
+  }
+  const how = zipdl.canStreamToDisk()
+    ? 'One zip file with each PNG, its JSON (position and filters) and a manifest. You choose where to save it.'
+    : `Zip files of up to ${zipdl.PART_BYTES / 1e9} GB each, with each PNG, its JSON (position and filters) and a manifest.`
+  return (
+    <>
+      <button className="link-btn" onClick={go} title={how}>
+        {text}
+      </button>
+      {st?.done && <span className="row-meta">{st.done}</span>}
+      {st?.err && <span className="row-meta warn">Zip: {st.err}</span>}
+    </>
+  )
+}
+
 const RenderPanel = memo(function RenderPanel(p: {
   api: { ok: boolean; detail: string } | null
   renders: RenderJob[]
@@ -1565,6 +1607,11 @@ const RenderPanel = memo(function RenderPanel(p: {
     <section className="block">
       <h2>Renders</h2>
       {p.api && !p.api.ok && <p className="warn">{p.api.detail}</p>}
+      {zipdl.zipRenders(p.renders).length > 1 && (
+        <div className="render-actions">
+          <ZipButton label="renders" renders={p.renders} text={`Download all as zip (${zipdl.zipRenders(p.renders).length})`} />
+        </div>
+      )}
       {!p.renders.length && (
         <p className="fine">
           Use the bar at the bottom of the map: Render view renders the current view (below {skybox.MAX_BOX_ARCMIN / 60}°); Select region splits a box
@@ -1757,6 +1804,7 @@ function BatchRow({ b, tiles, setRenders, cancel, remove, stitch, goto, pairsDon
             File list
           </button>
         )}
+        <ZipButton label={b.label} renders={tiles} text="Download zip" />
         <button className="link-btn" onClick={() => setOpen(!open)} aria-expanded={open}>
           {open ? 'Hide tiles' : 'Tiles'}
         </button>

@@ -251,6 +251,15 @@ as dotted white boxes.
   same data at all scales.
 - "File list" saves a JSON file with each tile's box, status, PNG URL and
   provenance (JSON) URL.
+- "Download zip" (each batch) and "Download all as zip" (top of the Renders
+  tab, all finished renders of this page session) save the PNGs, the JSON of
+  each (WCS, filters, provenance) and a `manifest.json` (asked and rendered
+  box, filters, profile, key). `src/zipdl.ts` with `client-zip`: store only,
+  Zip64, 2 renders fetched ahead. Chrome and Edge stream the zip to a file the
+  user picks (`showSaveFilePicker`); other browsers get zips of up to 1 GB
+  each (`_part-001.zip` …), each with the manifest of its own renders. The
+  list empties on a page reload; the files stay on the server. Test hook:
+  `window.__zipPartBytes` sets a smaller part size.
 - The skycell list (4 MB) reloads 5 s after a tile that downloaded coadds
   (`jobs[].downloaded > 0`), not after each tile.
 - "Stitch" on a finished batch sends `POST /export {batch}`: one seamless

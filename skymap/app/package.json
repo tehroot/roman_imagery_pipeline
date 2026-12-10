@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "aladin-lite": "^3.9.5",
+    "client-zip": "^2.6.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
