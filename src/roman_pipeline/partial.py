@@ -45,18 +45,22 @@ def remote_cells(man, req, names: list[str] | None, have: dict[str, list]) -> di
         sql += " AND d.dec BETWEEN ? AND ?" + (" AND d.program=?" if req.program is not None else "")
         args = [req.dec - rad, req.dec + rad] + ([req.program] if req.program is not None else [])
         rows = man.db.execute(sql, args).fetchall()
-    covered = {(r["skycell"], f) for f, v in have.items() for r in v}
+    from .footprints import aliases
+
+    al = aliases(man)                      # two MAST names of one footprint count as one
+    covered = {(al.get(r["skycell"], r["skycell"]), f) for f, v in have.items() for r in v}
     best: dict[tuple, dict] = {}
     for r in rows:
         f = str(r["optical_element"]).upper()
-        if f not in req.filters or (r["skycell"], f) in covered:
+        sky = al.get(r["skycell"], r["skycell"])
+        if f not in req.filters or (sky, f) in covered:
             continue
         poly = parse_s_region(r["s_region"])
         if poly is None or not overlaps_box(poly, req):
             continue
-        k = (r["skycell"], f)
+        k = (sky, f)
         if k not in best or (r["exposure_time"] or 0) > (best[k]["exposure_time"] or 0):
-            best[k] = {**dict(r), "local_path": None, "remote": True}
+            best[k] = {**dict(r), "skycell": sky, "local_path": None, "remote": True}
     out: dict[str, list] = {f: [] for f in req.filters}
     for (_, f), r in best.items():
         out[f].append(r)

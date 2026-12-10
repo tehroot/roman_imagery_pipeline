@@ -158,6 +158,12 @@ def refresh(man: Manifest, programs: list[int] | None = None, scan: tuple[int, i
         except Exception as e:  # noqa: BLE001
             out["errors"][p] = str(e)[:200]
     out["inventory_rows"] = man.db.execute("SELECT count(*) FROM inventory").fetchone()[0]
+    try:  # skycell names that share one footprint (footprints.py)
+        from .footprints import build_aliases
+
+        out["skycell_aliases"] = build_aliases(man)
+    except Exception as e:  # noqa: BLE001 - the inventory must not fail on this
+        out["skycell_aliases_error"] = str(e)[:200]
     if out["fetched"]:  # new skycells: link the catalogued objects again (seconds)
         from .objects import associate
 

@@ -26,7 +26,10 @@ class SlowDb:
 
 @pytest.fixture
 def man(monkeypatch):
+    from roman_pipeline import footprints
+
     monkeypatch.setattr(tiles, "_CELLS_CACHE", {"t": 0.0, "cells": None})
+    monkeypatch.setattr(footprints, "aliases", lambda man: {})      # no alias table in this fake db
     return type("M", (), {"db": SlowDb()})()
 
 

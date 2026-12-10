@@ -245,16 +245,21 @@ def local_cells(man: Manifest, req: BoxRequest) -> dict[str, list]:
     rows = man.db.execute(
         "SELECT f.local_path, f.dataset, d.optical_element, d.skycell, d.s_region, d.program, d.ra, d.dec, "
         "d.exposure_time FROM files f JOIN datasets d ON d.name=f.dataset WHERE " + " AND ".join(w), p).fetchall()
-    # One dataset per (skycell, filter): several programs and visits cover the same
-    # skycell (the LMC calibration field has thousands). Keep the deepest one.
+    # One dataset per (footprint, filter): several programs and visits cover the same
+    # skycell (the LMC calibration field has thousands), and MAST lists some footprints under
+    # two names (footprints.py). Keep the deepest one; report the canonical name.
+    from .footprints import aliases
+
+    al = aliases(man)
     best: dict[tuple, dict] = {}
     for r in rows:
         poly = parse_s_region(r["s_region"])
         if poly is None or not overlaps_box(poly, req):
             continue
-        k = (r["skycell"], r["optical_element"].upper())
+        sky = al.get(r["skycell"], r["skycell"])
+        k = (sky, r["optical_element"].upper())
         if k not in best or (r["exposure_time"] or 0) > (best[k]["exposure_time"] or 0):
-            best[k] = dict(r)
+            best[k] = {**dict(r), "skycell": sky}
     out: dict[str, list] = {f: [] for f in req.filters}
     for (_, f), r in best.items():
         out[f].append(r)
@@ -287,10 +292,15 @@ def fetch_missing(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress, m
     t = t[keep]
     if len(t) == 0:
         return {"mast_datasets": 0}
-    # One dataset per (skycell, filter): the deepest (largest exposure_time).
+    # One dataset per (footprint, filter): the deepest (largest exposure_time); two MAST names of
+    # one footprint count as one (footprints.py).
+    from .footprints import aliases
+
+    al = aliases(man)
     best: dict[tuple, int] = {}
     for i, r in enumerate(t):
         sky = mast.dataset_row(r)["skycell"]
+        sky = al.get(sky, sky)
         k = (sky, str(r["optical_element"]).upper())
         et = float(r["exposure_time"]) if "exposure_time" in t.colnames and r["exposure_time"] else 0.0
         if k not in best or et > best[k][1]:

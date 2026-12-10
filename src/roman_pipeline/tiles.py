@@ -104,11 +104,15 @@ def _compute_local_cells(man: Manifest) -> list[dict]:
         "SELECT f.local_path, f.dataset, upper(d.optical_element) f, d.skycell, d.s_region, d.program, "
         "d.exposure_time FROM files f JOIN datasets d ON d.name=f.dataset "
         "WHERE f.suffix='coadd' AND f.status='done' AND d.category='skycell' AND d.skycell IS NOT NULL").fetchall()
+    from .footprints import aliases
+
+    al = aliases(man)                      # two MAST names of one footprint count as one
     best: dict[tuple, dict] = {}
     for r in rows:
-        k = (r["skycell"], r["f"])
+        sky = al.get(r["skycell"], r["skycell"])
+        k = (sky, r["f"])
         if k not in best or (r["exposure_time"] or 0) > (best[k]["exposure_time"] or 0):
-            best[k] = dict(r)
+            best[k] = {**dict(r), "skycell": sky}
     cells = []
     for r in best.values():
         poly = parse_s_region(r["s_region"])
