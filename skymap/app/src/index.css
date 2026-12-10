@@ -276,3 +276,8 @@ a.action { text-decoration: none; }
   .sky-hint { white-space: normal; text-align: center; border-radius: 10px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+.stored { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+.stored-filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.stored-filters input { background: var(--panel-2); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 6px; font: inherit; font-size: 13px; min-width: 0; width: 9em; }
+.stored-since { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.stored-since input { width: auto; }

@@ -308,6 +308,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       mark('start')
       const aladin = A.aladin(divRef.current, {
         survey: SURVEY_HIPS[WIDE_SURVEY].url, // a URL: no MocServer lookup (see SURVEY_HIPS)
+        // no usage record to CDS: Aladin sends the page URL (with the view position) and the referrer at start
+        log: false,
         fov: initial.fov,
         target: `${initial.ra} ${initial.dec}`,
         projection,

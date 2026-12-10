@@ -1532,16 +1532,19 @@ const DataPanel = memo(function DataPanel(p: {
 // ------------------------------------------------------------------ Skybox renders
 
 /** Saves finished renders as a zip (PNG, JSON and a manifest); shows the progress and a cancel button while it runs. */
-function ZipButton({ label, renders, text }: { label: string; renders: RenderJob[]; text: string }) {
+/** A zip of this browser's finished renders (`renders`), or of a list that loads after the click (`source`). */
+function ZipButton({ label, renders, source, text }: { label: string; renders?: RenderJob[]; source?: () => Promise<zipdl.ZipItem[]>; text: string }) {
   const [st, setSt] = useState<{ ac?: AbortController; p?: zipdl.ZipProgress; err?: string; done?: string } | null>(null)
-  const n = zipdl.zipRenders(renders).length
+  const n = renders ? zipdl.zipRenders(renders).length : 1
   if (!n && !st) return null
   const go = () => {
     const ac = new AbortController()
     setSt({ ac })
+    const onP = (q: zipdl.ZipProgress) => setSt({ ac, p: q })
     // straight from the click: the file picker needs it
-    zipdl.saveRendersZip(label, renders, (p) => setSt({ ac, p }), ac.signal).then(
-      (k) => setSt({ done: `${k} ${k === 1 ? 'render' : 'renders'} saved` }),
+    const run = source ? zipdl.saveZip(label, source, onP, ac.signal) : zipdl.saveRendersZip(label, renders ?? [], onP, ac.signal)
+    run.then(
+      (k) => setSt({ done: `${k} ${source ? (k === 1 ? 'item' : 'items') : k === 1 ? 'render' : 'renders'} saved` }),
       (e) => setSt(e instanceof DOMException && e.name === 'AbortError' ? null : { err: e instanceof Error ? e.message : String(e) }),
     )
   }
@@ -1550,7 +1553,7 @@ function ZipButton({ label, renders, text }: { label: string; renders: RenderJob
     return (
       <>
         <span className="row-meta">
-          {p ? `Zip: ${p.done} of ${p.total}, ${skybox.fmtBytes(p.bytes)}${p.part ? `, part ${p.part}` : ''}` : 'Zip: choose a file…'}
+          {!p ? 'Zip: choose a file…' : !p.total ? 'Zip: loading the list…' : `Zip: ${p.done} of ${p.total}, ${skybox.fmtBytes(p.bytes)}${p.part ? `, part ${p.part}` : ''}`}
         </span>
         <button className="link-btn" onClick={() => st.ac!.abort()}>
           Cancel
@@ -1558,9 +1561,10 @@ function ZipButton({ label, renders, text }: { label: string; renders: RenderJob
       </>
     )
   }
+  const what = source ? 'each file of each item' : 'each PNG, its JSON (position and filters)'
   const how = zipdl.canStreamToDisk()
-    ? 'One zip file with each PNG, its JSON (position and filters) and a manifest. You choose where to save it.'
-    : `Zip files of up to ${zipdl.PART_BYTES / 1e9} GB each, with each PNG, its JSON (position and filters) and a manifest.`
+    ? `One zip file with ${what} and a manifest. You choose where to save it.`
+    : `Zip files of up to ${zipdl.PART_BYTES / 1e9} GB each, with ${what} and a manifest.`
   return (
     <>
       <button className="link-btn" onClick={go} title={how}>
@@ -1569,6 +1573,198 @@ function ZipButton({ label, renders, text }: { label: string; renders: RenderJob
       {st?.done && <span className="row-meta">{st.done}</span>}
       {st?.err && <span className="row-meta warn">Zip: {st.err}</span>}
     </>
+  )
+}
+
+const STORED_KIND_TEXT: Record<skybox.StoredKind, string> = { render: 'Render', composite: 'Composite', export: 'Export' }
+const STORED_PAGE = 50
+
+/** What the render API has stored (GET /renders): filters, pages, links, map and a zip of all that match. */
+function StoredList({ renders, setRenders, goto }: { renders: RenderJob[]; setRenders: (f: (rs: RenderJob[]) => RenderJob[]) => void; goto: (ra: number | null, dec: number | null, f?: number) => void }) {
+  const [open, setOpen] = useState(false)
+  const [q, setQ] = useState<skybox.StoredQuery>({})
+  const [cell, setCell] = useState('')
+  // the list remembers its query: a filter change shows "Loading…" until the new first page arrives
+  const [list, setList] = useState<{ q: skybox.StoredQuery; items: skybox.StoredItem[]; next: string | null; total: number } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+  const [adding, setAdding] = useState<string | null>(null)
+  useEffect(() => {
+    if (!open) return
+    const ac = new AbortController()
+    skybox.storedPage(q, null, STORED_PAGE, ac.signal).then(
+      (pg) => setList({ q, items: pg.renders, next: pg.next, total: pg.total }),
+      (e) => {
+        if (!ac.signal.aborted) setErr(e instanceof Error ? e.message : String(e))
+      },
+    )
+    return () => ac.abort()
+  }, [open, q])
+  const more = () => {
+    if (!list?.next) return
+    setBusy(true)
+    skybox.storedPage(q, list.next, STORED_PAGE).then(
+      (pg) => {
+        setList((l) => (l ? { ...l, items: [...l.items, ...pg.renders], next: pg.next, total: pg.total } : l))
+        setBusy(false)
+      },
+      (e) => {
+        setErr(e instanceof Error ? e.message : String(e))
+        setBusy(false)
+      },
+    )
+  }
+  const onMap = new Set(renders.map((r) => r.key).filter(Boolean))
+  const show = (s: skybox.StoredItem) => {
+    setAdding(s.key)
+    skybox.storedAsRender(s).then(
+      (r) => {
+        setRenders((rs) => (rs.some((x) => x.key === r.key) ? rs : [...rs, r]))
+        setAdding(null)
+      },
+      (e) => {
+        setErr(e instanceof Error ? e.message : String(e))
+        setAdding(null)
+      },
+    )
+  }
+  const set = (k: keyof skybox.StoredQuery, v: string) => {
+    setErr(null)
+    setQ((x) => ({ ...x, [k]: v || undefined }))
+  }
+  const loading = open && !err && list?.q !== q
+  const applyCell = () => set('skycell', cell.trim())
+  if (!open) {
+    return (
+      <div className="stored">
+        <h3>On the server</h3>
+        <button
+          className="link-btn"
+          onClick={() => {
+            setErr(null)
+            setOpen(true)
+          }}
+        >
+          List stored renders and exports
+        </button>
+      </div>
+    )
+  }
+  const fmtTime = (iso: string) => {
+    const d = new Date(iso)
+    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  }
+  return (
+    <div className="stored">
+      <h3>On the server</h3>
+      <div className="stored-filters">
+        <select aria-label="Kind" value={q.kind ?? ''} onChange={(e) => set('kind', e.target.value)}>
+          <option value="">All kinds</option>
+          <option value="render">Renders</option>
+          <option value="composite">Composites</option>
+          <option value="export">Exports</option>
+        </select>
+        <select aria-label="Telescope" value={q.telescope ?? ''} onChange={(e) => set('telescope', e.target.value)}>
+          <option value="">All telescopes</option>
+          <option value="roman">Roman</option>
+          <option value="jwst">JWST</option>
+          <option value="mix">Mixed</option>
+        </select>
+        <input
+          aria-label="Skycell"
+          placeholder="Skycell"
+          value={cell}
+          onChange={(e) => setCell(e.target.value)}
+          onBlur={applyCell}
+          onKeyDown={(e) => e.key === 'Enter' && applyCell()}
+        />
+        <label className="stored-since">
+          Since
+          <input type="date" value={q.since ?? ''} onChange={(e) => set('since', e.target.value)} />
+        </label>
+      </div>
+      {err && <p className="warn">{err}</p>}
+      {list && (
+        <div className="render-actions">
+          <span className="row-meta">
+            {list.total} {list.total === 1 ? 'item' : 'items'}
+            {list.items.length < list.total ? `, ${list.items.length} shown` : ''}
+          </span>
+          {list.total > 0 && (
+            <ZipButton
+              label={['server', q.kind, q.telescope, q.skycell].filter(Boolean).join('_')}
+              source={() => skybox.storedAll(q).then((xs) => xs.map(zipdl.storedItem))}
+              text={`Download all as zip (${list.total})`}
+            />
+          )}
+        </div>
+      )}
+      {list && list.items.length > 0 && (
+        <ul className="list">
+          {list.items.map((s) => {
+            const { px, scale } = skybox.storedSize(s)
+            const where = s.skycells?.length ? s.skycells[0] + (s.skycells.length > 1 ? ` +${s.skycells.length - 1}` : '') : null
+            const tel = s.kind === 'composite' ? null : (skybox.TELESCOPE_TEXT[s.telescope as skybox.Telescope] ?? s.telescope)
+            const fov = s.wcs && scale ? ((Math.max(...s.wcs.naxis) * scale) / 3600) * 1.3 : undefined
+            return (
+              <li key={`${s.kind}:${s.key}`} className="render-row">
+                <div className="render-body">
+                  <span className="row-title">{[STORED_KIND_TEXT[s.kind], tel, where, s.profile].filter(Boolean).join(' · ')}</span>
+                  <span className="row-meta" title={s.skycells && s.skycells.length > 1 ? s.skycells.join(', ') : undefined}>
+                    {[
+                      px && `${px[0]} × ${px[1]} px${scale ? ` at ${scale.toFixed(3)}″/px` : ''}`,
+                      s.filters?.length ? s.filters.join(' / ') : null,
+                      fmtTime(s.created),
+                      s.bytes ? skybox.fmtBytes(s.bytes) : null,
+                      s.programs?.length ? `programs ${s.programs.join(', ')}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                  <span className="render-actions">
+                    {s.wcs && (
+                      <button className="link-btn" onClick={() => goto(s.wcs!.crval[0], s.wcs!.crval[1], fov)}>
+                        Go to
+                      </button>
+                    )}
+                    {s.kind === 'render' &&
+                      s.wcs &&
+                      (onMap.has(s.key) ? (
+                        <span className="row-meta">In your renders</span>
+                      ) : (
+                        <button className="link-btn" onClick={() => show(s)} disabled={adding === s.key}>
+                          {adding === s.key ? 'Adding…' : 'Show on map'}
+                        </button>
+                      ))}
+                    {s.png_url && (
+                      <a className="link-btn" href={skybox.fileUrl(s.png_url)} target="_blank" rel="noreferrer">
+                        PNG
+                      </a>
+                    )}
+                    {s.json_url && (
+                      <a className="link-btn" href={skybox.fileUrl(s.json_url)} target="_blank" rel="noreferrer">
+                        JSON
+                      </a>
+                    )}
+                    {Object.entries(s.files ?? {}).map(([name, f]) => (
+                      <a key={name} className="link-btn" href={skybox.fileUrl(f.url)} target="_blank" rel="noreferrer" title={skybox.fmtBytes(f.bytes)}>
+                        {name}
+                      </a>
+                    ))}
+                  </span>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {list?.next && (
+        <button className="link-btn" onClick={more} disabled={busy}>
+          {busy ? 'Loading…' : `Show ${Math.min(STORED_PAGE, list.total - list.items.length)} more`}
+        </button>
+      )}
+      {loading && <p className="fine">Loading…</p>}
+    </div>
   )
 }
 
@@ -1652,7 +1848,7 @@ const RenderPanel = memo(function RenderPanel(p: {
                 )}
                 <div className="render-body">
                   <span className="row-title">
-                    {skybox.TELESCOPE_TEXT[skybox.telescopeOf(r.req)]} · {r.skycell ?? `${bx.w.toFixed(1)}′ × ${bx.h.toFixed(1)}′`} · {r.req.profile}{' '}
+                    {[skybox.TELESCOPE_TEXT[skybox.telescopeOf(r.req)], r.skycell ?? `${bx.w.toFixed(1)}′ × ${bx.h.toFixed(1)}′`, r.req.profile].filter(Boolean).join(' · ')}{' '}
                     <span className={`count ${r.status === 'error' || r.status === 'empty' ? 'bad' : ''}`}>
                       {/* an ended job: the status is the truth (the API can leave stage at e.g. "select" for an empty box) */}
                       {ended ? (skybox.STAGE_TEXT[r.status] ?? r.status) : (skybox.STAGE_TEXT[r.stage] ?? r.stage)}
@@ -1696,6 +1892,7 @@ const RenderPanel = memo(function RenderPanel(p: {
           })}
         </ul>
       )}
+      <StoredList renders={p.renders} setRenders={p.setRenders} goto={p.goto} />
     </section>
   )
 })

@@ -695,3 +695,107 @@ export interface CompositeView {
 export const composite = (base: string, top: string, opacity: number) => send<CompositeView>('POST', '/composite', { base, top, opacity, mode: 'overlay' })
 
 export const fmtBytes = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(b / 1e3))} kB`)
+
+/**
+ * GET /renders: what the render API has stored, newest first: renders, composites and finished exports. Until the
+ * API maps tokens to owners, the list has everything on the server; after that the same call returns only the
+ * caller's items. `created` is the file time.
+ */
+export type StoredKind = 'render' | 'composite' | 'export'
+export interface StoredItem {
+  key: string
+  kind: StoredKind
+  created: string
+  /** roman, jwst, mix; "composite" for a composite. */
+  telescope: string
+  filters: string[] | null
+  profile: string | null
+  skycells?: string[]
+  programs?: number[] | null
+  /** Part of the WCS: the full WCS is in the item's JSON file (renderWcs). */
+  wcs?: { crval: [number, number]; cdelt: [number, number]; naxis: [number, number]; corners_display_order?: [number, number][] }
+  png_url?: string
+  json_url?: string
+  /** Only when the render made its per-filter bands. */
+  bands_url?: string
+  bytes?: number
+  /** Composite: the render keys of its two layers. */
+  base?: string
+  top?: string
+  /** Export: its size in px and its files. */
+  size?: [number, number]
+  files?: Record<string, { url: string; bytes: number }>
+}
+export interface StoredQuery {
+  kind?: StoredKind
+  telescope?: Telescope
+  skycell?: string
+  /** ISO 8601 date or time. */
+  since?: string
+}
+export interface StoredPage {
+  renders: StoredItem[]
+  next: string | null
+  total: number
+}
+
+const storedPath = (q: StoredQuery, limit: number, cursor?: string | null) => {
+  const u = new URLSearchParams()
+  for (const [k, v] of Object.entries(q)) if (v) u.set(k, String(v))
+  u.set('limit', String(limit))
+  if (cursor) u.set('cursor', cursor)
+  return `/renders?${u}`
+}
+
+/** One page of the stored list (the API allows 1 to 1000 per page; the cursor is opaque). */
+export const storedPage = (q: StoredQuery, cursor?: string | null, limit = 50, signal?: AbortSignal) =>
+  getJson<StoredPage>(storedPath(q, limit, cursor), signal)
+
+/** All stored items that match the filters, 1000 per request. */
+export async function storedAll(q: StoredQuery, signal?: AbortSignal): Promise<StoredItem[]> {
+  const out: StoredItem[] = []
+  let cursor: string | null = null
+  do {
+    const p: StoredPage = await getJson<StoredPage>(storedPath(q, 1000, cursor), signal)
+    out.push(...p.renders)
+    cursor = p.next
+  } while (cursor)
+  return out
+}
+
+/** The size of a stored item: px and arcsec per px from its WCS (an export without a WCS: its size only). */
+export function storedSize(s: StoredItem): { px: [number, number] | null; scale: number | null } {
+  if (s.wcs) return { px: s.wcs.naxis, scale: Math.abs(s.wcs.cdelt[1]) * 3600 }
+  return { px: s.size ?? null, scale: null }
+}
+
+/** A stored render as a finished render row, so the map and the render list can show it (the full WCS comes from its JSON). */
+export async function storedAsRender(s: StoredItem): Promise<RenderJob> {
+  if (s.kind !== 'render' || !s.png_url || !s.wcs) throw new Error('only a stored render can go on the map')
+  const wcs = await renderWcs(s.png_url)
+  const scale = Math.abs(wcs.cdelt[1]) * 3600
+  const tel: Telescope = s.telescope === 'jwst' || s.telescope === 'mix' ? s.telescope : 'roman'
+  return {
+    id: `stored-${s.key}`,
+    key: s.key,
+    req: {
+      telescope: tel,
+      ra: wcs.crval[0],
+      dec: wcs.crval[1],
+      w: (wcs.naxis[0] * scale) / 60,
+      h: (wcs.naxis[1] * scale) / 60,
+      scale,
+      filters: s.filters ?? [],
+      // older renders store no profile name
+      profile: s.profile ?? '',
+      fetch: false,
+    },
+    started: Date.parse(s.created) || Date.now(),
+    status: 'done',
+    stage: 'done',
+    pngUrl: s.png_url,
+    result: { key: s.key, png: s.png_url.replace(/^.*\//, ''), wcs, programs: s.programs ?? undefined, request: { filters: s.filters ?? [] } },
+    shown: true,
+    skycell: s.skycells?.length === 1 ? s.skycells[0] : undefined,
+  }
+}

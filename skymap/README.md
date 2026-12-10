@@ -276,9 +276,22 @@ as dotted white boxes.
   box, filters, profile, key). `src/zipdl.ts` with `client-zip`: store only,
   Zip64, 2 renders fetched ahead. Chrome and Edge stream the zip to a file the
   user picks (`showSaveFilePicker`); other browsers get zips of up to 1 GB
-  each (`_part-001.zip` …), each with the manifest of its own renders. The
-  list empties on a page reload; the files stay on the server. Test hook:
-  `window.__zipPartBytes` sets a smaller part size.
+  each (`_part-001.zip` …), each with the manifest of its own items (a part
+  closes after the item that passes 1 GB). The list empties on a page reload;
+  the files stay on the server. Test hook: `window.__zipPartBytes` sets a
+  smaller part size. The manifest has one entry per item in `items`.
+- "On the server" (end of the Renders tab) lists what the render API has
+  stored (`GET /renders`): renders, composites and finished exports, newest
+  first, 50 per page. Filters: kind, telescope, skycell, date ("Since"). Each
+  row has "Go to", the file links and, for a render, "Show on map" (it joins
+  the session list; its full WCS comes from its JSON). "Download all as zip"
+  takes every item that matches the filters (a render: PNG, JSON and bands
+  file when present; an export: all its files). The list loads after the file
+  picker, because the picker needs the click. Measured 2026-12-10: 6 renders
+  of one skycell (20 MB) in 1.5 s; the 9 exports (0.8 GB) in 30 s as 3 parts
+  of 200 MB (test part size). Until the API maps tokens to owners, the list
+  shows everything on the server; then the same call returns only the
+  caller's items.
 - The skycell list (4 MB) reloads 5 s after a tile that downloaded coadds
   (`jobs[].downloaded > 0`), not after each tile.
 - "Stitch" on a finished batch sends `POST /export {batch}`: one seamless
@@ -431,7 +444,8 @@ npm run preview    # serve the build at http://127.0.0.1:4174/
 
 The build is a static folder. Any web server can serve it (`base` is `./`).
 The browser must reach `alasky.cds.unistra.fr` (or a CDS mirror) for the sky
-images, and the browser must support WebGL2. The fonts (Inter, Space Grotesk,
+images, and the browser must support WebGL2. Aladin's usage record to CDS is
+off (`log: false`: it sends the page URL and the referrer). The fonts (Inter, Space Grotesk,
 JetBrains Mono; SIL Open Font License, `@fontsource`) are in the build, so the
 app calls no font service.
 
@@ -454,7 +468,9 @@ as a console violation before a release.
 
 Font files stay separate files in the build (`assetsInlineLimit`), because
 `font-src` allows only `'self'`. When the app gets a new external host, add it
-to `csp.txt` and send the new value to the stack parameter. The login phase
+to `csp.txt` and to the template default in `infra/template.yaml` (owned by
+the pipeline session) in the same change: `tests/test_csp_sync.py` fails when
+the two differ. The login phase
 will add the Cognito domain, the API origin and the S3 domain for presigned
 downloads to `connect-src`.
 
