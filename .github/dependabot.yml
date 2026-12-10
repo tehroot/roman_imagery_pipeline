@@ -1,0 +1,44 @@
+# Dependabot version updates: one pull request per group, weekly. CI runs on each pull request; nothing merges
+# without a person. Actions stay pinned to a commit hash; Dependabot moves the hash and the "# vX.Y.Z" comment.
+# cooldown: a new release must be 7 days old before Dependabot proposes it (time for a bad release to be pulled).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: npm
+    directory: /skymap/app
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      # minor and patch updates in one pull request; each major update in its own
+      skymap-minor:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: skymap
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      # minor and patch updates of the pipeline's Python packages in one pull request; each major update in its own
+      python-minor:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: deps
