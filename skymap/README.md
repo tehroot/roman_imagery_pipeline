@@ -148,6 +148,25 @@ The proxy targets come from the shell environment or from `skymap/app/.env.local
 (default `http://127.0.0.1:8770`); `ROMAN_HIPS_PROXY` is the HiPS server (default
 `http://127.0.0.1:8765`). Restart the dev server after a change to `.env.local`.
 
+API token: `SKYBOX_API_TOKEN` in `.env.local` holds the render API token. The dev
+and preview proxy adds it to each `/skybox-api` request as the header
+`X-RP-Token`; the browser never gets it. The name has no `VITE_` prefix, so Vite
+does not put it into the app, and a build that holds its value stops with an
+error (`vite.config.ts`). Empty: the proxy sends no header.
+
+The proxy serves only the app on this machine. It answers 403, and does not
+forward, when:
+
+- the caller is not on the loopback address (the servers listen on `127.0.0.1`
+  only; do not start them with `--host`),
+- a browser request comes from another site: with an `Origin` header, the
+  origin must be the app's (`127.0.0.1` or `localhost`, port 5174 or 4174);
+  without one, `Sec-Fetch-Site` must be `same-origin` or `none`.
+
+A request with neither header (curl on this machine) passes. Without this rule a
+foreign page in the same browser could start a render with a MAST download
+through the proxy, because the proxy adds the token.
+
 For a static build that loads the products from another URL, set
 `VITE_ROMAN_HIPS_URL` at build time. That server must send CORS headers
 (`Access-Control-Allow-Origin`), because Aladin loads the tiles into WebGL.
@@ -317,6 +336,8 @@ box from the Roman L3 coadds on demand; the GPU part runs on big-dumb. The app
   catalogue position; the flipped WCS put it 2′ too far north.
 - Set `VITE_SKYBOX_URL` at build time for another API address. The API's CORS
   rules allow `localhost`, `127.0.0.1` and the origins of the local work network.
+  Such a build calls the API directly and cannot send the token: an API with the
+  token check answers it with 401.
 
 ## Background surveys
 
@@ -362,9 +383,16 @@ all-sky layer. Rules now in the code:
 - Catalogues: OpenNGC (CC-BY-SA 4.0), Yale Bright Star Catalogue, Harris (2010).
   The extent is the catalogue ellipse, not the real outline; OpenNGC has major
   objects only.
-- The app sends API calls through the dev server's proxy `/skybox-api`, so they
-  do not wait behind live-tile requests to the same server (browsers open at
-  most 6 connections per server; a search waited 14.9 s before this change).
+- All API requests go through the dev server's proxy `/skybox-api`, which adds
+  the token. The app joins each URL from the API (`/files/...`, `hips/...`) to
+  that path. An absolute URL (older API versions) also goes to the proxy, never
+  straight to the API host (`apiUrl` in `src/skybox.ts`).
+- The live tiles load through the same proxy under the other loopback name
+  (`localhost` when the page is on `127.0.0.1`, and the reverse; `tileUrl`).
+  Browsers open at most 6 connections per host, so the tiles then do not wait
+  behind the API calls and the job long polls (a search waited 14.9 s when both
+  shared one host). The tiles load in CORS mode, so the proxy accepts them by
+  their `Origin`.
 
 ## Live Roman tiles (dynamic HiPS)
 

@@ -12,3 +12,10 @@ if [ -n "$hits" ]; then
   exit 1
 fi
 echo "No private network addresses in $dir."
+# The API token belongs only to the dev proxy (vite.config.ts); its variable name in the build means app code reads it.
+if grep -rIlq 'SKYBOX_API_TOKEN' "$dir"; then
+  grep -rIl 'SKYBOX_API_TOKEN' "$dir"
+  echo "::error::The build refers to SKYBOX_API_TOKEN (files above). The token must stay in the dev proxy."
+  exit 1
+fi
+echo "No API token variable in $dir."

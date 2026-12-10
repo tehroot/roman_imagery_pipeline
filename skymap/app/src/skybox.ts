@@ -13,12 +13,39 @@
 
 /**
  * API root. Default: ./skybox-api/ on the app's own server, which the dev and preview servers proxy to the render
- * API (vite.config.ts), so API calls do not wait behind live-tile requests to the API host (6 connections per
- * server). Set VITE_SKYBOX_URL at build time for a direct address (CORS on the API allows localhost and the local work network).
+ * API (vite.config.ts). The proxy adds the API token (header X-RP-Token), so every API request, live tiles and files
+ * included, must go through it. VITE_SKYBOX_URL (a direct address at build time) cannot send the token: an API
+ * with the token check answers 401 to such a build.
  */
+const DIRECT = import.meta.env.VITE_SKYBOX_URL != null
 export const SKYBOX_URL: string = (
   (import.meta.env.VITE_SKYBOX_URL as string | undefined) ?? new URL(`${import.meta.env.BASE_URL}skybox-api`, window.location.href).toString()
 ).replace(/\/$/, '')
+
+/**
+ * An URL from the API, as the browser loads it: root-relative ("/files/x.png") or relative ("hips/core__F213")
+ * joins the API root; an absolute URL (older API versions) goes through the proxy too, never straight to the API host.
+ */
+export function apiUrl(u: string): string {
+  if (/^https?:\/\//i.test(u)) {
+    if (DIRECT) return u
+    const x = new URL(u)
+    return `${SKYBOX_URL}${x.pathname}${x.search}`
+  }
+  return u.startsWith('/') ? `${SKYBOX_URL}${u}` : `${SKYBOX_URL}/${u}`
+}
+
+/**
+ * Live-tile layer URL: the same proxy under the other loopback name (127.0.0.1 <-> localhost). The browser opens at
+ * most 6 connections per host, so the tiles then do not wait behind the API calls and the job long polls.
+ * The tiles load in CORS mode (Aladin, for WebGL), so the proxy guard accepts them by their Origin.
+ */
+export function tileUrl(u: string): string {
+  const x = new URL(apiUrl(u))
+  const other: Record<string, string> = { '127.0.0.1': 'localhost', localhost: '127.0.0.1' }
+  if (!DIRECT && other[x.hostname]) x.hostname = other[x.hostname]
+  return x.toString().replace(/\/$/, '')
+}
 
 /** Error text for a failed API response; 502 to 504 come from the proxy when the API server does not answer. */
 export function apiError(path: string, status: number): string {
@@ -171,9 +198,8 @@ export async function follow(job: string, onUpdate: (v: JobView) => void, signal
   }
 }
 
-export function fileUrl(pngUrl: string): string {
-  return pngUrl.startsWith('http') ? pngUrl : `${SKYBOX_URL}${pngUrl}`
-}
+/** A file of the API (render PNG or JSON, export file) as the browser loads it. */
+export const fileUrl = (path: string): string => apiUrl(path)
 
 /**
  * FITS WCS keywords for Aladin's A.image. The API WCS is for the FITS orientation (row 0 = south); the PNG is
@@ -455,7 +481,8 @@ export async function dynamicLayers(): Promise<DynamicLayer[]> {
     const r = await fetch(`${SKYBOX_URL}/hips`)
     if (!r.ok) return []
     const j = (await r.json()) as { layers?: DynamicLayer[] }
-    return j.layers ?? []
+    // the API gives the layer url relative to its root (or absolute, in older versions)
+    return (j.layers ?? []).map((l) => ({ ...l, url: tileUrl(l.url) }))
   } catch {
     return []
   }
