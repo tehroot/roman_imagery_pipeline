@@ -212,6 +212,9 @@ class WorkQueue:
              "created": w["created"], "elapsed_s": round((w["finished"] or time.time()) - (w["started"] or w["created"]), 1)}
         if w["error"]:
             v["error"] = w["error"]
+        if w["status"] == "queued":                # 1 = the next batch or export to start
+            v["queue_position"] = 1 + man.db.execute(
+                "SELECT count(*) FROM work WHERE status='queued' AND created < ?", [w["created"]]).fetchone()[0]
         spec = json.loads(w["spec_json"])
         if w["kind"] == "batch":
             v["batch"] = wid
@@ -225,6 +228,22 @@ class WorkQueue:
             v["download_gb"] = round(sum(r["download_gb"] or 0 for r in rows), 2)
             v["budget_gb"] = spec.get("budget_gb")
             v["budget_reached"] = v["download_gb"] >= float(spec.get("budget_gb") or 0)
+            # Download progress of the whole batch: the running tiles' download/partial steps.
+            snaps = {}
+            for r in rows:
+                p = self.live.get((wid, r["idx"]))
+                if p is not None and r["status"] == "running":
+                    sn = p.snapshot()
+                    if sn is not None:
+                        snaps[r["idx"]] = sn
+            dl = [x for x in snaps.values() if x["step"] in ("download", "partial")]
+            if dl:
+                agg = {k: sum(x.get(k) or 0 for x in dl) for k in ("files_done", "files_total", "bytes_done",
+                                                                       "bytes_total", "rate_bps")}
+                left = agg["bytes_total"] - agg["bytes_done"]
+                agg["eta_s"] = round(left / agg["rate_bps"]) if agg["rate_bps"] > 0 and agg["bytes_total"] else None
+                v["download"] = agg
+            queued_idx = [r["idx"] for r in rows if r["status"] == "queued"]
             if jobs:
                 v["jobs"] = []
                 for r in rows:
@@ -233,6 +252,12 @@ class WorkQueue:
                          "stage": p.stage if p and r["status"] == "running" else r["status"],
                          "detail": p.detail if p and r["status"] == "running" else None,
                          "downloaded": r["downloaded"] or 0, "error": r["error"]}
+                    if r["idx"] in snaps:
+                        j["progress"] = {k: snaps[r["idx"]][k] for k in
+                                         ("step", "files_done", "files_total", "bytes_done", "bytes_total")
+                                         if k in snaps[r["idx"]]}
+                    elif r["status"] == "queued":
+                        j["queue_position"] = 1 + queued_idx.index(r["idx"])
                     req = json.loads(r["request_json"])
                     j["tile"] = {"ra": req["ra"], "dec": req["dec"], "w": req["width_arcmin"],
                                  "h": req["height_arcmin"], "scale": req["scale_arcsec"]}
@@ -246,6 +271,9 @@ class WorkQueue:
             p = self.live.get((wid, None))
             v["stage"] = p.stage if p and w["status"] == "running" else w["status"]
             v["detail"] = p.detail if p and w["status"] == "running" else None
+            sn = p.snapshot() if p and w["status"] == "running" else None
+            if sn is not None:
+                v["progress"] = sn
             if w["result_json"]:
                 res = json.loads(w["result_json"])
                 v["files"] = {name: {**f, "url": f"/exports/{wid}/{name}"} for name, f in res.get("files", {}).items()}
@@ -314,7 +342,7 @@ class WorkQueue:
             with lock:
                 if req.fetch and used_gb() >= budget:
                     req.fetch = False  # the batch download budget is used up: local data only
-            prog = Progress()
+            prog = Progress(job=f"{wid}-{idx}")
             self.live[(wid, idx)] = prog
             man.db.execute("UPDATE work_tiles SET status='running' WHERE work=? AND idx=?", [wid, idx])
             t0 = time.time()
@@ -353,7 +381,7 @@ class WorkQueue:
         for k in ("filters", "formats"):
             if spec.get(k) is not None:
                 spec[k] = tuple(spec[k])
-        prog = Progress()
+        prog = Progress(job=wid)
         self.live[(wid, None)] = prog
         out_dir = self.cfg.products_dir / "exports" / wid
         return run_export(self.cfg, self.man(), ExportRequest(**spec), out_dir, prog,

@@ -67,7 +67,7 @@ def remote_cells(man, req, names: list[str] | None, have: dict[str, list]) -> di
     return out
 
 
-def load_remote_cell(cfg, row: dict, b: int, req) -> tuple[np.ndarray, dict, dict] | None:
+def load_remote_cell(cfg, row: dict, b: int, req, prog=None) -> tuple[np.ndarray, dict, dict] | None:
     """(binned float16 crop, spec fields, info) for one remote coadd, or None if the box misses it.
     Raises PartialUnavailable when the engine cannot read the arrays in pieces."""
     import asdf
@@ -79,6 +79,8 @@ def load_remote_cell(cfg, row: dict, b: int, req) -> tuple[np.ndarray, dict, dic
     from .vendor.asdf_partial_read import read_row_band
 
     cache = page_cache(cfg, row["filename"], row["uri"], row["size"])
+    if prog is not None:                       # MAST bytes of this cell count in the job's progress
+        cache.job, cache.on_bytes = getattr(prog, "job", None), prog.add_bytes
     with PagedFile(cache) as fh, asdf.open(fh, lazy_load=True, memmap=False) as af:
         node = af["roman"]
         w = node["meta"]["wcsinfo"]
@@ -111,15 +113,18 @@ def load_remote_cell(cfg, row: dict, b: int, req) -> tuple[np.ndarray, dict, dic
 def load_remote_cells(cfg, jobs: list[tuple[str, dict]], b: int, req, prog) -> tuple[dict, dict, list]:
     """Load (key, row) jobs in parallel. Returns ({key: (arr, spec)}, info, unreadable rows)."""
     prog.set("partial", f"{len(jobs)} remote coadds: reading only the rows of the box")
+    prog.begin_step("partial", files_total=len(jobs))
     out, unreadable = {}, []
     info = {"files": 0, "mast_bytes": 0, "file_bytes": 0}
 
     def one(job):
         key, row = job
         try:
-            return key, row, load_remote_cell(cfg, row, b, req), None
+            return key, row, load_remote_cell(cfg, row, b, req, prog), None
         except PartialUnavailable as e:
             return key, row, None, e
+        finally:
+            prog.file_done()
 
     with ThreadPoolExecutor(min(PARTIAL_THREADS, max(1, len(jobs)))) as ex:
         for key, row, res, err in ex.map(one, jobs):

@@ -411,6 +411,7 @@ def run_export(cfg: Config, man: Manifest, ereq: ExportRequest, out_dir: Path, p
             done += 1
             el = time.time() - t1
             prog.set("blocks", f"{done}/{nbx * nby} blocks, {el:.0f} s, about {el / done * (nbx * nby - done):.0f} s left")
+            prog.set_files("blocks", done, nbx * nby)
     timing["blocks_s"] = round(time.time() - t1, 1)
     raw.flush()
 

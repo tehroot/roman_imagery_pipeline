@@ -97,6 +97,8 @@ class PageCache:
         self.map = self.dir / "pages.map"
         self.n_pages = -(-self.size // PAGE)
         self.fetched = 0            # bytes this object fetched from MAST
+        self.job = None             # job id for GET /downloads (set by the caller)
+        self.on_bytes = None        # callback(n) for each fetched run (a job's Progress.add_bytes)
         self.dir.mkdir(parents=True, exist_ok=True)
         with self._locked():
             if not self.data.exists():
@@ -158,7 +160,10 @@ class PageCache:
 
             _disk_check(self.dir,
                         sum(len(r) for r in runs) * PAGE)   # stop before the file system fills
+            from . import transfers
+
             fd = os.open(self.data, os.O_WRONLY)
+            transfers.begin(self.filename, "partial", sum(len(r) for r in runs) * PAGE, self.job)
             try:
                 for run in runs:
                     start, end = run[0] * PAGE, min(self.size, (run[-1] + 1) * PAGE)
@@ -167,11 +172,15 @@ class PageCache:
                         raise OSError(f"{self.filename}: got {len(blob)} bytes for {start}-{end}")
                     os.pwrite(fd, blob, start)
                     self.fetched += len(blob)
+                    transfers.add(self.filename, len(blob))
+                    if self.on_bytes:
+                        self.on_bytes(len(blob))
                     for p in run:
                         m[p] = 1
                     self._write_map(m)               # after each run: a crash keeps what arrived
             finally:
                 os.close(fd)
+                transfers.end(self.filename)
 
     def read(self, offset: int, length: int) -> bytes:
         length = max(0, min(length, self.size - offset))

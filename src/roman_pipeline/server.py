@@ -141,7 +141,7 @@ def _run(job_id: str, req: BoxRequest) -> None:
 
 def _start(req: BoxRequest, requested: dict | None = None) -> dict:
     job_id = uuid.uuid4().hex[:12]
-    JOBS[job_id] = {"id": job_id, "status": "queued", "request": asdict(req), "progress": Progress(),
+    JOBS[job_id] = {"id": job_id, "status": "queued", "request": asdict(req), "progress": Progress(job=job_id),
                     "created": time.time()}
     if requested is not None:          # the request before grid snapping
         JOBS[job_id]["requested"] = requested
@@ -155,7 +155,14 @@ def _job_view(job_id: str) -> dict:
         raise HTTPException(404, "unknown job")
     p: Progress = j["progress"]
     v = {"job": job_id, "status": j["status"], "stage": p.stage, "detail": p.detail,
-         "elapsed_s": round(time.time() - j["created"], 1), "request": j["request"]}
+         "elapsed_s": round(time.time() - j["created"], 1), "request": j["request"], "seq": p.seq}
+    if j["status"] == "queued":                 # 1 = the next job to start
+        v["queue_position"] = 1 + sum(1 for o in list(JOBS.values())
+                                      if o["status"] == "queued" and o["created"] < j["created"])
+    elif j["status"] == "running":
+        snap = p.snapshot()
+        if snap is not None:
+            v["progress"] = snap
     if "requested" in j:
         v["requested"] = j["requested"]
         v["snapped"] = True
@@ -170,10 +177,19 @@ def _job_view(job_id: str) -> dict:
     return v
 
 
-def _wait(job_id: str, timeout: float) -> dict:
-    end = time.time() + timeout
+MIN_ANSWER_S = 1.0          # with since=: at most one answer per second for one poll
+
+
+def _wait(job_id: str, timeout: float, since: int | None = None) -> dict:
+    """Wait until the job ends or the timeout. With since: also return when its seq grows
+    (stage, detail or progress changed), but not before MIN_ANSWER_S."""
+    t0 = time.time()
+    end = t0 + timeout
+    p: Progress = JOBS[job_id]["progress"]
     while time.time() < end and JOBS[job_id]["status"] in ("queued", "running"):
-        time.sleep(0.25)
+        if since is not None and p.seq > since and time.time() - t0 >= min(MIN_ANSWER_S, timeout):
+            break
+        time.sleep(0.1 if since is not None else 0.25)
     return _job_view(job_id)
 
 
@@ -519,8 +535,19 @@ def skybox_png(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: f
 
 
 @app.get("/jobs/{job_id}")
-def job(job_id: str, wait: float = Query(0, ge=0, le=300)):
-    return _wait(job_id, wait) if wait else _job_view(job_id)
+def job(job_id: str, wait: float = Query(0, ge=0, le=300), since: int | None = Query(None, ge=0)):
+    if job_id not in JOBS:
+        raise HTTPException(404, "unknown job")
+    return _wait(job_id, wait, since) if wait else _job_view(job_id)
+
+
+@app.get("/downloads")
+def downloads():
+    """Active MAST transfers of this server: whole files and page-cache reads, with the jobs that
+    wait for each."""
+    from . import transfers
+
+    return {"downloads": transfers.snapshot()}
 
 
 @app.get("/files/{name}")

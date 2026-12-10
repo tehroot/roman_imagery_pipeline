@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -157,13 +158,108 @@ def snap_request(req: BoxRequest, grid_px: int = SNAP_GRID_PX, max_side: int = M
 
 @dataclass
 class Progress:
+    """Stage and detail of a job, and (while a measurable step runs) its counters.
+
+    A step ("download", "partial", "bin", "blocks") counts files (coadds, skycells or blocks) and,
+    for transfers, bytes; rate_bps is a moving average over RATE_WINDOW_S, and "slow" marks a
+    step that has moved less than SLOW_BPS on average over the last SLOW_S. seq grows on every
+    change, so a client can wait for the next one (GET /jobs/{id}?since=<seq>). Thread-safe:
+    downloads run in several threads."""
     stage: str = "queued"
     detail: str = ""
     t0: float = field(default_factory=time.time)
+    job: str | None = None
+    seq: int = 0
+    step: dict | None = field(default=None, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _samples: list = field(default_factory=list, repr=False)
+
+    RATE_WINDOW_S = 5.0
+    SLOW_S = 30.0
+    SLOW_BPS = 1e6
 
     def set(self, stage: str, detail: str = "") -> None:
-        self.stage, self.detail = stage, detail
+        with self._lock:
+            self.stage, self.detail = stage, detail
+            if self.step is not None and self.step["step"] != stage:
+                self.step = None             # a new stage ends the measured step
+            self.seq += 1
         log.info("skybox %s %s", stage, detail)
+
+    def begin_step(self, step: str, files_total: int | None = None, bytes_total: int | None = None) -> None:
+        now = time.time()
+        with self._lock:
+            self.step = {"step": step, "files_done": 0, "files_total": files_total, "bytes_done": 0,
+                         "bytes_total": bytes_total, "shared_files": 0, "t": now}
+            self._samples = [(now, 0)]
+            self.seq += 1
+
+    def add_bytes(self, n: int) -> None:
+        """Add (or, to correct a restarted download, subtract) bytes of the running step."""
+        if n == 0:
+            return
+        now = time.time()
+        with self._lock:
+            if self.step is None:
+                return
+            self.step["bytes_done"] += n
+            self._samples.append((now, self.step["bytes_done"]))
+            while len(self._samples) > 2 and now - self._samples[1][0] > self.SLOW_S:
+                self._samples.pop(0)
+            self.seq += 1
+
+    def file_done(self, n: int = 1) -> None:
+        with self._lock:
+            if self.step is not None:
+                self.step["files_done"] += n
+                self.seq += 1
+
+    def set_files(self, step: str, done: int, total: int | None) -> None:
+        """Absolute file counts (binning, export blocks); starts the step if needed."""
+        with self._lock:
+            if self.step is None or self.step["step"] != step:
+                now = time.time()
+                self.step = {"step": step, "files_done": 0, "files_total": total, "bytes_done": 0,
+                             "bytes_total": None, "shared_files": 0, "t": now}
+                self._samples = [(now, 0)]
+            self.step["files_done"], self.step["files_total"] = done, total
+            self.seq += 1
+
+    def shared(self, d: int) -> None:
+        """A file that another job downloads now: this job waits for it (+1), or no longer (-1)."""
+        with self._lock:
+            if self.step is not None:
+                self.step["shared_files"] = max(0, self.step["shared_files"] + d)
+                self.seq += 1
+
+    def snapshot(self) -> dict | None:
+        """The progress object of the job view, or None while no measurable step runs."""
+        now = time.time()
+        with self._lock:
+            if self.step is None:
+                return None
+            st, samples = dict(self.step), list(self._samples)
+            seq = self.seq
+        out = {k: st[k] for k in ("step", "files_done", "files_total") if st[k] is not None}
+        if st["step"] in ("download", "partial"):
+            out["bytes_done"] = st["bytes_done"]
+            if st["bytes_total"]:
+                out["bytes_total"] = st["bytes_total"]
+            recent = [x for x in samples if now - x[0] <= self.RATE_WINDOW_S] or samples[-1:]
+            t0, b0 = recent[0]
+            rate = (st["bytes_done"] - b0) / max(now - t0, 1e-3) if now - t0 >= 0.5 else None
+            out["rate_bps"] = None if rate is None else round(rate)
+            left = (st["bytes_total"] or 0) - st["bytes_done"]
+            out["eta_s"] = round(left / rate) if rate and rate > 0 and st["bytes_total"] else None
+            if now - st["t"] >= self.SLOW_S:
+                old = [x for x in samples if now - x[0] <= self.SLOW_S]
+                ta, ba = old[0] if old else samples[0]
+                out["slow"] = (st["bytes_done"] - ba) / max(now - ta, 1e-3) < self.SLOW_BPS
+            else:
+                out["slow"] = False
+            out["shared_files"] = st["shared_files"]
+        out["seq"] = seq
+        return out
 
 
 # --- geometry --------------------------------------------------------------
@@ -321,7 +417,7 @@ def fetch_missing(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress, m
                          f"request is {max_files} files and {max_gb:.0f} GB. Use a smaller box, or "
                          f"fetch=false to render only local data.")
     prog.set("download", f"{len(todo)} coadds, {gb:.1f} GB")
-    res = fetch(cfg, man, where, names)
+    res = fetch(cfg, man, where, names, prog=prog)
     return {"mast_datasets": len(t), "mast_datasets_before_dedup": n_all, "download": res, "download_gb": round(gb, 2)}
 
 
@@ -404,6 +500,7 @@ def prepare_cells(cfg: Config, cells: dict[str, list], b: int, prog: Progress,
         if err:
             raise RuntimeError(f"{key}: {err.splitlines()[0]}")
         metas[key] = meta
+        prog.set_files("bin", len(metas), len(jobs))
     paths = {k: a[0] for k, a in jobs}
     cache_dir = cfg.root / "cache" / f"binned{b}"
     i = 0
