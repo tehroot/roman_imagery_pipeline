@@ -36,7 +36,7 @@ jobs:
       - name: Check the tag name
         run: |
           case "$TAG" in backend-v[0-9]*) ;; *) echo "not a backend-v* tag: $TAG"; exit 1;; esac
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           ref: ${{ env.TAG }}
       - name: Build the release files
@@ -46,7 +46,7 @@ jobs:
           cp build/lambda-api.zip infra/template.yaml infra/cicd.yaml dist/
           (cd dist && sha256sum * > SHA256SUMS)
           { echo "### Release files"; echo '```'; cat dist/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: backend-release
           path: dist/
@@ -60,7 +60,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: backend-release
           path: dist
@@ -88,10 +88,10 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:
           ref: ${{ env.TAG }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: backend-release
           path: dist
@@ -99,7 +99,7 @@ jobs:
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
           mkdir -p build && cp dist/lambda-api.zip build/lambda-api.zip
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a  # v4.3.1
         with:
           role-to-assume: ${{ secrets.AWS_STACK_CHANGESET_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
