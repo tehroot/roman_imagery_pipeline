@@ -13,7 +13,10 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import os
 import random
+import re
+import shutil
 import socket
 import threading
 import time
@@ -32,6 +35,8 @@ POLL_S = 5                # wait between empty polls (with +-20 % jitter)
 POLL_LIMIT = 10           # candidates per poll; tried in random order (several workers spread out)
 BACKOFF_MIN_S, BACKOFF_MAX_S = 15, 300   # after a failed poll (network outage): doubles, with jitter
 BATCH_PARALLEL = 2        # as the local queue (batch.BATCH_PARALLEL)
+HARD_STOP_S = 120         # after the time limit: if the job has not stopped by then, the process exits
+PNG_RE = re.compile(r"^[0-9a-f]{16}\.png$")   # render PNG names (content keys)
 CONTENT_TYPES = {".png": "image/png", ".json": "application/json", ".tif": "image/tiff",
                  ".fits": "application/fits", ".bin": "application/octet-stream"}
 
@@ -50,14 +55,22 @@ def content_type(p: Path) -> str:
     return CONTENT_TYPES.get(p.suffix.lower()) or mimetypes.guess_type(p.name)[0] or "application/octet-stream"
 
 
-class CloudProgress(Progress):
-    """skybox.Progress that also writes the stage to the job item (throttled)."""
+class JobLimit(RuntimeError):
+    """The job reached a limit of its tier (time, upload size); the message is for the member."""
 
-    def __init__(self, push):
+
+class CloudProgress(Progress):
+    """skybox.Progress that also writes the stage to the job item (throttled). With a deadline,
+    the next progress step after it raises JobLimit: the pipeline stops at a clean point."""
+
+    def __init__(self, push, deadline: float | None = None, limit_text: str = ""):
         super().__init__()
         self._push, self._last, self._last_stage = push, 0.0, None
+        self.deadline, self.limit_text = deadline, limit_text
 
     def set(self, stage: str, detail: str = "") -> None:
+        if self.deadline is not None and time.time() > self.deadline:
+            raise JobLimit(self.limit_text)
         super().set(stage, detail)
         now = time.time()
         if stage != self._last_stage or now - self._last >= PROGRESS_MIN_S:
@@ -71,6 +84,8 @@ class Worker:
         self.name = name or socket.gethostname()
         self.current: str | None = None
         self.stop = threading.Event()
+        self.max_upload: int | None = None     # bytes, for the current job
+        self.uploaded = 0
 
     def man(self):
         from ..manifest import Manifest
@@ -115,13 +130,21 @@ class Worker:
     def run(self, item: dict) -> str:
         """Run a claimed job. Returns what happened (for logs and tests)."""
         from .aws import MAX_ATTEMPTS
+        from .jobs import MEMBER, worker_limits
 
         jid, attempt = item["id"], int(item["attempts"])
+        fin = {"owner": item.get("owner"), "counted": bool(item.get("counted"))}
         if attempt > MAX_ATTEMPTS:
             self.cloud.finish(jid, self.name, attempt, "error", time.time(),
                               error=f"stopped after {MAX_ATTEMPTS} attempts: the worker failed or lost the job "
-                                    "each time (crash, outage or a job that stops the worker)")
+                                    "each time (crash, outage or a job that stops the worker)", **fin)
             return "error"
+        # Limits from the item (the API wrote them; a member cannot). Older items: member limits.
+        lim = json.loads(item.get("limits") or "null") or worker_limits(MEMBER, item["kind"])
+        runtime = float(lim["runtime_s"])
+        self.max_upload, self.uploaded = int(lim["max_upload_bytes"]), 0
+        limit_text = f"time limit of {runtime / 60:.0f} min reached ({lim.get('tier', 'member')} limit)"
+        deadline = time.time() + runtime
         self.current = jid
         lost = threading.Event()
         cancel = threading.Event()
@@ -144,29 +167,60 @@ class Worker:
                 except Exception:
                     log.warning("lease renewal failed", exc_info=True)
 
-        prog = CloudProgress(push)
+        def watchdog():
+            # The cooperative stop failed (for example a hung download): end the job, then the process.
+            if lease_stop.wait(max(0.0, deadline - time.time()) + HARD_STOP_S):
+                return
+            log.error("cloud job %s still running %d s after its time limit: ending the worker process",
+                      jid, HARD_STOP_S)
+            try:
+                self.cloud.finish(jid, self.name, attempt, "error", time.time(), error=limit_text, **fin)
+            finally:
+                os._exit(3)   # systemd restarts the worker (Restart=on-failure)
+
+        prog = CloudProgress(push, deadline, limit_text)
         threading.Thread(target=lease, name=f"lease-{jid}", daemon=True).start()
-        log.info("cloud job %s (%s) attempt %d started", jid, item["kind"], attempt)
+        threading.Thread(target=watchdog, name=f"watchdog-{jid}", daemon=True).start()
+        log.info("cloud job %s (%s) attempt %d started (limit %.0f s)", jid, item["kind"], attempt, runtime)
+        over = lambda: time.time() > deadline  # noqa: E731
         try:
             spec = json.loads(item["spec"])
-            res = RUNNERS[item["kind"]](self, jid, spec, prog, lambda: cancel.is_set() or lost.is_set())
+            res = RUNNERS[item["kind"]](self, jid, spec, prog, lambda: cancel.is_set() or lost.is_set() or over())
             status = res.pop("status", "done")
             if lost.is_set():
                 return "lost"
             if cancel.is_set():
                 status = "cancelled"
-            if not self.cloud.finish(jid, self.name, attempt, status, time.time(), result=res):
+            elif over():
+                if not self.cloud.finish(jid, self.name, attempt, "error", time.time(), error=limit_text, **fin):
+                    return "lost"
+                return "error"
+            if not self.cloud.finish(jid, self.name, attempt, status, time.time(), result=res, **fin):
                 return "lost"
             return status
+        except JobLimit as e:
+            log.warning("cloud job %s: %s", jid, e)
+            if not self.cloud.finish(jid, self.name, attempt, "error", time.time(), error=str(e), **fin):
+                return "lost"
+            return "error"
         except Exception as e:  # noqa: BLE001 - the job fails, the worker goes on
             log.error("cloud job %s failed\n%s", jid, traceback.format_exc())
             if not self.cloud.finish(jid, self.name, attempt, "error", time.time(),
-                                     error=str(e)[:2000] or type(e).__name__):
+                                     error=str(e)[:2000] or type(e).__name__, **fin):
                 return "lost"
             return "error"
         finally:
             lease_stop.set()
             self.current = None
+            self.max_upload = None
+
+    def upload(self, p: Path, key: str) -> None:
+        """Upload one result file within the job's upload limit."""
+        size = p.stat().st_size
+        if self.max_upload is not None and self.uploaded + size > self.max_upload:
+            raise JobLimit(f"output larger than the upload limit of {self.max_upload / 1e9:.0f} GB for this job")
+        self.cloud.upload(p, key, content_type(p))
+        self.uploaded += size
 
     # --- results ----------------------------------------------------------------------
     def upload_render(self, info: dict) -> tuple[list[dict], dict]:
@@ -177,7 +231,7 @@ class Worker:
         for n in names:
             p, key = d / n, f"data/skybox/{n}"
             if not self.cloud.exists(key):   # content-addressed: an existing object is the same render
-                self.cloud.upload(p, key, content_type(p))
+                self.upload(p, key)
             files.append({"name": n, "s3_key": key, "bytes": p.stat().st_size})
         req = info.get("request") or {}
         prof = info.get("profile")
@@ -201,7 +255,10 @@ class Worker:
                                                        Key=f"data/skybox/{key}.json")["Body"].read())
         except Exception as e:
             raise ValueError(f"unknown render {key}") from e
-        self.cloud.s3.download_file(self.cloud.bucket, f"data/skybox/{meta['png']}", str(d / meta["png"]))
+        png = meta.get("png") if isinstance(meta, dict) else None
+        if not isinstance(png, str) or not PNG_RE.match(png):   # a local file name: no paths (F5)
+            raise ValueError(f"render {key}: bad PNG name in its metadata")
+        self.cloud.s3.download_file(self.cloud.bucket, f"data/skybox/{png}", str(d / png))
         (d / f"{key}.json").write_text(json.dumps(meta))
 
 
@@ -306,17 +363,24 @@ def run_export(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
         d["fetch"] = False
     ereq = ExportRequest(label=f"cloud {jid}", **d)
     out_dir = w.cfg.products_dir / "exports" / jid
-    res = _run(w.cfg, w.man(), ereq, out_dir, prog, cancelled=cancelled)
-    if res.get("status") == "cancelled":
-        return {"status": "cancelled"}
-    prog.set("upload", "S3")
-    files = []
-    for p in sorted(out_dir.iterdir()):
-        if p.is_file() and not p.name.startswith("work_"):
+    try:
+        res = _run(w.cfg, w.man(), ereq, out_dir, prog, cancelled=cancelled)
+        if res.get("status") == "cancelled":
+            return {"status": "cancelled"}
+        out = [p for p in sorted(out_dir.iterdir()) if p.is_file() and not p.name.startswith("work_")]
+        total = sum(p.stat().st_size for p in out)
+        if w.max_upload is not None and total > w.max_upload:   # check all before the first upload
+            raise JobLimit(f"export of {total / 1e9:.1f} GB is larger than the upload limit of "
+                           f"{w.max_upload / 1e9:.0f} GB for this job")
+        prog.set("upload", "S3")
+        files = []
+        for p in out:
             key = f"members/exports/{jid}/{p.name}"
-            w.cloud.upload(p, key, content_type(p))
+            w.upload(p, key)
             files.append({"name": p.name, "s3_key": key, "bytes": p.stat().st_size})
-    return {"files": files, "size_px": res.get("size")}
+        return {"files": files, "size_px": res.get("size")}
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)   # the S3 copy is the result; no copy stays on tank
 
 
 def run_composite(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:

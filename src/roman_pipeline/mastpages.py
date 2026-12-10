@@ -154,6 +154,10 @@ class PageCache:
                 run.append(p)
             if run:
                 runs.append(run)
+            from .diskguard import check as _disk_check
+
+            _disk_check(self.dir,
+                        sum(len(r) for r in runs) * PAGE)   # stop before the file system fills
             fd = os.open(self.data, os.O_WRONLY)
             try:
                 for run in runs:

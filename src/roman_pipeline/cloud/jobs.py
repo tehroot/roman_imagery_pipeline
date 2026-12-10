@@ -31,6 +31,31 @@ MAX_BODY_BYTES = 64 * 1024
 FILTER_RE = re.compile(r"^F\d{3,4}[A-Z0-9]{0,3}$")
 SKYCELL_RE = re.compile(r"^\d{3}[pm]\d{2}x\d{2}y\d{2}$")
 KEY_RE = re.compile(r"^[0-9a-f]{16}$")
+PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+# Limits per tier (security review 2026-12-10, F3/F4). The API picks the tier from the caller's
+# Cognito groups ("trusted" or "admins": TRUSTED) and writes the worker's part ("runtime_s",
+# "max_upload_bytes") into the job item; the worker enforces what the item says.
+MEMBER = {"tier": "member", "jobs_per_day": 50, "active_jobs": 3, "max_budget_gb": 20.0,
+          "max_export_side": 16384, "max_upload_bytes": 2 * 10**9,
+          "runtime_s": {"skybox": 600, "composite": 600, "batch": 3600, "export": 3600}}
+TRUSTED = {"tier": "trusted", "jobs_per_day": 500, "active_jobs": 10, "max_budget_gb": 100.0,
+           "max_export_side": MAX_EXPORT_SIDE, "max_upload_bytes": 25 * 10**9,
+           "runtime_s": {"skybox": 21600, "composite": 21600, "batch": 21600, "export": 21600}}
+
+
+def worker_limits(tier: dict, kind: str) -> dict:
+    """The part of a tier that the worker enforces for one job."""
+    return {"tier": tier["tier"], "runtime_s": tier["runtime_s"][kind], "max_upload_bytes": tier["max_upload_bytes"]}
+
+
+# Custom profile objects (F1): known keys only, finite numbers in a range. The name reaches the
+# public catalog, so it must look like a preset name.
+PROFILE_NUM = {"black_sigma": (-10, 10), "q": (0.01, 1000), "stretch_sigma": (0.1, 10000),
+               "max_percentile": (50, 100), "softening_sigma": (0.01, 1000), "smooth_px": (0, 20),
+               "saturation": (0, 10), "gamma": (0.1, 10)}
+PROFILE_MODES = ("rgb", "gray", "chi")
+PROFILE_KEYS = set(PROFILE_NUM) | {"name", "base", "mode", "weights", "psf_match", "doc"}
 
 
 class JobError(ValueError):
@@ -70,6 +95,53 @@ def _filters(v, telescope: str) -> list[str] | None:
     return out
 
 
+def _profile(prof) -> str | dict:
+    if isinstance(prof, str):
+        if not PROFILE_NAME_RE.match(prof):
+            raise JobError("bad profile name")
+        return prof
+    if not isinstance(prof, dict):
+        raise JobError("profile must be a preset name or an object")
+    bad = sorted(set(prof) - PROFILE_KEYS)
+    if bad:
+        raise JobError(f"unknown profile key(s): {', '.join(map(str, bad[:5]))}")
+    out = {}
+    for k in ("name", "base"):
+        if k in prof:
+            if not isinstance(prof[k], str) or not PROFILE_NAME_RE.match(prof[k]):
+                raise JobError(f"profile {k} must match {PROFILE_NAME_RE.pattern}")
+            out[k] = prof[k]
+    if "mode" in prof:
+        if prof["mode"] not in PROFILE_MODES:
+            raise JobError(f"profile mode must be one of {', '.join(PROFILE_MODES)}")
+        out["mode"] = prof["mode"]
+    for k, (lo, hi) in PROFILE_NUM.items():
+        if k in prof:
+            v = prof[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not lo <= v <= hi:
+                raise JobError(f"profile {k} must be a number {lo}..{hi}")
+            out[k] = v
+    if "psf_match" in prof:
+        if not isinstance(prof["psf_match"], bool):
+            raise JobError("profile psf_match must be true or false")
+        out["psf_match"] = prof["psf_match"]
+    if "weights" in prof:
+        w = prof["weights"]
+        if not isinstance(w, dict) or len(w) > 8:
+            raise JobError("profile weights must be an object of at most 8 filters")
+        for f, v in w.items():
+            if not isinstance(f, str) or not FILTER_RE.match(f.upper()):
+                raise JobError(f"bad filter name in profile weights: {str(f)[:20]}")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 <= v <= 100:
+                raise JobError("profile weights must be numbers 0..100")
+        out["weights"] = {f.upper(): v for f, v in w.items()}
+    if "doc" in prof:
+        if not isinstance(prof["doc"], str) or len(prof["doc"]) > 300:
+            raise JobError("profile doc must be text of at most 300 characters")
+        out["doc"] = prof["doc"]
+    return out
+
+
 def _common(spec: dict, limits: dict) -> dict:
     """Fields that all render kinds share, checked and normalised."""
     tel = str(spec.get("telescope") or "roman").lower()
@@ -81,13 +153,8 @@ def _common(spec: dict, limits: dict) -> dict:
         out["filters"] = f
     elif tel == "mix":
         raise JobError("telescope=mix needs filters")
-    prof = spec.get("profile")
-    if prof is not None:
-        if not isinstance(prof, (str, dict)):
-            raise JobError("profile must be a preset name or an object")
-        if isinstance(prof, str) and not re.match(r"^[a-z][a-z0-9_-]{0,31}$", prof):
-            raise JobError("bad profile name")
-        out["profile"] = prof
+    if spec.get("profile") is not None:
+        out["profile"] = _profile(spec["profile"])
     for k in ("fetch", "bands"):
         if k in spec and spec[k] is not None:
             if not isinstance(spec[k], bool):
@@ -117,7 +184,8 @@ def _box(spec: dict, max_side: float) -> dict:
 
 
 def check_spec(kind: str, spec, limits: dict) -> dict:
-    """The normalised spec of a job, or JobError. limits: max_budget_gb."""
+    """The normalised spec of a job, or JobError. limits: a tier (MEMBER, TRUSTED) or a dict with
+    max_budget_gb and optionally max_export_side."""
     if kind not in KINDS:
         raise JobError(f"kind must be one of {', '.join(KINDS)}")
     if not isinstance(spec, dict):
@@ -141,7 +209,7 @@ def check_spec(kind: str, spec, limits: dict) -> dict:
     if kind == "export":
         if spec.get("batch"):
             raise JobError("export of a batch region is not available in the cloud yet; give ra, dec, w, h")
-        box = _box(spec, MAX_EXPORT_SIDE)
+        box = _box(spec, limits.get("max_export_side", MAX_EXPORT_SIDE))
         W = box["width_arcmin"] * 60 / box["scale_arcsec"]
         H = box["height_arcmin"] * 60 / box["scale_arcsec"]
         if W * H > MAX_EXPORT_PX:
@@ -184,13 +252,16 @@ def check_spec(kind: str, spec, limits: dict) -> dict:
     return out
 
 
-def new_job(kind: str, spec: dict, owner: str, owner_name: str, label: str = "", now: float | None = None) -> dict:
+def new_job(kind: str, spec: dict, owner: str, owner_name: str, label: str = "", now: float | None = None,
+            tier: dict | None = None) -> dict:
     """A queued job. "dispatch" puts it in the dispatch-lease index; lease_until = created makes it
-    claimable at once. No "ttl": only a final job expires (aws.Cloud.finish sets it)."""
+    claimable at once. No "ttl": only a final job expires (aws.Cloud.finish sets it).
+    "limits": what the worker enforces (run time, upload bytes), from the caller's tier."""
     now = now or time.time()
     return {"id": "j" + uuid.uuid4().hex[:15], "kind": kind, "owner": owner, "owner_name": owner_name[:120],
             "status": "queued", "label": str(label)[:200], "spec": json.dumps(spec), "created": now,
-            "stage": "queued", "dispatch": "1", "lease_until": now}
+            "stage": "queued", "dispatch": "1", "lease_until": now,
+            "limits": json.dumps(worker_limits(tier or MEMBER, kind))}
 
 
 def view(item: dict, url_for=None) -> dict:

@@ -47,6 +47,9 @@ def _download(url: str, dest: Path, size: int, retries: int = 5) -> None:
 
 
 def _download_unlocked(url: str, dest: Path, size: int, retries: int = 5) -> None:
+    from .diskguard import check as _disk_check
+
+    _disk_check(dest.parent, size or 0)   # stop before the file system fills (diskguard.py)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     last = None

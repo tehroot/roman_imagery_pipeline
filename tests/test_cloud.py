@@ -83,8 +83,8 @@ def call(*a, **k):
 SKY = {"ra": 50.6, "dec": -37.2, "w": 2, "h": 2, "scale": 0.11, "filters": "F213,F158,F062"}
 
 
-def submit(kind="skybox", spec=SKY):
-    code, v = call("POST", "/api/jobs", MEMBER, {"kind": kind, "spec": spec})
+def submit(kind="skybox", spec=SKY, claims=MEMBER):
+    code, v = call("POST", "/api/jobs", claims, {"kind": kind, "spec": spec})
     assert code == 202, v
     return v["id"]
 
@@ -157,7 +157,7 @@ def test_api_submit_view_cancel_quota(aws, monkeypatch):
     # the refused submit wrote no job (quota and job are one transaction)
     assert len(call("GET", "/api/jobs", MEMBER)[1]["jobs"]) == 2
     code, h = call("GET", "/api/health")
-    assert code == 200 and h["online"] is False
+    assert code == 200 and h == {"ok": True, "status": "offline"}
 
 
 # --- worker ------------------------------------------------------------------------------------
@@ -234,7 +234,7 @@ def test_worker_error_empty_and_cancel(aws, tmp_path, monkeypatch):
 def test_cancel_race_claim_refuses_a_flagged_job(aws):
     now = time.time()
     item = jobs.new_job("skybox", SKY, "u-1", "a", now=now - 10)
-    assert aws.submit(item, "u-1", 50, now - 10)
+    assert aws.submit(item, "u-1", 50, now - 10) == "ok"
     assert aws.claim(item["id"], "w1", now - 5, lease_s=1)["attempts"] == 1   # lease ends at now - 4
     aws.request_cancel(item["id"], now)                                         # running: flag only
     assert raw(aws, item["id"])["cancel"] is True
@@ -245,7 +245,7 @@ def test_cancel_race_claim_refuses_a_flagged_job(aws):
 def test_lease_takeover_and_fencing(aws):
     t0 = time.time()
     item = jobs.new_job("skybox", SKY, "u-1", "a", now=t0)
-    assert aws.submit(item, "u-1", 50, t0)
+    assert aws.submit(item, "u-1", 50, t0) == "ok"
     jid = item["id"]
     assert aws.claim(jid, "w1", t0 + 1)["attempts"] == 1
     assert aws.poll(t0 + 100) == []                                  # lease valid: not offered
@@ -270,7 +270,7 @@ def test_attempt_limit_ends_the_job(aws, tmp_path):
 
     t0 = time.time() - 100000
     item = jobs.new_job("skybox", SKY, "u-1", "a", now=t0)
-    assert aws.submit(item, "u-1", 50, t0)
+    assert aws.submit(item, "u-1", 50, t0) == "ok"
     for k in range(MAX_ATTEMPTS):                                    # each run dies without renewing
         assert aws.claim(item["id"], f"w{k}", t0 + 1 + k * 1000)["attempts"] == k + 1
     w = worker(aws, tmp_path, "w-last")
@@ -316,7 +316,8 @@ def test_two_workers_never_run_one_job_twice(aws, tmp_path, monkeypatch):
 
     calls = []
     monkeypatch.setattr(skybox, "render_box", fake_render(calls))
-    ids = [submit("skybox", {**SKY, "ra": 50 + i * 0.1}) for i in range(6)]
+    # 3 members with 2 jobs each (one member may have at most 3 queued or running jobs)
+    ids = [submit("skybox", {**SKY, "ra": 50 + i * 0.1}, {**MEMBER, "sub": f"u-{i % 3}"}) for i in range(6)]
     ws = [worker(aws, tmp_path / f"w{k}", f"w{k}") for k in range(3)]
     results = []
 
@@ -347,4 +348,116 @@ def test_worker_heartbeat_and_health(aws):
     aws.worker_heartbeat("c240", {"job": None}, time.time())
     aws.worker_heartbeat("cloud-gpu-1", {"job": "j1"}, time.time() - 600)
     _, h = call("GET", "/api/health")
-    assert h["online"] is True and h["workers"]["c240"]["online"] and not h["workers"]["cloud-gpu-1"]["online"]
+    assert h == {"ok": True, "status": "online"}                     # public: a status word only
+    assert "c240" not in json.dumps(h) and "j1" not in json.dumps(h)
+
+
+# --- limits (security review 2026-12-10: F1, F3, F4, F5) ---------------------------------------
+
+TRUSTED = {"sub": "u-t", "email": "t@example.org", "cognito:groups": "[trusted]"}
+
+
+def active_n(aws, owner):
+    it = aws.table.get_item(Key={"id": f"a#{owner}"}, ConsistentRead=True).get("Item") or {}
+    return int(it.get("n", 0))
+
+
+def test_active_job_limit_and_release(aws, tmp_path, monkeypatch):
+    from roman_pipeline import skybox
+
+    monkeypatch.setattr(skybox, "render_box", fake_render([]))
+    ids = [submit("skybox", {**SKY, "ra": 50 + i * 0.1}) for i in range(3)]
+    code, v = call("POST", "/api/jobs", MEMBER, {"kind": "skybox", "spec": SKY})
+    assert code == 429 and "3 queued or running" in v["error"] and active_n(aws, "u-1") == 3
+    assert len(call("GET", "/api/jobs", MEMBER)[1]["jobs"]) == 3          # the refused job was not written
+    call("POST", f"/api/jobs/{ids[0]}/cancel", MEMBER)                    # a queued cancel frees a slot
+    assert active_n(aws, "u-1") == 2
+    assert worker(aws, tmp_path).poll_once() == "done"                    # a finished job frees a slot
+    assert active_n(aws, "u-1") == 1
+    assert [submit() for _ in range(2)] and call("POST", "/api/jobs", MEMBER, {"kind": "skybox", "spec": SKY})[0] == 429
+
+
+def test_active_counter_self_repair(aws):
+    aws.set_active("u-1", 3)                                               # drifted: no job is active
+    assert call("POST", "/api/jobs", MEMBER, {"kind": "skybox", "spec": SKY})[0] == 202
+    assert active_n(aws, "u-1") == 1
+
+
+def test_trusted_tier_limits(aws):
+    big = {**SKY, "w": 30, "h": 30, "scale": 0.1}                            # 18000 px per side
+    assert call("POST", "/api/jobs", MEMBER, {"kind": "export", "spec": big})[0] == 400   # member: 16384
+    code, v = call("POST", "/api/jobs", TRUSTED, {"kind": "export", "spec": big})
+    assert code == 202
+    lim = json.loads(raw(aws, v["id"])["limits"])
+    assert lim == {"tier": "trusted", "runtime_s": 21600, "max_upload_bytes": 25 * 10**9}
+    for _ in range(9):
+        assert submit(claims=TRUSTED)                                      # trusted: 10 active jobs
+    assert call("POST", "/api/jobs", TRUSTED, {"kind": "skybox", "spec": SKY})[0] == 429
+    jid = submit()
+    assert json.loads(raw(aws, jid)["limits"]) == {"tier": "member", "runtime_s": 600, "max_upload_bytes": 2 * 10**9}
+
+
+def test_profile_object_is_checked():
+    ok = {"name": "mine", "base": "core", "mode": "rgb", "q": 12, "gamma": 1.2, "psf_match": True,
+          "weights": {"f213": 1.0, "F158": 0.8, "F062": 1.1}, "doc": "a test"}
+    out = jobs.check_spec("skybox", {**SKY, "profile": ok}, LIM)["profile"]
+    assert out["weights"] == {"F213": 1.0, "F158": 0.8, "F062": 1.1} and out["name"] == "mine"
+    bad = [({**ok, "evil": 1}, "unknown profile key"), ({**ok, "name": "<script>"}, "profile name"),
+           ({**ok, "name": "x" * 40}, "profile name"), ({**ok, "gamma": 50}, "gamma"),
+           ({**ok, "q": float("nan")}, "profile q"), ({**ok, "smooth_px": True}, "smooth_px"),
+           ({**ok, "mode": "hdr"}, "mode"), ({**ok, "weights": {"<b>": 1}}, "weights"),
+           ({**ok, "doc": "x" * 301}, "doc"), ({**ok, "psf_match": "yes"}, "psf_match")]
+    for prof, msg in bad:
+        with pytest.raises(jobs.JobError, match=msg):
+            jobs.check_spec("skybox", {**SKY, "profile": prof}, LIM)
+    with pytest.raises(jobs.JobError, match="unknown profile key"):              # the export overlay too
+        jobs.check_spec("export", {**SKY, "overlay": {"telescope": "jwst", "profile": {"x": 1}}}, LIM)
+
+
+def test_time_limit_stops_the_job(aws, tmp_path, monkeypatch):
+    from roman_pipeline import skybox
+
+    def slow_render(cfg, man, req, prog=None, max_fetch_gb=25.0):
+        time.sleep(1.2)
+        prog.set("gpu", "")                                                 # the next progress step
+        raise AssertionError("not reached")
+
+    monkeypatch.setattr(skybox, "render_box", slow_render)
+    jid = submit()
+    aws.table.update_item(Key={"id": jid}, UpdateExpression="SET limits = :l",
+                          ExpressionAttributeValues={":l": json.dumps({"tier": "member", "runtime_s": 1,
+                                                                       "max_upload_bytes": 10**9})})
+    assert worker(aws, tmp_path).poll_once() == "error"
+    v = call("GET", f"/api/jobs/{jid}", MEMBER)[1]
+    assert v["status"] == "error" and "time limit" in v["error"] and active_n(aws, "u-1") == 0
+
+
+def test_upload_limit_and_export_cleanup(aws, tmp_path, monkeypatch):
+    from roman_pipeline import export
+
+    def fake_export(cfg, man, ereq, out_dir, prog, cancelled=lambda: False):
+        out_dir.mkdir(parents=True)
+        (out_dir / "image.tif").write_bytes(b"x" * 5000)
+        return {"status": "done", "size": [10, 10]}
+
+    monkeypatch.setattr(export, "run_export", fake_export)
+    jid = submit("export", SKY)
+    aws.table.update_item(Key={"id": jid}, UpdateExpression="SET limits = :l",
+                          ExpressionAttributeValues={":l": json.dumps({"tier": "member", "runtime_s": 600,
+                                                                       "max_upload_bytes": 1000})})
+    w = worker(aws, tmp_path)
+    assert w.poll_once() == "error"
+    v = call("GET", f"/api/jobs/{jid}", MEMBER)[1]
+    assert "upload limit" in v["error"] and not aws.exists(f"members/exports/{jid}/image.tif")
+    assert not (tmp_path / "products" / "exports" / jid).exists()           # no copy stays on tank
+    jid = submit("export", SKY)                                             # within the limit
+    assert w.poll_once() == "done" and aws.exists(f"members/exports/{jid}/image.tif")
+    assert not (tmp_path / "products" / "exports" / jid).exists()
+
+
+def test_composite_refuses_a_bad_png_name(aws, tmp_path):
+    key = "0123456789abcdef"
+    aws.s3.put_object(Bucket=aws.bucket, Key=f"data/skybox/{key}.json",
+                      Body=json.dumps({"png": "../../../etc/x.png"}).encode())
+    with pytest.raises(ValueError, match="bad PNG name"):
+        worker(aws, tmp_path).fetch_render(key)

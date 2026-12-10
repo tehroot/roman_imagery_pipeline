@@ -5,7 +5,7 @@ Routes (CloudFront sends /api/* here; the JWT authorizer guards all but health):
   GET  /api/jobs                  the caller's jobs (admins: ?owner=<sub>)
   GET  /api/jobs/{id}             one job (owner or admin)
   POST /api/jobs/{id}/cancel
-  GET  /api/health                public: worker heartbeats
+  GET  /api/health                public: {"ok", "status": "online"|"offline"} only (own route throttle)
 """
 
 from __future__ import annotations
@@ -30,10 +30,14 @@ def cloud():
     return _CLOUD
 
 
-def _limits(admin: bool) -> dict:
+def _tier(who: dict) -> dict:
+    """Limits of the caller: TRUSTED for the groups "trusted" and "admins", else MEMBER. The
+    member's daily jobs and download budget come from the stack parameters (environment)."""
+    if who["trusted"]:
+        return dict(jobs.TRUSTED)
     e = os.environ
-    return {"jobs_per_day": int(e.get("ADMIN_JOBS_PER_DAY" if admin else "JOBS_PER_DAY", 500 if admin else 50)),
-            "max_budget_gb": float(e.get("ADMIN_MAX_BUDGET_GB" if admin else "MAX_BUDGET_GB", 100 if admin else 20))}
+    return {**jobs.MEMBER, "jobs_per_day": int(e.get("JOBS_PER_DAY", jobs.MEMBER["jobs_per_day"])),
+            "max_budget_gb": float(e.get("MAX_BUDGET_GB", jobs.MEMBER["max_budget_gb"]))}
 
 
 def _resp(code: int, body) -> dict:
@@ -54,7 +58,8 @@ def _caller(event: dict) -> dict | None:
         return None
     groups = _groups(claims)
     return {"sub": claims["sub"], "name": claims.get("email") or claims.get("username") or claims["sub"],
-            "member": bool(groups & {"members", "admins"}), "admin": "admins" in groups}
+            "member": bool(groups & {"members", "trusted", "admins"}), "admin": "admins" in groups,
+            "trusted": bool(groups & {"trusted", "admins"})}
 
 
 def _url_for(c):
@@ -78,11 +83,10 @@ def _route(event: dict) -> dict:
     path = (event.get("rawPath") or "/").rstrip("/")
     parts = path.split("/")[1:]  # ["api", "jobs", ...]
     if parts[:2] == ["api", "health"]:
+        # Public: a status word only (no worker names, host names or job ids).
         now = time.time()
-        ws = cloud().workers()
-        return _resp(200, {"ok": True, "workers": {n: {**w, "online": now - w.get("seen", 0) < ONLINE_S}
-                                                   for n, w in ws.items()},
-                           "online": any(now - w.get("seen", 0) < ONLINE_S for w in ws.values())})
+        online = any(now - w.get("seen", 0) < ONLINE_S for w in cloud().workers().values())
+        return _resp(200, {"ok": True, "status": "online" if online else "offline"})
     if parts[:2] != ["api", "jobs"]:
         return _resp(404, {"error": "not found"})
     who = _caller(event)
@@ -103,12 +107,23 @@ def _route(event: dict) -> dict:
             raise jobs.JobError("body must be JSON") from None
         if not isinstance(body, dict):
             raise jobs.JobError("body must be an object")
-        lim = _limits(who["admin"])
-        spec = jobs.check_spec(str(body.get("kind", "")), body.get("spec"), lim)
+        tier = _tier(who)
+        spec = jobs.check_spec(str(body.get("kind", "")), body.get("spec"), tier)
         now = time.time()
-        item = jobs.new_job(body["kind"], spec, who["sub"], who["name"], body.get("label", ""), now)
-        if not c.submit(item, who["sub"], lim["jobs_per_day"], now):   # quota + job in one transaction
-            return _resp(429, {"error": f"daily limit of {lim['jobs_per_day']} jobs reached"})
+        item = jobs.new_job(body["kind"], spec, who["sub"], who["name"], body.get("label", ""), now, tier)
+        # Daily quota + active-job slot + job in one transaction.
+        res = c.submit(item, who["sub"], tier["jobs_per_day"], now, tier["active_jobs"])
+        if res == "active":
+            # The counter can drift (a job item that expired or was removed by hand): recount once.
+            n = c.count_active(who["sub"])
+            if n < tier["active_jobs"]:
+                c.set_active(who["sub"], n)
+                res = c.submit(item, who["sub"], tier["jobs_per_day"], now, tier["active_jobs"])
+        if res == "daily":
+            return _resp(429, {"error": f"daily limit of {tier['jobs_per_day']} jobs reached"})
+        if res == "active":
+            return _resp(429, {"error": f"limit of {tier['active_jobs']} queued or running jobs reached; "
+                                        "wait for one to finish or cancel one"})
         return _resp(202, jobs.view(item))
     if len(parts) == 2 and method == "GET":
         q = event.get("queryStringParameters") or {}
@@ -120,6 +135,6 @@ def _route(event: dict) -> dict:
     if len(parts) == 3 and method == "GET":
         return _resp(200, jobs.view(item, _url_for(c)))
     if len(parts) == 4 and parts[3] == "cancel" and method == "POST":
-        c.request_cancel(item["id"], time.time())
+        c.request_cancel(item["id"], time.time(), owner=item["owner"], counted=bool(item.get("counted")))
         return _resp(200, jobs.view(c.get_job(item["id"]), _url_for(c)))
     return _resp(405, {"error": "method not allowed"})

@@ -3,7 +3,7 @@ Transform: AWS::Serverless-2016-10-31
 Description: >
   Roman imagery pipeline, cloud front (docs/cloud-design.md): public site and render cache
   (S3 + CloudFront), invite-only login (Cognito), member job API (HTTP API + Lambda),
-  job table (DynamoDB) and queue (SQS) for the home worker. No compute for renders here.
+  job table (DynamoDB, also the job queue) for the home worker. No compute for renders here.
 
 Metadata:
   AWSToolsMetrics:
@@ -290,6 +290,10 @@ Resources:
     Type: AWS::Cognito::UserPoolGroup
     Properties: {UserPoolId: !Ref UserPool, GroupName: admins, Description: Higher limits; sees all jobs}
 
+  TrustedGroup:        # whitelist for the higher job limits (cloud/jobs.py TRUSTED); no other rights
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {UserPoolId: !Ref UserPool, GroupName: trusted, Description: Higher job limits only}
+
   # --- jobs -------------------------------------------------------------------------------------
   JobsTable:
     Type: AWS::DynamoDB::Table
@@ -311,30 +315,15 @@ Resources:
           Projection: {ProjectionType: KEYS_ONLY}
       TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
 
-  # Unused since 2026-12-09 (the job table is the queue). Removed in a later update: CloudFormation
-  # validation (SQS_QUEUE_IN_USE_REMOVED) refuses the removal of a queue with traffic in the last 24 h.
-  JobsDeadLetterQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  JobsQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      VisibilityTimeout: 300
-      MessageRetentionPeriod: 345600
-      ReceiveMessageWaitTimeSeconds: 20
-      SqsManagedSseEnabled: true
-      RedrivePolicy:
-        deadLetterTargetArn: !GetAtt JobsDeadLetterQueue.Arn
-        maxReceiveCount: 5
-
   # --- API ----------------------------------------------------------------------------------------
   HttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       DefaultRouteSettings: {ThrottlingBurstLimit: 20, ThrottlingRateLimit: 10}
+      # The public health route has its own, lower limit (all callers together; per caller needs WAF),
+      # so a flood of it cannot use up the stage limit that member requests share.
+      RouteSettings:
+        "GET /api/health": {ThrottlingBurstLimit: 5, ThrottlingRateLimit: 2}
       Auth:
         DefaultAuthorizer: Cognito
         Authorizers:
@@ -348,7 +337,7 @@ Resources:
     Type: AWS::Serverless::Function
     Metadata:
       com.aws.cloudformation.Context:
-        why: Member job API; checks the request, counts the quota, writes the job, sends the queue message.
+        why: Member job API; checks the request, counts the quota and the active jobs, writes the job (the table is the queue).
         must: No pipeline imports (Lambda has boto3 only); permissions only through ApiPolicy.
       guard:
         SuppressedRules:

@@ -12,6 +12,9 @@ Table layout (docs/cloud-design.md, "Job protocol"):
   has the condition status = running AND worker = me AND attempts = mine, so a worker that
   lost its job (lease expired, another claim) can never overwrite the new run.
 - quota counters: id = "q#<owner>#<YYYY-MM-DD>", attribute n, ttl.
+- active-job counters: id = "a#<owner>", attribute n = the owner's queued + running jobs that
+  carry "counted". Raised in the submit transaction, lowered in the transaction that ends the
+  job (finish, cancel of a queued job). count_active() recounts from the owner index.
 - worker heartbeats: id = "workers", map attribute w: {name: {...}}.
 - TTL ("ttl") is set only on final jobs (done, empty, error, cancelled): a waiting job never expires.
 """
@@ -60,6 +63,14 @@ def _cond_failed(e: ClientError) -> bool:
     return e.response.get("Error", {}).get("Code") in ("ConditionalCheckFailedException", "PreconditionFailed")
 
 
+def _tx_cond_failed(e: ClientError) -> bool:
+    """A transaction cancelled because the condition of its first item (the job) failed."""
+    if e.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+        return False
+    codes = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
+    return bool(codes) and codes[0] == "ConditionalCheckFailed"
+
+
 def _ttl(now: float) -> int:
     return int(now + JOB_TTL_DAYS * 86400)
 
@@ -78,28 +89,59 @@ class Cloud:
         self.s3 = s.client("s3", **kw)
 
     # --- jobs (API side) ------------------------------------------------------------------
-    def submit(self, item: dict, owner: str, limit: int, now: float) -> bool:
-        """Count one job for the owner today (UTC) and write the job, in one transaction.
-        False when the day's limit is reached (nothing is written)."""
+    def submit(self, item: dict, owner: str, limit: int, now: float, active_limit: int | None = None) -> str:
+        """Count one job for the owner today (UTC), count it as active (if active_limit), and write
+        the job, in one transaction. Returns "ok", "daily" (the day's limit is reached) or
+        "active" (too many queued or running jobs); nothing is written unless "ok"."""
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        tx = [{"Update": {"TableName": self.table_name, "Key": {"id": f"q#{owner}#{day}"},
+                          "UpdateExpression": "ADD n :one SET #ttl = :ttl",
+                          "ConditionExpression": "attribute_not_exists(n) OR n < :lim",
+                          "ExpressionAttributeNames": {"#ttl": "ttl"},
+                          "ExpressionAttributeValues": {":one": 1, ":lim": limit, ":ttl": int(now + 3 * 86400)}}}]
+        if active_limit is not None:
+            item = {**item, "counted": True}
+            tx.append({"Update": {"TableName": self.table_name, "Key": {"id": f"a#{owner}"},
+                                  "UpdateExpression": "ADD n :one",
+                                  "ConditionExpression": "attribute_not_exists(n) OR n < :lim",
+                                  "ExpressionAttributeValues": {":one": 1, ":lim": active_limit}}})
+        tx.append({"Put": {"TableName": self.table_name, "Item": _dec(item),
+                           "ConditionExpression": "attribute_not_exists(id)"}})
         try:
-            self.ddb.transact_write_items(TransactItems=[
-                {"Update": {"TableName": self.table_name, "Key": {"id": f"q#{owner}#{day}"},
-                            "UpdateExpression": "ADD n :one SET #ttl = :ttl",
-                            "ConditionExpression": "attribute_not_exists(n) OR n < :lim",
-                            "ExpressionAttributeNames": {"#ttl": "ttl"},
-                            "ExpressionAttributeValues": {":one": 1, ":lim": limit, ":ttl": int(now + 3 * 86400)}}},
-                {"Put": {"TableName": self.table_name, "Item": _dec(item),
-                         "ConditionExpression": "attribute_not_exists(id)"}},
-            ])
-            return True
+            self.ddb.transact_write_items(TransactItems=tx)
+            return "ok"
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") != "TransactionCanceledException":
                 raise
-            reasons = e.response.get("CancellationReasons") or []
-            if reasons and reasons[0].get("Code") == "ConditionalCheckFailed":
-                return False
+            codes = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
+            if codes and codes[0] == "ConditionalCheckFailed":
+                return "daily"
+            if active_limit is not None and len(codes) > 1 and codes[1] == "ConditionalCheckFailed":
+                return "active"
             raise
+
+    def count_active(self, owner: str) -> int:
+        """The owner's queued and running jobs that count against the active limit (from the
+        owner index; eventually consistent)."""
+        n, kw = 0, {}
+        while True:
+            r = self.table.query(IndexName="owner-created", KeyConditionExpression=Key("owner").eq(owner),
+                                 FilterExpression="(#s = :q OR #s = :r) AND counted = :t",
+                                 ExpressionAttributeNames={"#s": "status"},
+                                 ExpressionAttributeValues={":q": "queued", ":r": "running", ":t": True},
+                                 Select="COUNT", **kw)
+            n += r.get("Count", 0)
+            if "LastEvaluatedKey" not in r:
+                return n
+            kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+
+    def set_active(self, owner: str, n: int) -> None:
+        self.table.put_item(Item={"id": f"a#{owner}", "n": n})
+
+    def _release(self, owner: str) -> dict:
+        """The transaction part that lowers the owner's active-job counter by one."""
+        return {"Update": {"TableName": self.table_name, "Key": {"id": f"a#{owner}"},
+                           "UpdateExpression": "ADD n :m", "ExpressionAttributeValues": {":m": -1}}}
 
     def get_job(self, jid: str) -> dict | None:
         r = self.table.get_item(Key={"id": jid}, ConsistentRead=True).get("Item")
@@ -110,17 +152,22 @@ class Cloud:
                              ScanIndexForward=False, Limit=limit)
         return [_undec(i) for i in r.get("Items", [])]
 
-    def request_cancel(self, jid: str, now: float) -> None:
-        """Queued: cancelled at once (and out of the dispatch index). Running: the cancel flag;
-        the worker stops at its next check, and no new claim takes the job."""
+    def request_cancel(self, jid: str, now: float, owner: str | None = None, counted: bool = False) -> None:
+        """Queued: cancelled at once (and out of the dispatch index; a counted job also releases
+        the owner's active-job slot in the same transaction). Running: the cancel flag; the
+        worker stops at its next check, and no new claim takes the job."""
+        upd = {"TableName": self.table_name, "Key": {"id": jid},
+               "UpdateExpression": "SET #s = :c, finished = :t, stage = :c, #ttl = :ttl REMOVE dispatch",
+               "ConditionExpression": "#s = :q", "ExpressionAttributeNames": {"#s": "status", "#ttl": "ttl"},
+               "ExpressionAttributeValues": {":c": "cancelled", ":q": "queued", ":t": _dec(now), ":ttl": _ttl(now)}}
         try:
-            self.table.update_item(
-                Key={"id": jid}, UpdateExpression="SET #s = :c, finished = :t, stage = :c, #ttl = :ttl REMOVE dispatch",
-                ConditionExpression="#s = :q", ExpressionAttributeNames={"#s": "status", "#ttl": "ttl"},
-                ExpressionAttributeValues={":c": "cancelled", ":q": "queued", ":t": _dec(now), ":ttl": _ttl(now)})
+            if counted and owner:
+                self.ddb.transact_write_items(TransactItems=[{"Update": upd}, self._release(owner)])
+            else:
+                self.table.update_item(**{k: v for k, v in upd.items() if k != "TableName"})
             return
         except ClientError as e:
-            if not _cond_failed(e):
+            if not (_cond_failed(e) or _tx_cond_failed(e)):
                 raise
         try:
             self.table.update_item(Key={"id": jid}, UpdateExpression="SET cancel = :y",
@@ -181,8 +228,9 @@ class Cloud:
             raise
 
     def finish(self, jid: str, worker: str, attempt: int, status: str, now: float, result: dict | None = None,
-               error: str | None = None) -> bool:
-        """End this run: final status, out of the dispatch index, TTL set. Fenced like progress()."""
+               error: str | None = None, owner: str | None = None, counted: bool = False) -> bool:
+        """End this run: final status, out of the dispatch index, TTL set. Fenced like progress().
+        A counted job also releases the owner's active-job slot, in the same transaction."""
         cond, names, vals = self._fenced(worker, attempt)
         expr = "SET #st = :s, finished = :t, stage = :s, #ttl = :ttl"
         vals = {**vals, ":s": status, ":t": _dec(now), ":ttl": _ttl(now)}
@@ -195,13 +243,17 @@ class Cloud:
             expr += ", #err = :e"
             names["#err"] = "error"
             vals[":e"] = error[:4000]
+        upd = {"Key": {"id": jid}, "UpdateExpression": expr + " REMOVE dispatch", "ConditionExpression": cond,
+               "ExpressionAttributeNames": names, "ExpressionAttributeValues": vals}
         try:
-            self.table.update_item(Key={"id": jid}, UpdateExpression=expr + " REMOVE dispatch",
-                                   ConditionExpression=cond, ExpressionAttributeNames=names,
-                                   ExpressionAttributeValues=vals)
+            if counted and owner:
+                self.ddb.transact_write_items(TransactItems=[
+                    {"Update": {"TableName": self.table_name, **upd}}, self._release(owner)])
+            else:
+                self.table.update_item(**upd)
             return True
         except ClientError as e:
-            if _cond_failed(e):
+            if _cond_failed(e) or _tx_cond_failed(e):
                 return False
             raise
 
