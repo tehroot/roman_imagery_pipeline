@@ -242,6 +242,10 @@ Resources:
           FrameOptions: {FrameOption: DENY, Override: true}
           ReferrerPolicy: {ReferrerPolicy: strict-origin-when-cross-origin, Override: true}
           ContentSecurityPolicy: {ContentSecurityPolicy: !Ref SiteContentSecurityPolicy, Override: true}
+        # The owner's decision (2026-12-10): no crawling (robots.txt in the site build) and no indexing.
+        CustomHeadersConfig:
+          Items:
+            - {Header: X-Robots-Tag, Value: "noindex, nofollow", Override: true}
 
   ApiCachePolicy:
     Type: AWS::CloudFront::CachePolicy
