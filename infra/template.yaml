@@ -190,6 +190,12 @@ Resources:
           - Id: api
             DomainName: !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
             CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
+          # CDS HiPS sky surveys (DSS, 2MASS, Pan-STARRS, WISE, Mellinger), cached here: the tiles are
+          # slow from Strasbourg; Origin Shield (Paris) asks CDS once per tile, not once per edge.
+          - Id: cds
+            DomainName: alasky.cds.unistra.fr
+            CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
+            OriginShield: {Enabled: true, OriginShieldRegion: eu-west-3}
         # Everything else, the app's own ./data/*.json included, comes from the site build (site/):
         # a site deploy (s3 sync --delete into site/) can never remove worker output.
         DefaultCacheBehavior:
@@ -217,6 +223,16 @@ Resources:
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
             ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          - PathPattern: /hips-cds/*                                # CDS sky tiles, same origin for the app
+            TargetOriginId: cds
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref CdsCachePolicy
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            FunctionAssociations:
+              - {EventType: viewer-request, FunctionARN: !GetAtt CdsPathFunction.FunctionMetadata.FunctionARN}
           - PathPattern: /api/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
@@ -246,6 +262,37 @@ Resources:
         CustomHeadersConfig:
           Items:
             - {Header: X-Robots-Tag, Value: "noindex, nofollow", Override: true}
+
+  CdsPathFunction:
+    Type: AWS::CloudFront::Function
+    Condition: UseCloudFront
+    Properties:
+      Name: !Sub "${AWS::StackName}-hips-cds-prefix"
+      AutoPublish: true
+      FunctionConfig: {Comment: "Strip /hips-cds from the path before the CDS origin", Runtime: cloudfront-js-2.0}
+      FunctionCode: |
+        function handler(event) {
+          var r = event.request;
+          if (r.uri.indexOf('/hips-cds/') === 0) { r.uri = r.uri.substring(9); }
+          return r;
+        }
+
+  CdsCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Condition: UseCloudFront
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub "${AWS::StackName}-hips-cds"
+        Comment: CDS HiPS tiles do not change; the origin sends no Cache-Control (DefaultTTL applies)
+        MinTTL: 86400
+        DefaultTTL: 2592000
+        MaxTTL: 31536000
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          CookiesConfig: {CookieBehavior: none}
+          HeadersConfig: {HeaderBehavior: none}
+          QueryStringsConfig: {QueryStringBehavior: none}
 
   ApiCachePolicy:
     Type: AWS::CloudFront::CachePolicy
