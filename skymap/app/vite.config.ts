@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import http from 'node:http'
+import https from 'node:https'
 import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig, loadEnv, type Connect, type Plugin } from 'vite'
@@ -8,7 +9,7 @@ const DEV_PORT = 5174
 const PREVIEW_PORT = 4174
 /** The page origins of the dev and preview servers. The live tiles load under the other loopback name (src/skybox.ts). */
 const APP_ORIGINS = ['127.0.0.1', 'localhost'].flatMap((h) => [DEV_PORT, PREVIEW_PORT].map((p) => `http://${h}:${p}`))
-const PROXIED = /^\/(skybox-api|roman-hips)(\/|$)/
+const PROXIED = /^\/(skybox-api|roman-hips|hips-cds)(\/|$)/
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 /**
@@ -77,6 +78,8 @@ export default defineConfig(({ mode }) => {
   // connections do not. 16 per target, so the job long polls (?wait=20 and 60) leave room for file downloads.
   const agent = () => new http.Agent({ keepAlive: true, maxSockets: 16 })
   const proxy = {
+    // CDS sky surveys (HiPS tiles) at the same path as on the public site, where CloudFront caches them (src/SkyView.tsx)
+    '/hips-cds': { target: 'https://alasky.cds.unistra.fr', changeOrigin: true, secure: true, agent: new https.Agent({ keepAlive: true, maxSockets: 16 }), rewrite: (p: string) => p.replace(/^\/hips-cds/, '') },
     '/roman-hips': { target: hipsTarget, changeOrigin: true, agent: agent(), rewrite: (p: string) => p.replace(/^\/roman-hips/, '') },
     '/skybox-api': {
       target: apiTarget,

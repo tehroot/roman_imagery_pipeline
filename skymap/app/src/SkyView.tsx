@@ -90,12 +90,20 @@ export const WIDE_SURVEY = 'P/Mellinger/color'
  * (alaskybis.cds.unistra.fr) does not answer from this network, and then the survey does not load
  * ("does not refer to a found CDS ID", NetworkError). A direct URL needs no lookup.
  */
+/**
+ * Where the CDS tiles come from: by default ./hips-cds/ on the app's own server. On the public site CloudFront
+ * caches alasky.cds.unistra.fr there (each tile from Strasbourg took about 760 ms, a cached one about 80 ms, and
+ * the visitor's browser does not contact a third party); the dev and preview servers proxy the same path.
+ * VITE_CDS_HIPS_URL (build time) sets another base, for example https://alasky.cds.unistra.fr for a server
+ * without that path. An absolute URL: Aladin takes a string without a scheme as a survey ID.
+ */
+const CDS_HIPS = ((import.meta.env.VITE_CDS_HIPS_URL as string | undefined) ?? new URL(`${import.meta.env.BASE_URL}hips-cds`, window.location.href).toString()).replace(/\/$/, '')
 const SURVEY_HIPS: Record<string, { url: string; name: string; maxOrder: number; cooFrame: 'ICRS' | 'galactic' }> = {
-  'P/Mellinger/color': { url: 'https://alasky.cds.unistra.fr/MellingerRGB', name: 'Mellinger color', maxOrder: 4, cooFrame: 'galactic' },
-  'P/DSS2/color': { url: 'https://alasky.cds.unistra.fr/DSS/DSSColor', name: 'DSS2 color', maxOrder: 9, cooFrame: 'ICRS' },
-  'P/2MASS/color': { url: 'https://alasky.cds.unistra.fr/2MASS/Color', name: '2MASS color', maxOrder: 9, cooFrame: 'ICRS' },
-  'P/PanSTARRS/DR1/color-z-zg-g': { url: 'https://alasky.cds.unistra.fr/Pan-STARRS/DR1/color-z-zg-g', name: 'Pan-STARRS DR1 color', maxOrder: 11, cooFrame: 'ICRS' },
-  'P/allWISE/color': { url: 'https://alasky.cds.unistra.fr/AllWISE/RGB-W4-W2-W1', name: 'AllWISE color', maxOrder: 8, cooFrame: 'ICRS' },
+  'P/Mellinger/color': { url: `${CDS_HIPS}/MellingerRGB`, name: 'Mellinger color', maxOrder: 4, cooFrame: 'galactic' },
+  'P/DSS2/color': { url: `${CDS_HIPS}/DSS/DSSColor`, name: 'DSS2 color', maxOrder: 9, cooFrame: 'ICRS' },
+  'P/2MASS/color': { url: `${CDS_HIPS}/2MASS/Color`, name: '2MASS color', maxOrder: 9, cooFrame: 'ICRS' },
+  'P/PanSTARRS/DR1/color-z-zg-g': { url: `${CDS_HIPS}/Pan-STARRS/DR1/color-z-zg-g`, name: 'Pan-STARRS DR1 color', maxOrder: 11, cooFrame: 'ICRS' },
+  'P/allWISE/color': { url: `${CDS_HIPS}/AllWISE/RGB-W4-W2-W1`, name: 'AllWISE color', maxOrder: 8, cooFrame: 'ICRS' },
 }
 
 /** An Aladin image layer for a survey ID; unknown IDs fall back to Aladin's own lookup. */

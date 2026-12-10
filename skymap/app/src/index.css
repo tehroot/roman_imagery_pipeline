@@ -287,3 +287,7 @@ a.action { text-decoration: none; }
 .depth-visits { max-height: 220px; overflow-y: auto; }
 .depth-visits .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: baseline; }
 .server-dl { display: flex; flex-direction: column; gap: 1px; margin: 0 0 8px; }
+.credits { margin: 4px 0 0; padding-left: 14px; }
+.credits li { margin: 2px 0; }
+.credits details { margin: 2px 0 4px; color: var(--muted); }
+.credits summary { cursor: pointer; }

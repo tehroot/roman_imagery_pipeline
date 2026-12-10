@@ -3005,6 +3005,48 @@ function Legend({ depth, groups }: { depth: boolean; groups: boolean }) {
   )
 }
 
+/**
+ * Credits of the CDS sky surveys, from each survey's HiPS properties file (obs_copyright, obs_copyright_url,
+ * bib_reference_url, obs_ack; read 2026-12-10). The site caches and serves these tiles, so it shows them all.
+ */
+const SURVEY_CREDITS: { name: string; copyright: string; terms: string; ref: string; ack?: string }[] = [
+  {
+    name: 'Mellinger color (wide fields)',
+    copyright: 'Copyright 2000-2017 Axel Mellinger. All rights reserved. HiPS by CDS',
+    terms: 'http://www.milkywaysky.com/',
+    ref: 'https://adsabs.harvard.edu/abs/2009PASP..121.1180M/abstract',
+  },
+  {
+    name: 'DSS2 color',
+    copyright: 'Digitized Sky Survey - STScI/NASA, colored and HEALPixed by CDS',
+    terms: 'http://archive.stsci.edu/dss/copyright.html',
+    ref: 'https://adsabs.harvard.edu/abs/1996ASPC..101...88L/abstract',
+    ack:
+      'The Digitized Sky Surveys were produced at the Space Telescope Science Institute under U.S. Government grant NAG W-2166. The images of these surveys are based on photographic data obtained using the Oschin Schmidt Telescope on Palomar Mountain and the UK Schmidt Telescope. The plates were processed into the present compressed digital form with the permission of these institutions. The National Geographic Society - Palomar Observatory Sky Atlas (POSS-I) was made by the California Institute of Technology with grants from the National Geographic Society. The Second Palomar Observatory Sky Survey (POSS-II) was made by the California Institute of Technology with funds from the National Science Foundation, the National Geographic Society, the Sloan Foundation, the Samuel Oschin Foundation, and the Eastman Kodak Corporation. The Oschin Schmidt Telescope is operated by the California Institute of Technology and Palomar Observatory. The UK Schmidt Telescope was operated by the Royal Observatory Edinburgh, with funding from the UK Science and Engineering Research Council (later the UK Particle Physics and Astronomy Research Council), until 1988 June, and thereafter by the Anglo-Australian Observatory. The blue plates of the southern Sky Atlas and its Equatorial Extension (together known as the SERC-J), as well as the Equatorial Red (ER), and the Second Epoch [red] Survey (SES) were all taken with the UK Schmidt. Supplemental funding for sky-survey work at the ST ScI is provided by the European Southern Observatory.',
+  },
+  {
+    name: '2MASS color',
+    copyright: 'University of Massachusetts and IPAC/Caltech. HiPS by CDS',
+    terms: 'http://www.ipac.caltech.edu/2mass/',
+    ref: 'https://ui.adsabs.harvard.edu/abs/2006AJ....131.1163S/abstract',
+  },
+  {
+    name: 'Pan-STARRS DR1 color',
+    copyright: 'PS1 Science Consortium; image data from MAST at STScI. HiPS by CDS',
+    terms: 'http://panstarrs.stsci.edu/',
+    ref: 'https://ui.adsabs.harvard.edu/abs/2016arXiv161205560C',
+    ack: 'Images data retrieved from the Mikulski Archive for Space Telescopes (MAST) at STScI. Thanks to Clara Brasseur for her help.',
+  },
+  {
+    name: 'AllWISE color',
+    copyright: 'IPAC/NASA, HEALPixed by CDS',
+    terms: 'http://wise2.ipac.caltech.edu/docs/release/allsky/',
+    ref: 'http://adsabs.harvard.edu/abs/2010AJ....140.1868W',
+    ack:
+      'This Progressive Survey distribution makes use of data products from the Wide-field Infrared Survey Explorer, which is a joint project of the University of California, Los Angeles, and the Jet Propulsion Laboratory/California Institute of Technology, and NEOWISE, which is a project of the Jet Propulsion Laboratory/California Institute of Technology. WISE and NEOWISE are funded by the National Aeronautics and Space Administration.',
+  },
+]
+
 const Sources = memo(function Sources({ data }: { data: SkyData }) {
   return (
     <section className="block sources">
@@ -3022,8 +3064,28 @@ const Sources = memo(function Sources({ data }: { data: SkyData }) {
           (observer JWST). The schedule is a plan, not telemetry.
         </li>
         <li>
-          Sky images: CDS HiPS surveys through Aladin Lite v3 (WebGL2). Wide fields use the Mellinger color mosaic (A. Mellinger); zoomed-in fields
-          use the detail image you select.
+          Sky images: HiPS surveys of CDS (CNRS/Unistra, Strasbourg), shown with Aladin Lite v3. Wide fields use the Mellinger color mosaic; zoomed-in
+          fields use the detail image you select. This site caches the tiles (CloudFront) and serves them from its own address.
+          <ul className="credits">
+            {SURVEY_CREDITS.map((c) => (
+              <li key={c.name}>
+                {c.name}: {c.copyright}.{' '}
+                <a href={c.terms} target="_blank" rel="noreferrer">
+                  Terms
+                </a>
+                {' · '}
+                <a href={c.ref} target="_blank" rel="noreferrer">
+                  Reference
+                </a>
+                {c.ack && (
+                  <details>
+                    <summary>Acknowledgement</summary>
+                    {c.ack}
+                  </details>
+                )}
+              </li>
+            ))}
+          </ul>
         </li>
         <li>
           Pipeline imagery: HiPS tile sets that src/roman_pipeline/hips.py makes from the local mosaics (STScI L3 coadds, stretched on the

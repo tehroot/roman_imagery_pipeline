@@ -367,10 +367,30 @@ box from the Roman L3 coadds on demand; the GPU part runs on a separate GPU host
 
 ## Background surveys
 
-The app gives Aladin direct HiPS URLs on `alasky.cds.unistra.fr`
-(`SURVEY_HIPS` in `SkyView.tsx`), not survey IDs. With an ID, Aladin first asks a
-MocServer mirror for the URL, and the mirror `alaskybis.cds.unistra.fr` does not
-answer from this network (checked 2026-12-09): then the sky does not load.
+The app gives Aladin direct HiPS URLs (`SURVEY_HIPS` in `SkyView.tsx`), not
+survey IDs. With an ID, Aladin first asks a MocServer mirror for the URL, and the
+mirror `alaskybis.cds.unistra.fr` does not answer from this network (checked
+2026-12-09): then the sky does not load.
+
+The URLs start with `./hips-cds/` on the app's own server, not with
+`https://alasky.cds.unistra.fr` (user decision, 2026-12-10):
+
+- Public site: CloudFront caches `alasky.cds.unistra.fr` at `/hips-cds/*`
+  (infra template, pipeline session). Measured on the live site before the
+  change: 44 tile requests to alasky at start-up (6.5 MB, median 762 ms each,
+  against 84 ms for a file from CloudFront) and 111 in a tour of 5 zooms. A
+  cached tile comes from the nearest CloudFront edge, and the visitor's browser
+  does not contact a third party.
+- Dev and preview servers: a proxy at the same path (`vite.config.ts`, with
+  the same guard as the other proxies). Test: 155 tile requests through
+  `/hips-cds/`, none direct to alasky.
+- `VITE_CDS_HIPS_URL` at build time sets another base, for example
+  `https://alasky.cds.unistra.fr` for a server without that path.
+- The CSP still lists alasky in `img-src` and `connect-src`. It goes out in a
+  later change of `csp.txt` and the template together, after a check that no
+  request goes there directly.
+- CDS asks for an acknowledgement; the Sources section of the app names CDS and
+  the survey authors.
 
 ## Roman image layers in Aladin: rules (from a fixed bug, 2026-12-09)
 
