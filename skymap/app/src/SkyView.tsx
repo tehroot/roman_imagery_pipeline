@@ -217,6 +217,18 @@ function scheduleState(v: ScheduleVisit, now: number): 'now' | 'next' | 'past' {
   return s > now ? 'next' : 'past'
 }
 
+/** How many times each image layer key was added: the URL of the next add (README: no URL is added twice). */
+const layerAdds = new Map<string, number>()
+function versionedUrl(url: string, adds: Map<string, number>, key: string): string {
+  const n = adds.get(key) ?? 0
+  adds.set(key, n + 1)
+  return n === 0 ? url : `${url}${url.includes('?') ? '&' : '?'}v=${n}`
+}
+/** Remove an image layer by its layer name. (aladin.removeLayer removes only graphic overlays and catalogues.) */
+function dropImageLayer(aladin: Any, name: string) {
+  aladin.removeImageLayer(name)
+}
+
 export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, renders, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
   const divRef = useRef<HTMLDivElement>(null)
   const al = useRef<Any>(null)
@@ -1144,10 +1156,17 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       )
     }
     const want = new Set(renders.filter((r) => r.shown && r.pngUrl && r.result?.wcs).map((r) => r.id))
-    // as the HiPS layers: never remove an image layer (a re-added URL draws holes in Aladin 3.9.5); hide it
+    // A hidden render gives its layer back (each full-size PNG holds about 18 MB of browser memory). Aladin 3.9.5
+    // draws holes when the same URL is added again after a remove (README), so each new layer of a render gets
+    // its own URL (?v=n); the file server ignores the query.
+    for (const id of Object.keys(renderLayers.current)) {
+      if (want.has(id)) continue
+      dropImageLayer(aladin, `skybox:${id}`)
+      delete renderLayers.current[id]
+    }
     for (const r of renders) {
       if (want.has(r.id) && !renderLayers.current[r.id]) {
-        const img = A.image(fileUrl(r.pngUrl!), {
+        const img = A.image(versionedUrl(fileUrl(r.pngUrl!), layerAdds, `skybox:${r.id}`), {
           name: `${r.req.telescope === 'jwst' ? 'JWST' : 'Roman'} skybox ${r.req.profile} ${r.id}`,
           // the API WCS as delivered: Aladin takes PNG row 0 as the top (checked, see skybox.ts aladinWcs)
           wcs: aladinWcs(r.result!.wcs, false),
@@ -1157,23 +1176,26 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         renderLayers.current[r.id] = img
       }
     }
-    for (const [id, img] of Object.entries(renderLayers.current)) img.setOpacity(want.has(id) ? 1 : 0)
   }, [ready, renders])
 
-  // ---- stitched exports: one image layer per shown export PNG (made once, hidden by opacity, as the renders)
+  // ---- stitched exports: one image layer per shown export PNG; a hidden export gives its layer back (as the renders)
   const exportLayers = useRef<Record<string, Any>>({})
   useEffect(() => {
     if (!ready) return
+    const on = new Set(exportImages.filter((e) => e.shown).map((e) => e.id))
+    for (const id of Object.keys(exportLayers.current)) {
+      if (on.has(id)) continue
+      dropImageLayer(al.current, `export:${id}`)
+      delete exportLayers.current[id]
+    }
     for (const e of exportImages) {
       if (e.shown && !exportLayers.current[e.id]) {
         // the export WCS has the skybox convention (FITS rows): the same call as a render (see skybox.ts aladinWcs)
-        const img = A.image(e.url, { name: `Stitched export ${e.id}`, wcs: aladinWcs(e.wcs, false), imgFormat: 'png' })
+        const img = A.image(versionedUrl(e.url, layerAdds, `export:${e.id}`), { name: `Stitched export ${e.id}`, wcs: aladinWcs(e.wcs, false), imgFormat: 'png' })
         al.current.setOverlayImageLayer(img, `export:${e.id}`)
         exportLayers.current[e.id] = img
       }
     }
-    const on = new Set(exportImages.filter((e) => e.shown).map((e) => e.id))
-    for (const [id, img] of Object.entries(exportLayers.current)) img.setOpacity(on.has(id) ? 1 : 0)
   }, [ready, exportImages])
 
   // ---- the selected region and its planned tiles

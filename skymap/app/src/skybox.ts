@@ -531,11 +531,20 @@ export function dataFields(cells: RenderableCell[]): DataField[] {
   const d2r = Math.PI / 180
   const sep = (a: number, b: number, c: number, d: number) =>
     Math.acos(Math.min(1, Math.sin(b * d2r) * Math.sin(d * d2r) + Math.cos(b * d2r) * Math.cos(d * d2r) * Math.cos((a - c) * d2r))) / d2r
+  // The first group (in creation order) of the same program whose first member is within FIELD_DEG; the groups
+  // are kept per program, so a cell is tested only against the groups of its own program
   const groups: RenderableCell[][] = []
+  const byProgram = new Map<number, RenderableCell[][]>()
   for (const c of cells) {
-    const g = groups.find((g) => g[0].program === c.program && sep(g[0].ra, g[0].dec, c.ra, c.dec) < FIELD_DEG)
+    let mine = byProgram.get(c.program)
+    if (!mine) byProgram.set(c.program, (mine = []))
+    const g = mine.find((g) => sep(g[0].ra, g[0].dec, c.ra, c.dec) < FIELD_DEG)
     if (g) g.push(c)
-    else groups.push([c])
+    else {
+      const ng = [c]
+      mine.push(ng)
+      groups.push(ng)
+    }
   }
   return groups
     .map((g) => {

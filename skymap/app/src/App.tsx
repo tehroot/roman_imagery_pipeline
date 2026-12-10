@@ -232,9 +232,6 @@ export default function App() {
   const [dynList, setDynList] = useState<skybox.DynamicLayer[]>([])
   const [dynOn, setDynOn] = useState(true)
   const [dynLayer, setDynLayer] = useState('core__F213-F158-F062')
-  useEffect(() => {
-    skybox.dynamicLayers().then(setDynList)
-  }, [])
   const dynUrl = dynOn ? (dynList.find((d) => d.layer === dynLayer)?.url ?? null) : null
   // memoised: a new array at each render would re-run the SkyView effects that depend on it
   const shownIds = useMemo(() => imageryShown ?? defaultShown(data?.imagery.products ?? []), [imageryShown, data])
@@ -254,8 +251,11 @@ export default function App() {
   const [api, setApi] = useState<{ ok: boolean; detail: string } | null>(null)
   const [presets, setPresets] = useState<skybox.ProfilePreset[]>([])
   useEffect(() => {
-    skybox.health().then(setApi)
-    skybox.profiles(['F213', 'F158', 'F062']).then(setPresets, () => setPresets([]))
+    // The live tiles start after /health and /profiles: else these small calls wait 6-11 s behind the tile
+    // requests at the API (measured 2026-12-10), and the render buttons wait for /health.
+    Promise.allSettled([skybox.health().then(setApi), skybox.profiles(['F213', 'F158', 'F062']).then(setPresets, () => setPresets([]))]).then(() =>
+      skybox.dynamicLayers().then(setDynList),
+    )
   }, [])
   const viewRef = useRef<(() => ViewState) | null>(null)
   const [renders, setRenders] = useState<RenderJob[]>([])

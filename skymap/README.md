@@ -466,6 +466,19 @@ off (`log: false`: it sends the page URL and the referrer). The fonts (Inter, Sp
 JetBrains Mono; SIL Open Font License, `@fontsource`) are in the build, so the
 app calls no font service.
 
+### No crawling, no indexing
+
+The public site asks all crawlers not to crawl or index it, and not to use its
+content for AI training (user decision, 2026-12-10). Three layers:
+
+- `public/robots.txt` (in the build, at the site root): `Disallow: /` for all
+  user agents, and the main AI and data crawlers by name.
+- `<meta name="robots" content="noindex, nofollow">` in `index.html`.
+- The CloudFront header `X-Robots-Tag: noindex, nofollow` (infra template,
+  pipeline session).
+
+robots.txt has no domain name: the repo is public.
+
 ### Content-Security-Policy
 
 `skymap/app/csp.txt` holds the policy of the public site, on one line. The
@@ -550,9 +563,18 @@ Upload the footprint data from the Mac with your own AWS login, after each run
 of `build_footprints.py`:
 
 ```bash
-aws s3 sync skymap/app/public/data/ "s3://$BUCKET/site/data/" --exclude "sky/*" --cache-control no-cache
+aws s3 sync skymap/app/public/data/ "s3://$BUCKET/site/data/" --exclude "sky/*" --exclude "roman_visits.json" --cache-control no-cache
+gzip -9 -n -c skymap/app/public/data/roman_visits.json > /tmp/roman_visits.json.gz
+aws s3 cp /tmp/roman_visits.json.gz "s3://$BUCKET/site/data/roman_visits.json" --content-encoding gzip --content-type application/json --cache-control no-cache
 aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/data/*"
 ```
+
+`roman_visits.json` (12.5 MB) is larger than the CloudFront compression limit
+(10,000,000 bytes), so CloudFront would send it without gzip. Thus the sync
+leaves it out, and the next command uploads a gzip copy (about 3.0 MB) with
+`Content-Encoding: gzip`. A later sync cannot overwrite it, because the sync
+excludes it. `-n` leaves the name and time out of the gzip header, so the same
+input gives the same bytes. All browsers accept gzip.
 
 CloudFront accepts `*` only at the end of an invalidation path, so the path is
 `/data/*`.
@@ -662,6 +684,24 @@ Start-up, measured earlier in headless Chrome (Apple M2 Pro):
   overlays now, last refresh), `window.__skyOutlineBuildMs`, `window.__skyPick`, `window.__skyCellMoc`
   (skycell state maps: worker, main thread and total ms), `window.aladin`.
 
+### Profile of 2026-12-10 (native Chrome, production build)
+
+Pan and zoom run at the 60 Hz limit: 15.8-16.7 ms median per frame in the LMC,
+COSMOS and an empty field at 40° to 0.5°, and an outline refresh costs 0-7 ms
+with up to 5,558 outlines. React costs little: 0-16 ms over 20 zoom steps. The
+costs are in memory, data size and start-up:
+
+| Finding | Change |
+|---|---|
+| A hidden render or export kept its Aladin image layer (only opacity 0). | The layer is removed (`removeImageLayer` by name; `removeLayer` removes only graphic overlays and catalogues). When it shows again, the image gets a new URL (`?v=n`), because Aladin draws holes when the same URL is added again. Test: 20 layers to 0 after hide; 3 shown again draw correctly. |
+| `/health` and `/profiles` answered after 6-11 s: they waited behind the live tile requests at the API. | The live tiles start after both answer: now 0.3-1.4 s and 0.4-2.3 s. |
+| `roman_visits.json` (12.5 MB) is above the CloudFront compression limit. | The data sync uploads a gzip copy (see "AWS deploy"). |
+| The field list grouping searched all groups for each of the 53,000 skycell rows. | The groups are kept per program: 36.7 ms with the field statistics, against 37 ms before for the search alone. The result is the same (checked on the live list and on test points near the poles and at RA 0°). |
+
+Open, not changed: `/renderable` is 17 MB of JSON (144 ms parse on the main
+thread); the bundle is 2.96 MB (940 kB gzip), of which Aladin Lite is 2.6 MB;
+the Roman hull build is one task of about 124 ms in the idle prewarm.
+
 ### Revisit depth (2026-12-10)
 
 "Revisit depth (visits per position)" in the Layers tab shows how many visits
@@ -691,7 +731,11 @@ Roman and JWST coverage switches still choose the telescope). Off by default.
   coverage fills do.
 - Measured 2026-12-10 (headless Chrome, LMC): frame time while the view moves
   16.7 ms median with the layer off and on, at 8° and at 40°; a click list
-  30-70 ms (1,474 Roman visits at the deepest point).
+  30-70 ms (1,474 Roman visits at the deepest point). These runs used Chrome
+  under Rosetta (x86_64), where page JavaScript runs about 20 times slower, so
+  the click time is an upper limit. Use native Chrome for measurements: on an
+  Apple silicon Mac, start it with `arch -arm64`; puppeteer can start the x86_64
+  build.
 
 ### JWST visits grouped by program (2026-12-10)
 
@@ -723,10 +767,10 @@ for each visit. Off: each visit as before.
   instruments and the most common targets, and lists the visits newest first.
   A click on a visit in the list opens that visit. A click on an overlap region
   still selects the overlap region (it draws on top).
-- Measured 2026-12-10 (headless Chrome, dev server, 3 runs): frame time while
-  the view moves in COSMOS at 2°: 16.5 ms median grouped, 20.5-21 ms per visit
-  (one frame of 470 ms). At 8° in COSMOS, and at 2° and 8° in the LMC: 16.6-16.7
-  ms in both modes.
+- Measured 2026-12-10 (headless Chrome, native arm64, dev server, 3 runs):
+  frame time while the view moves in COSMOS at 2°: 16.6 ms median grouped,
+  19.8-20.2 ms per visit. At 8° in COSMOS, and at 2° and 8° in the LMC:
+  16.6-16.7 ms in both modes. A click inside a group opens its card in 25-49 ms.
 
 ### Skycell hover and click (2026-12-09)
 
