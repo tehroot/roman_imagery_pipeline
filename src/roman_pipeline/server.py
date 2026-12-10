@@ -39,7 +39,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 
 from .config import load_config
 from .manifest import Manifest
-from .skybox import BoxRequest, Progress, daemon_health, local_cells, render_box
+from .skybox import BoxRequest, Progress, daemon_health, local_cells, render_box, snap_request
 
 log = logging.getLogger("roman_pipeline.server")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -86,6 +86,14 @@ def _req(ra: float, dec: float, w: float, h: float, scale: float, filters: str |
         raise HTTPException(400, str(e)) from e
 
 
+def _snapped(req: BoxRequest, snap: bool) -> tuple[BoxRequest, dict | None]:
+    """The grid-aligned request (render-cache hits) and the request as asked, or (req, None)."""
+    if not snap:
+        return req, None
+    s = snap_request(req)
+    return s, (asdict(req) if s != req else None)
+
+
 def _run(job_id: str, req: BoxRequest) -> None:
     job = JOBS[job_id]
     job["status"] = "running"
@@ -103,10 +111,12 @@ def _run(job_id: str, req: BoxRequest) -> None:
     job["finished"] = time.time()
 
 
-def _start(req: BoxRequest) -> dict:
+def _start(req: BoxRequest, requested: dict | None = None) -> dict:
     job_id = uuid.uuid4().hex[:12]
     JOBS[job_id] = {"id": job_id, "status": "queued", "request": asdict(req), "progress": Progress(),
                     "created": time.time()}
+    if requested is not None:          # the request before grid snapping
+        JOBS[job_id]["requested"] = requested
     POOL.submit(_run, job_id, req)
     return _job_view(job_id)
 
@@ -118,6 +128,9 @@ def _job_view(job_id: str) -> dict:
     p: Progress = j["progress"]
     v = {"job": job_id, "status": j["status"], "stage": p.stage, "detail": p.detail,
          "elapsed_s": round(time.time() - j["created"], 1), "request": j["request"]}
+    if "requested" in j:
+        v["requested"] = j["requested"]
+        v["snapped"] = True
     if "result" in j:
         v["result"] = j["result"]
         if j["result"].get("png"):
@@ -176,12 +189,15 @@ def jwst_coverage(ra: float, dec: float, w: float = 10.0, h: float = 10.0, progr
 
 @app.post("/skybox")
 def skybox_post(body: dict):
+    """Body: BoxRequest fields, plus "snap" (default true: grid-aligned box for cache hits)."""
+    body = dict(body)
+    snap = body.pop("snap", True)
     try:
         req = BoxRequest(**{k: (tuple(v) if k == "filters" and v is not None and not isinstance(v, str) else v)
                             for k, v in body.items()}).normalised()
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e)) from e
-    return _start(req)
+    return _start(*_snapped(req, bool(snap)))
 
 
 _RENDERABLE_CACHE: dict = {}   # (filters, cone, mast) -> (version, json bytes, gzip bytes)
@@ -417,11 +433,14 @@ def skybox_get(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: f
                filters: str | None = None, program: int | None = None, balance: str = "flux",
                black_sigma: float = 1.0, fetch: bool = True, profile: str | None = None,
                profile_json: str | None = None, bands: bool = False, interp: str = "bilinear",
-               telescope: str = "roman", wait: float = Query(0, ge=0, le=300)):
+               telescope: str = "roman", snap: bool = True, wait: float = Query(0, ge=0, le=300)):
     """Render a box. filters: Roman default F213,F158,F062; JWST default = automatic choice.
-    telescope=jwst gives the identical output grid as telescope=roman for the same box."""
-    v = _start(_req(ra, dec, w, h, scale, filters, program, balance, black_sigma, fetch, profile, profile_json,
-                    bands, interp, telescope))
+    telescope=jwst gives the identical output grid as telescope=roman for the same box.
+    snap (default true): the box grows to a grid-aligned box (scale 0.055 * 2**(k/2) "/px,
+    edges on 256-pixel steps), so nearby requests reuse one stored render; the result's
+    WCS and corners describe the rendered box. snap=false renders the box exactly."""
+    v = _start(*_snapped(_req(ra, dec, w, h, scale, filters, program, balance, black_sigma, fetch, profile,
+                              profile_json, bands, interp, telescope), snap))
     return _wait(v["job"], wait) if wait else v
 
 
@@ -429,9 +448,10 @@ def skybox_get(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: f
 def skybox_png(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: float = 0.11,
                filters: str | None = None, program: int | None = None, balance: str = "flux",
                black_sigma: float = 1.0, fetch: bool = True, profile: str | None = None,
-               profile_json: str | None = None, interp: str = "bilinear", telescope: str = "roman"):
-    v = _start(_req(ra, dec, w, h, scale, filters, program, balance, black_sigma, fetch, profile, profile_json,
-                    False, interp, telescope))
+               profile_json: str | None = None, interp: str = "bilinear", telescope: str = "roman",
+               snap: bool = True):
+    v = _start(*_snapped(_req(ra, dec, w, h, scale, filters, program, balance, black_sigma, fetch, profile,
+                              profile_json, False, interp, telescope), snap))
     v = _wait(v["job"], 300)
     res = v.get("result") or {}
     if res.get("png"):
@@ -455,7 +475,8 @@ def files(name: str):
     if not p.exists():
         raise HTTPException(404, "not found")
     mt = {".png": "image/png", ".json": "application/json", ".bin": "application/octet-stream"}
-    return FileResponse(p, media_type=mt[p.suffix])
+    # The name is a content key (request + input files): its bytes never change.
+    return FileResponse(p, media_type=mt[p.suffix], headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 # --- batches, exports, composites (batch.py, export.py) ----------------------------------

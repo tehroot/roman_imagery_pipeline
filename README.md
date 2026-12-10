@@ -366,6 +366,26 @@ specified for the app shader in `docs/profiles.md`. Use `profile=<preset>` on
 `/skybox`, and `bands=true` for float16 bands for the shader. The `lsb` preset
 shows the shells and tidal structure of Fornax A (40' box, 12 s).
 
+## Render cache, grid snapping and partial reads
+
+- **Render cache:** a skybox render is stored under a content key (the normalised request plus
+  the input files with their mtimes, or `mast:<file>` and size for remote coadds). An identical
+  request returns the stored PNG (about 0.3 s). `/files/<key>.*` is served with
+  `Cache-Control: immutable`.
+- **Grid snapping (default for `/skybox`, `/skybox.png`, POST `/skybox` and cloud skybox
+  jobs):** the scale snaps to 0.055 x 2^(k/2) "/px and the box edges to 256-pixel steps
+  (RA steps divide 360 deg exactly), so nearby requests reuse one render. The job view has
+  `requested` (as asked) and `request` (as rendered); place the image by the result's WCS
+  and corners. `snap=false` renders the exact box. Exports and batches never snap.
+- **Partial reads for new fields:** when a box with a diagonal of at most 4' needs coadds that
+  are not on tank, the skybox reads only their rows (`partial.py`, with the lz4 chunk engine
+  from astrocut-lite in `vendor/`, BSD license). Bytes come through the MAST page cache
+  (`mastpages.py`, `<root>/mastpages/`, 1 MiB pages): each byte of a product is fetched from
+  MAST once; a later whole download (`fetch.py`) fetches only the missing pages. Measured
+  2026-12-09 (program 1007, new field): 26.7 MB of 116.9 MB for the first 1.9' box, 6.3 MB for
+  a neighbour box, 0 MB for a third. The result has `partial` (files, MAST bytes, whole-file
+  bytes). A coadd that the engine cannot read is downloaded whole.
+
 ## Cloud front (in development, not deployed)
 
 Public viewing and invite-only renders through AWS, with the compute at home:

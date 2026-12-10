@@ -134,7 +134,10 @@ def check_spec(kind: str, spec, limits: dict) -> dict:
         return {"base": base, "top": top, "opacity": _num(spec, ("opacity",), 0, 1, False, 0.7), "mode": mode}
     out = _common(spec, limits)
     if kind == "skybox":
-        return {**out, **_box(spec, MAX_SIDE_PX)}
+        if spec.get("snap") is not None and not isinstance(spec["snap"], bool):
+            raise JobError("snap must be true or false")
+        snap = {"snap": spec["snap"]} if isinstance(spec.get("snap"), bool) else {}
+        return {**out, **_box(spec, MAX_SIDE_PX), **snap}
     if kind == "export":
         if spec.get("batch"):
             raise JobError("export of a batch region is not available in the cloud yet; give ra, dec, w, h")

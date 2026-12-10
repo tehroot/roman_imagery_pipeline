@@ -20,3 +20,5 @@ deploy/local.env
 .env.local
 # Build output (infra/build_lambda.py)
 build/
+# Cloudflare CLI (cf) local cache: account details
+.cloudflare/

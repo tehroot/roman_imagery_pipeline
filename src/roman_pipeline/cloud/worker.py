@@ -223,9 +223,11 @@ def _box_request(spec: dict):
 
 
 def run_skybox(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
-    from ..skybox import render_box
+    from ..skybox import render_box, snap_request
 
     req = _box_request(spec)
+    if spec.get("snap", True):        # as the local API: a grid-aligned box, for render-cache hits
+        req = snap_request(req)
     info = render_box(w.cfg, w.man(), req, prog, max_fetch_gb=float(spec.get("budget_gb", 20)))
     if info.get("status") == "empty":
         return {"status": "empty", "reason": info.get("reason")}

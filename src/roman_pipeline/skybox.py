@@ -111,6 +111,50 @@ class BoxRequest:
         return round(self.width_arcmin * 60 / self.scale_arcsec), round(self.height_arcmin * 60 / self.scale_arcsec)
 
 
+SNAP_GRID_PX = 256      # interactive boxes: edges on whole steps of this many output pixels
+SNAP_SCALE_BASE = L3_SCALE_ARCSEC   # scales snap to SNAP_SCALE_BASE * 2**(k/2)
+SNAP_MAX_ABS_DEC = 85.0  # nearer the poles an RA grid degenerates: no snapping there
+
+
+def snap_request(req: BoxRequest, grid_px: int = SNAP_GRID_PX, max_side: int = MAX_SIDE_PX) -> BoxRequest:
+    """The grid-aligned box that contains a normalised request, for render-cache hits.
+
+    The scale snaps to the nearest SNAP_SCALE_BASE * 2**(k/2) (at most 19 % finer or
+    coarser). The box edges move outward to whole steps of grid_px output pixels: in
+    declination from the equator, in right ascension from RA 0 with a step that depends
+    only on the snapped centre declination, so every request in one declination band uses
+    the same grid. Nearby and overlapping requests then often give the same box (same
+    cache key); neighbouring sky falls into other boxes. Each side becomes a multiple of
+    grid_px pixels. Returns the request unchanged near the poles or when the snapped box
+    would exceed max_side. The result is normalised; the render reports its own WCS.
+    """
+    from dataclasses import replace
+
+    eps = 1e-6                                                    # of a step: edges already on the grid stay
+    k = round(2 * math.log2(req.scale_arcsec / SNAP_SCALE_BASE))
+    s = SNAP_SCALE_BASE * 2 ** (k / 2)
+    step = grid_px * s / 3600                                     # deg of declination per grid step
+    jlo = math.floor((req.dec - req.height_arcmin / 120) / step + eps)
+    jhi = math.ceil((req.dec + req.height_arcmin / 120) / step - eps)
+    lo, hi = jlo * step, jhi * step
+    dec_c = (lo + hi) / 2
+    if lo < -90 or hi > 90 or abs(dec_c) > SNAP_MAX_ABS_DEC:
+        return req
+    cosd = math.cos(math.radians(dec_c))
+    # A whole number of RA steps fits into 360 deg, so the grid is the same seen from either side of
+    # RA 0 (the step differs from step / cosd by about 1e-5: far less than half a pixel per box).
+    ra_step = 360.0 / max(1, round(360.0 * cosd / step))
+    half_ra = req.width_arcmin / 120 / max(math.cos(math.radians(req.dec)), 1e-6)
+    ilo = math.floor((req.ra - half_ra) / ra_step + eps)
+    ihi = math.ceil((req.ra + half_ra) / ra_step - eps)
+    ny, nx = jhi - jlo, ihi - ilo
+    if ny * grid_px > max_side or nx * grid_px > max_side:
+        return req
+    snapped = replace(req, ra=((ilo + ihi) / 2 * ra_step) % 360, dec=dec_c, scale_arcsec=s,
+                      width_arcmin=nx * ra_step * cosd * 60, height_arcmin=ny * grid_px * s / 60)
+    return snapped.normalised(max_side=max_side)
+
+
 @dataclass
 class Progress:
     stage: str = "queued"
@@ -218,8 +262,10 @@ def local_cells(man: Manifest, req: BoxRequest) -> dict[str, list]:
 
 
 def fetch_missing(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress, max_files: int = MAX_FETCH_FILES,
-                  max_gb: float = MAX_FETCH_GB) -> dict:
-    """Search MAST around the box; register and download the overlapping _coadd files."""
+                  max_gb: float = MAX_FETCH_GB, download: bool = True) -> dict:
+    """Search MAST around the box; register and download the overlapping _coadd files.
+    download=False: register only (the partial-read path reads the rows it needs); the
+    result then has "datasets", the registered dataset names."""
     import astropy.units as u
     from astropy.coordinates import SkyCoord
 
@@ -254,6 +300,8 @@ def fetch_missing(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress, m
     prog.set("mast_register", f"{len(t)} skycell datasets ({n_all} before one-per-skycell)")
     mast.register(man, t, suffixes={"skycell": ("coadd",)})
     names = [str(n) for n in t["fileSetName"]]
+    if not download:
+        return {"mast_datasets": len(t), "mast_datasets_before_dedup": n_all, "datasets": names}
     q = ",".join("?" * len(names))
     where = f"f.status!='done' AND f.suffix='coadd' AND f.dataset IN ({q})"
     todo = man.files(where, names)
@@ -322,16 +370,27 @@ def prepare_cells(cfg: Config, cells: dict[str, list], b: int, prog: Progress,
     from .gpu_imaging import _load_bin
     from .pool import run_pool
 
+    remote_jobs = [(f"{filt}__{r['skycell']}", r) for filt, rows in cells.items() for r in rows if not r.get("local_path")]
+    remote, partial_info = {}, None
+    if remote_jobs:
+        from . import partial
+
+        remote, partial_info, unreadable = partial.load_remote_cells(cfg, remote_jobs, b, req=req, prog=prog)
+        for r in unreadable:                       # the fast path cannot read it: download it whole
+            r["local_path"] = str(download_whole(cfg, r))
     tmp = Path(tempfile.mkdtemp(prefix="skybox-", dir=cfg.root / "tmp"))
     jobs = []
     for filt, rows in cells.items():
         for r in rows:
+            if not r.get("local_path"):
+                continue
             key = f"{filt}__{r['skycell']}"
             jobs.append((key, (r["local_path"], b, str(tmp / f"{key}.npy"), str(cfg.root / "cache" / f"binned{b}"))))
-    prog.set("bin", f"{len(jobs)} skycells at binning {b}")
+    if jobs:
+        prog.set("bin", f"{len(jobs)} skycells at binning {b}")
     arrays, spec_cells = {}, []
     metas = {}
-    for key, meta, err in run_pool(_load_bin, jobs, min(32, max(1, len(jobs))), maxtasksperchild=16):
+    for key, meta, err in (run_pool(_load_bin, jobs, min(32, max(1, len(jobs))), maxtasksperchild=16) if jobs else []):
         if err:
             raise RuntimeError(f"{key}: {err.splitlines()[0]}")
         metas[key] = meta
@@ -362,13 +421,42 @@ def prepare_cells(cfg: Config, cells: dict[str, list], b: int, prog: Progress,
         del full
         os.unlink(tmp / f"{key}.npy")
     tmp.rmdir()
+    for key, (arr, spec) in sorted(remote.items()):
+        filt, name = key.split("__")
+        arrays[f"cell_{i}"] = np.ascontiguousarray(arr)
+        spec_cells.append({"i": i, "filter": filt, "name": name, **spec})
+        i += 1
+    if partial_info is not None:
+        prog.partial = partial_info
     return arrays, spec_cells
+
+
+def download_whole(cfg: Config, row: dict) -> Path:
+    """Download one registered coadd (through the MAST page cache) and mark it done."""
+    from .fetch import local_path
+    from .manifest import Manifest
+    from .mastpages import page_cache
+
+    man = Manifest(cfg.manifest_path)
+    r = man.db.execute("SELECT f.filename, f.dataset, f.uri, f.size, d.program, f.category AS dcat FROM files f "
+                       "JOIN datasets d ON d.name=f.dataset WHERE f.filename=?", [row["filename"]]).fetchone()
+    dest = local_path(cfg, {"program": r["program"], "dcat": "skycell", "dataset": r["dataset"], "filename": r["filename"]})
+    if not dest.exists():
+        page_cache(cfg, r["filename"], r["uri"], r["size"]).complete(dest)
+    man.mark_file(r["filename"], "done", str(dest))
+    return dest
 
 
 # --- the render call ---------------------------------------------------------
 
+def _cell_ids(cells: dict[str, list]) -> list:
+    """What a render's pixels depend on: local files with their mtime, remote coadds by name and size."""
+    return sorted((r["local_path"], Path(r["local_path"]).stat().st_mtime) if r.get("local_path")
+                  else (f"mast:{r['filename']}", int(r["size"])) for rows in cells.values() for r in rows)
+
+
 def request_key(req: BoxRequest, cells: dict[str, list]) -> str:
-    files = sorted((r["local_path"], Path(r["local_path"]).stat().st_mtime) for rows in cells.values() for r in rows)
+    files = _cell_ids(cells)
     h = hashlib.sha1(json.dumps([asdict(req), files], sort_keys=True, default=str).encode()).hexdigest()
     return h[:16]
 
@@ -409,8 +497,20 @@ def plan_box(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress, max_fe
         cells = local_cells(man, sub)
         fetched = None
         if req.fetch and any(not v for v in cells.values()):
-            fetched = fetch_missing(cfg, man, sub, prog, max_fetch_files, max_fetch_gb)
-            cells = local_cells(man, sub)
+            from . import partial
+
+            if partial.use_partial(sub):   # a small box: read only its rows (partial.py), no whole downloads
+                remote = partial.remote_cells(man, sub, None, cells)      # registered earlier: no MAST search
+                if all(cells.get(f) or remote.get(f) for f in sub.filters):
+                    fetched = {"mode": "partial", "mast_search": "skipped (coadds registered earlier)"}
+                else:
+                    fetched = fetch_missing(cfg, man, sub, prog, max_fetch_files, max_fetch_gb, download=False)
+                    remote = partial.remote_cells(man, sub, fetched.pop("datasets", []), cells)
+                    fetched["mode"] = "partial"
+                cells = {f: cells.get(f, []) + remote.get(f, []) for f in sub.filters}
+            else:
+                fetched = fetch_missing(cfg, man, sub, prog, max_fetch_files, max_fetch_gb)
+                cells = local_cells(man, sub)
         n_cells = sum(len(v) for v in cells.values())
         if n_cells > MAX_CELLS:
             raise ValueError(f"{n_cells} skycells; the limit is {MAX_CELLS}. Use a smaller box or a coarser scale.")
@@ -440,8 +540,7 @@ def plan_box(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress, max_fe
     if out["empty"] is None:
         from . import jwst
 
-        files = sorted((r["local_path"], Path(r["local_path"]).stat().st_mtime)
-                       for rows in (out["roman"] or {}).get("cells", {}).values() for r in rows)
+        files = _cell_ids((out["roman"] or {}).get("cells", {}))
         used = sorted((f, it["row"]["filename"], it["b"], list(it["bounds"]))
                       for f, v in (out["jwst"] or {}).get("plans", {}).items() for it in v)
         out["key"] = hashlib.sha1(json.dumps([asdict(req), files, used, jwst.CUTOUT_VERSION], sort_keys=True,
@@ -466,6 +565,8 @@ def load_box(cfg: Config, man: Manifest, plan: dict, prog: Progress, pedestals: 
         b = binning_for(plan["req"].scale_arcsec)
         arrs, cells = prepare_cells(cfg, rp["cells"], b, prog, rp["sub"])
         add(arrs, cells)
+        if getattr(prog, "partial", None):     # remote coadds read in pieces (partial.py)
+            extra["partial"] = prog.partial
         extra["binning"]["roman"] = b
         extra["cells"].update({f: sorted(c["skycell"] for c in v) for f, v in rp["cells"].items()})
         extra["programs"]["roman"] = sorted({int(c["program"]) for v in rp["cells"].values() for c in v})

@@ -21,6 +21,7 @@ import requests
 from .config import Config
 from .manifest import Manifest
 from .mast import product_url
+from .mastpages import has_pages
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +76,19 @@ def _download_unlocked(url: str, dest: Path, size: int, retries: int = 5) -> Non
     raise RuntimeError(f"{dest.name}: {last}")
 
 
+def _complete_from_pages(cfg: Config, row, dest: Path) -> None:
+    """Finish a file from its MAST page cache (mastpages.py): only the missing pages travel."""
+    from .mastpages import page_cache
+
+    with _LOCKS_GUARD:
+        lock = _LOCKS.setdefault(str(dest), threading.Lock())
+    with lock:
+        if dest.exists() and (not row["size"] or dest.stat().st_size == row["size"]):
+            return
+        got = page_cache(cfg, row["filename"], row["uri"], row["size"]).complete(dest)
+        log.info("%s: completed from the page cache, %.1f MB fetched", dest.name, got / 1e6)
+
+
 def fetch(cfg: Config, man: Manifest, where: str = "status!='done'", params=(),
           workers: int | None = None, dry_run: bool = False) -> dict:
     rows = man.files(where, params)
@@ -92,7 +106,10 @@ def fetch(cfg: Config, man: Manifest, where: str = "status!='done'", params=(),
                 man.mark_file(r["filename"], "done", str(dest))
                 done += 1
                 continue
-            futs[ex.submit(_download, product_url(r["uri"]), dest, r["size"] or 0)] = (r, dest)
+            if has_pages(cfg, r["filename"]):     # pages already read for a small box: fetch only the rest
+                futs[ex.submit(_complete_from_pages, cfg, r, dest)] = (r, dest)
+            else:
+                futs[ex.submit(_download, product_url(r["uri"]), dest, r["size"] or 0)] = (r, dest)
         for fut in as_completed(futs):
             r, dest = futs[fut]
             try:

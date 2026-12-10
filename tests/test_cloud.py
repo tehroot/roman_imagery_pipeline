@@ -45,6 +45,21 @@ def aws(monkeypatch, tmp_path):
         from roman_pipeline.cloud.aws import Cloud
 
         c = Cloud("jobs", "roman-test-bucket", session=s)
+        # Real DynamoDB and S3 check a write condition and write in one atomic step (the job claim
+        # and the ETag-conditional catalog rely on that). moto checks and writes in two steps, so
+        # parallel threads can both pass a condition. One lock around each simulated write gives the
+        # tests the real services' atomicity; they then test our logic, not moto's thread safety.
+        lock = threading.Lock()
+
+        def atomic(fn):
+            def call(*a, **k):
+                with lock:
+                    return fn(*a, **k)
+            return call
+
+        for obj, name in ((c.table, "update_item"), (c.table, "put_item"), (c.ddb, "transact_write_items"),
+                          (c.s3, "put_object")):
+            setattr(obj, name, atomic(getattr(obj, name)))
         monkeypatch.setattr(api, "_CLOUD", c)
         yield c
 
