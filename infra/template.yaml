@@ -269,8 +269,10 @@ Resources:
       AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}     # invite only: the whitelist
       UsernameAttributes: [email]
       AutoVerifiedAttributes: [email]
-      MfaConfiguration: OPTIONAL
+      # Required TOTP (no SMS); the hosted pages enrol it at the first login (docs/login-and-mfa.md).
+      MfaConfiguration: "ON"
       EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      DeletionProtection: ACTIVE         # the pool (all member accounts) cannot be deleted by mistake
       Policies:
         PasswordPolicy: {MinimumLength: 12, RequireLowercase: true, RequireUppercase: true, RequireNumbers: true}
       AccountRecoverySetting:
@@ -355,6 +357,10 @@ Resources:
       # so a flood of it cannot use up the stage limit that member requests share.
       RouteSettings:
         "GET /api/health": {ThrottlingBurstLimit: 5, ThrottlingRateLimit: 2}
+      # Access log (F8): no body, no Authorization header, no query string; member = token sub.
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"time":"$context.requestTime","requestId":"$context.requestId","route":"$context.routeKey","status":"$context.status","ip":"$context.identity.sourceIp","userAgent":"$context.identity.userAgent","latencyMs":"$context.responseLatency","integrationError":"$context.integrationErrorMessage","sub":"$context.authorizer.claims.sub"}'
       Auth:
         DefaultAuthorizer: Cognito
         Authorizers:
@@ -420,6 +426,69 @@ Resources:
       LogGroupName: !Sub "/aws/lambda/${ApiFunction}"
       RetentionInDays: 14
 
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_LOG_GROUP_ENCRYPTED  # encrypted at rest by default; no secrets in these logs
+      com.aws.cloudformation.Context:
+        why: API access log (security review F8, user decision 30 days). Holds members' IP addresses.
+        must: 30 days retention; the site's privacy note must mention the IP addresses.
+    Properties:
+      LogGroupName: !Sub "/aws/http-api/${AWS::StackName}-access"
+      RetentionInDays: 30
+
+  # --- worker-silent check (cloud/monitor.py), every 5 minutes ----------------------------------
+  MonitorFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Alarm input "home worker silent while a job waits" (F8); writes one metric as an EMF log line.
+        must: Read only (heartbeat item, dispatch index); no PutMetricData needed (EMF).
+      guard:
+        SuppressedRules:
+          - LAMBDA_INSIDE_VPC  # calls only AWS APIs; a VPC would need paid endpoints for no gain
+    Properties:
+      Description: Worker-silent check (roman_pipeline.cloud.monitor)
+      CodeUri: ../build/lambda-api.zip
+      Handler: roman_pipeline.cloud.monitor.handler
+      Timeout: 30
+      Environment:
+        Variables:
+          ROMAN_JOBS_TABLE: !Ref JobsTable
+          METRIC_NAMESPACE: !Ref AWS::StackName
+      Policies:
+        - !Ref MonitorPolicy
+      Events:
+        Every5Minutes:
+          Type: Schedule
+          Properties: {Schedule: rate(5 minutes)}
+
+  MonitorPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Roman worker-silent check - read the heartbeat item and the dispatch index
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: dynamodb:GetItem
+            Resource: !GetAtt JobsTable.Arn
+          - Effect: Allow
+            Action: dynamodb:Query
+            Resource: !Sub "${JobsTable.Arn}/index/dispatch-lease"
+
+  MonitorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_LOG_GROUP_ENCRYPTED  # encrypted at rest by default; no secrets in these logs
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${MonitorFunction}"
+      RetentionInDays: 14
+
   # --- home worker credentials (the access key is made by hand, never in this template) ---------
   WorkerUser:
     Type: AWS::IAM::User
@@ -467,6 +536,169 @@ Resources:
           Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
         - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100}
           Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+
+  # --- alarms (F8): e-mail through one topic to the budget address ------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasBudgetEmail
+    Metadata:
+      guard:
+        SuppressedRules:
+          # CloudWatch alarms cannot publish to a topic under the AWS managed SNS key; a customer key
+          # costs USD 1/month. Alarm and reminder texts hold no secrets.
+          - SNS_ENCRYPTED_KMS
+    Properties:
+      DisplayName: Roman sky alarms
+      Subscription: [{Protocol: email, Endpoint: !Ref BudgetEmail}]
+
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: HasBudgetEmail
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudWatchAlarmsOfThisAccount
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+              ArnLike: {aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*"}
+
+  Api429Filter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiAccessLogGroup
+      FilterPattern: '{ $.status = "429" }'
+      MetricTransformations:
+        - {MetricNamespace: !Ref AWS::StackName, MetricName: Api429, MetricValue: "1", DefaultValue: 0}
+
+  ApiRefusedFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiAccessLogGroup
+      FilterPattern: '{ ($.status = "401") || ($.status = "403") }'
+      MetricTransformations:
+        - {MetricNamespace: !Ref AWS::StackName, MetricName: ApiRefused, MetricValue: "1", DefaultValue: 0}
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBudgetEmail
+    Properties:
+      AlarmDescription: Job API answered 5xx (server error)
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions: [{Name: ApiId, Value: !Ref HttpApi}, {Name: Stage, Value: $default}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  LambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBudgetEmail
+    Properties:
+      AlarmDescription: Job API Lambda errors (unhandled exceptions, timeouts)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ApiFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  WorkerSilentAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBudgetEmail
+    Properties:
+      AlarmDescription: Home worker sent no heartbeat for 15 min while a job waits (or the check itself stopped)
+      Namespace: !Ref AWS::StackName
+      MetricName: WorkerSilent
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: breaching                  # no value = the check is not running
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  Api429Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBudgetEmail
+    Properties:
+      AlarmDescription: Many throttled or refused-by-limit requests (429), 50 or more in 5 min
+      Namespace: !Ref AWS::StackName
+      MetricName: Api429
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 50                                 # a normal test session makes a few
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  ApiRefusedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBudgetEmail
+    Properties:
+      AlarmDescription: Many unauthenticated or forbidden requests (401/403), 30 or more in 5 min
+      Namespace: !Ref AWS::StackName
+      MetricName: ApiRefused
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 30                                 # a normal test session makes a few
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  # --- worker key rotation reminder (F6): deploy/cloud-worker/ROTATE-KEY.md ----------------------
+  KeyRotationReminder:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasBudgetEmail
+    Properties:
+      Description: Worker access key rotation due in 7 days (every 90 days)
+      ScheduleExpression: rate(90 days)
+      StartDate: "2027-03-02T14:00:00Z"            # one week before the first rotation, 2027-03-09
+      FlexibleTimeWindow: {Mode: "OFF"}
+      Target:
+        Arn: !Ref AlarmTopic
+        RoleArn: !GetAtt KeyRotationReminderRole.Arn
+        Input: '"Roman sky: the home worker access key is due for rotation within 7 days. Procedure: deploy/cloud-worker/ROTATE-KEY.md in the pipeline repository."'
+
+  KeyRotationReminderRole:
+    Type: AWS::IAM::Role
+    Condition: HasBudgetEmail
+    Properties:
+      Description: EventBridge Scheduler - publish the key rotation reminder to the alarm topic
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}}
+      ManagedPolicyArns: [!Ref KeyRotationReminderPolicy]
+
+  KeyRotationReminderPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasBudgetEmail
+    Properties:
+      Description: Publish the key rotation reminder to the alarm topic only
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Action: sns:Publish, Resource: !Ref AlarmTopic}
 
 Outputs:
   SiteUrl:

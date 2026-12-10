@@ -541,3 +541,25 @@ def test_message_rules():
     assert m.member_message(m.JobLimit("time limit of 10 min reached"), "gpu", "j1", 3) == \
         "time limit of 10 min reached (job j1, tile 3)"
     assert m.member_message(KeyError("x"), None, "j1") == "internal error (job j1)"
+
+
+# --- worker-silent check (F8) ----------------------------------------------------------------------
+
+def test_monitor_worker_silent(aws):
+    from roman_pipeline.cloud import monitor
+
+    now = time.time()
+    assert monitor.check(aws.table, now) == {"waiting": False, "last_seen_age_s": None, "silent": False}
+    item = jobs.new_job("skybox", SKY, "u-1", "a", now=now - 60)
+    assert aws.submit(item, "u-1", 50, now - 60) == "ok"
+    r = monitor.check(aws.table, now)
+    assert r["waiting"] and r["silent"] and r["last_seen_age_s"] is None      # a job waits, no worker ever
+    aws.worker_heartbeat("c240", {"job": None}, now - 120)
+    assert monitor.check(aws.table, now) == {"waiting": True, "last_seen_age_s": 120, "silent": False}
+    aws.worker_heartbeat("c240", {"job": None}, now - 1000)
+    assert monitor.check(aws.table, now)["silent"] is True                    # 16 min without a heartbeat
+    assert aws.claim(item["id"], "c240", now - 5, lease_s=600)                # running, lease valid
+    assert monitor.check(aws.table, now)["waiting"] is False                  # nothing waits: no alarm
+    line = json.loads(monitor.emf_line({"waiting": True, "last_seen_age_s": 5, "silent": True}, "ns", now))
+    m = line["_aws"]["CloudWatchMetrics"][0]
+    assert m["Namespace"] == "ns" and m["Dimensions"] == [[]] and line["WorkerSilent"] == 1
