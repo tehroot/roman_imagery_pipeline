@@ -1,0 +1,50 @@
+[Unit]
+Description=Roman pipeline: skybox HTTP API on port 8770 (user roman-api, sandboxed)
+After=network-online.target roman-gpu-tunnel.service
+Wants=roman-gpu-tunnel.service
+
+[Service]
+User=roman-api
+Group=roman
+UMask=0002
+WorkingDirectory=/opt/roman-pipeline
+Environment=HOME=/var/lib/roman-api
+# RP_API_TOKEN (the X-RP-Token secret); root-owned, mode 0600, read by systemd only.
+EnvironmentFile=/etc/roman/api.env
+ExecStart=/opt/roman-pipeline/.venv/bin/uvicorn roman_pipeline.server:app --host 0.0.0.0 --port 8770 --workers 1
+Restart=on-failure
+TimeoutStopSec=20
+KillMode=mixed
+RestartSec=5
+Nice=5
+ReadWritePaths=/var/lib/roman-api /tank/roman
+# Of the tank datasets, only /tank/roman is visible.
+TemporaryFileSystem=/tank:ro
+BindPaths=/tank/roman
+# --- sandbox (deploy/service-users/README.md) ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+InaccessiblePaths=-/srv
+
+[Install]
+WantedBy=multi-user.target

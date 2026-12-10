@@ -49,6 +49,7 @@ MAX_CELLS_PER_FILTER = 1500
 LAYER_RE = re.compile(r"^(?P<profile>[a-z]+)__(?P<filters>F\d{3}(?:-F\d{3}){0,2})$")
 _LOCK = threading.Lock()
 _CELLS_CACHE: dict = {"t": 0.0, "cells": None}
+_CELLS_REFRESH = threading.Lock()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tile_fields (
@@ -78,10 +79,27 @@ def pixel_size_arcsec(order: int) -> float:
 
 def _all_local_cells(man: Manifest) -> list[dict]:
     """All local coadds, one per (skycell, filter) (the deepest), with centre and radius.
-    Cached for 30 s."""
+    Cached for 30 s. One thread at a time computes the list: it takes about 0.2 s alone, but
+    40 tile lookups computing it at once took 16 s (GIL) and held all API pool threads
+    (measured 2026-12-09). When the cache is old, the other threads take the old list."""
+    cached = _CELLS_CACHE["cells"]
+    if cached is not None and time.time() - _CELLS_CACHE["t"] < 30:
+        return cached
+    if cached is not None:
+        if not _CELLS_REFRESH.acquire(blocking=False):
+            return cached                      # another thread refreshes it now
+    else:
+        _CELLS_REFRESH.acquire()               # first list: wait for the thread that computes it
+    try:
+        if _CELLS_CACHE["cells"] is not None and time.time() - _CELLS_CACHE["t"] < 30:
+            return _CELLS_CACHE["cells"]
+        return _compute_local_cells(man)
+    finally:
+        _CELLS_REFRESH.release()
+
+
+def _compute_local_cells(man: Manifest) -> list[dict]:
     now = time.time()
-    if _CELLS_CACHE["cells"] is not None and now - _CELLS_CACHE["t"] < 30:
-        return _CELLS_CACHE["cells"]
     rows = man.db.execute(
         "SELECT f.local_path, f.dataset, upper(d.optical_element) f, d.skycell, d.s_region, d.program, "
         "d.exposure_time FROM files f JOIN datasets d ON d.name=f.dataset "

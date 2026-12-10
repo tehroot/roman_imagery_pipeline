@@ -21,9 +21,11 @@ Run: uvicorn roman_pipeline.server:app --host 0.0.0.0 --port 8770
 
 from __future__ import annotations
 
+import hmac
 import json
-import math
 import logging
+import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -32,6 +34,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 
+import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -46,6 +49,29 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 CFG = load_config()
 app = FastAPI(title="Roman skybox API", version="0.1")
+
+# Every request needs the shared secret in the X-RP-Token header (constant-time compare). A browser
+# cannot add a custom header to an <img> or a form, and a cross-origin fetch with one needs a CORS
+# preflight, so a web page in a LAN browser cannot use the API. Never a query parameter or a cookie:
+# a browser sends those by itself. No token configured: every request gets 503 (never open).
+# The secret: RP_API_TOKEN, from an environment file on the C240 (never in the repo).
+TOKEN_HEADER = "X-RP-Token"
+_API_TOKEN = os.environ.get("RP_API_TOKEN", "")
+if not _API_TOKEN:
+    log.error("RP_API_TOKEN is not set: the API refuses every request (503)")
+
+
+@app.middleware("http")   # added before CORS below, so CORS is outside: preflights and CORS headers work
+async def require_token(request: Request, call_next):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    if not _API_TOKEN:
+        return JSONResponse({"error": "the server has no RP_API_TOKEN; it refuses all requests"}, status_code=503)
+    given = request.headers.get(TOKEN_HEADER, "")
+    if not hmac.compare_digest(given.encode(), _API_TOKEN.encode()):
+        return JSONResponse({"error": f"missing or wrong {TOKEN_HEADER} header"}, status_code=401)
+    return await call_next(request)
+
 # The sky-map app runs on WORK hosts (Vite dev 5174, preview 4174) or on localhost.
 # /renderable can be several MB of JSON. Images and exports (GB) are sent as they are.
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES  # noqa: E402
@@ -281,8 +307,9 @@ def _layers_available() -> list[dict]:
 def hips_list(request: Request):
     """Dynamic HiPS layers (rendered on demand from local data). Any preset profile with 1 or 3
     filters works as <profile>__<F1>-<F2>-<F3>; this list gives the common ones."""
-    base = str(request.base_url).rstrip("/")
-    return {"layers": [{**d, "url": f"{base}/hips/{d['layer']}"} for d in _layers_available()]}
+    # Relative to the API root (no host): a client behind its proxy (which adds the token header)
+    # joins it with its own API base, and no LAN address leaves in an answer.
+    return {"layers": [{**d, "url": f"hips/{d['layer']}"} for d in _layers_available()]}
 
 
 @app.get("/hips/{layer}/properties", response_class=PlainTextResponse)
@@ -293,7 +320,7 @@ def hips_properties(layer: str, request: Request):
         tiles.parse_layer(layer)
     except ValueError as e:
         raise HTTPException(404, str(e)) from e
-    return tiles.properties(CFG, _man(), layer, str(request.base_url).rstrip("/"))
+    return tiles.properties(CFG, _man(), layer, "")   # hips_service_url without a host
 
 
 @app.get("/hips/{layer}/Moc.fits")
@@ -313,8 +340,16 @@ def hips_moc(layer: str):
     return FileResponse(p, media_type="application/fits")
 
 
-@app.get("/hips/{layer}/Norder{order}/Dir{d}/Npix{npix}.webp")
-def hips_tile(layer: str, order: int, d: int, npix: int):
+# Tile requests run in their own small set of pool threads. A plain `def` route takes one of the
+# 40 shared pool threads at once; a burst of uncached tiles (Aladin asks for dozens) then held
+# all of them, most only waiting for a _TILE_SEM slot, and /files and the job routes waited up to
+# 19 s for a thread (measured 2026-12-09). Extra tile requests now wait in the event loop.
+_TILE_THREADS = 12          # _TILE_SEM renders + field preparation
+_TILE_LIMITER = None        # anyio.CapacityLimiter, made on the first request (needs the event loop)
+
+
+def _tile_lookup(layer: str, order: int, npix: int):
+    """(path, None) for a stored tile, else (None, (path, empty marker)). Fast: no render."""
     from . import tiles
 
     try:
@@ -326,18 +361,37 @@ def hips_tile(layer: str, order: int, d: int, npix: int):
     p = tiles.tile_file(CFG, layer, tiles.epoch(cells), order, npix)
     empty = p.with_suffix(".empty")
     if p.exists():
-        return FileResponse(p, media_type="image/webp", headers={"Cache-Control": "max-age=3600"})
+        return p, None
     if empty.exists():
         raise HTTPException(404, "no data")
-    if not p.exists():
-        webp, info = tiles.render_tile(CFG, man, layer, order, npix, sem=_TILE_SEM)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if webp is None:
-            empty.write_text(json.dumps(info))
-            raise HTTPException(404, info.get("reason", "no data"))
-        tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
-        tmp.write_bytes(webp)
-        tmp.replace(p)
+    return None, (p, empty)
+
+
+def _tile_render(layer: str, order: int, npix: int, p: Path, empty: Path) -> Path:
+    from . import tiles
+
+    man = _man()                         # per thread: a SQLite connection stays in its own thread
+    if p.exists():                       # another request rendered it while this one waited
+        return p
+    webp, info = tiles.render_tile(CFG, man, layer, order, npix, sem=_TILE_SEM)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if webp is None:
+        empty.write_text(json.dumps(info))
+        raise HTTPException(404, info.get("reason", "no data"))
+    tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
+    tmp.write_bytes(webp)
+    tmp.replace(p)
+    return p
+
+
+@app.get("/hips/{layer}/Norder{order}/Dir{d}/Npix{npix}.webp")
+async def hips_tile(layer: str, order: int, d: int, npix: int):
+    global _TILE_LIMITER
+    if _TILE_LIMITER is None:
+        _TILE_LIMITER = anyio.CapacityLimiter(_TILE_THREADS)
+    p, todo = await anyio.to_thread.run_sync(lambda: _tile_lookup(layer, order, npix))
+    if p is None:
+        p = await anyio.to_thread.run_sync(lambda: _tile_render(layer, order, npix, *todo), limiter=_TILE_LIMITER)
     return FileResponse(p, media_type="image/webp", headers={"Cache-Control": "max-age=3600"})
 
 
@@ -431,7 +485,7 @@ def profiles(filters: str = "F213,F158,F062"):
 @app.get("/skybox")
 def skybox_get(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: float = 0.11,
                filters: str | None = None, program: int | None = None, balance: str = "flux",
-               black_sigma: float = 1.0, fetch: bool = True, profile: str | None = None,
+               black_sigma: float = 1.0, fetch: bool = False, profile: str | None = None,
                profile_json: str | None = None, bands: bool = False, interp: str = "bilinear",
                telescope: str = "roman", snap: bool = True, wait: float = Query(0, ge=0, le=300)):
     """Render a box. filters: Roman default F213,F158,F062; JWST default = automatic choice.
@@ -447,7 +501,7 @@ def skybox_get(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: f
 @app.get("/skybox.png")
 def skybox_png(ra: float, dec: float, w: float = 10.0, h: float = 10.0, scale: float = 0.11,
                filters: str | None = None, program: int | None = None, balance: str = "flux",
-               black_sigma: float = 1.0, fetch: bool = True, profile: str | None = None,
+               black_sigma: float = 1.0, fetch: bool = False, profile: str | None = None,
                profile_json: str | None = None, interp: str = "bilinear", telescope: str = "roman",
                snap: bool = True):
     v = _start(*_snapped(_req(ra, dec, w, h, scale, filters, program, balance, black_sigma, fetch, profile,

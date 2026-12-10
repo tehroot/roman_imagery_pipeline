@@ -1,0 +1,41 @@
+[Unit]
+Description=Roman pipeline: refresh the MAST inventory of L3 skycell datasets (user roman-worker, sandboxed)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=roman-worker
+Group=roman
+UMask=0002
+WorkingDirectory=/opt/roman-pipeline
+Environment=HOME=/var/lib/roman-worker
+ExecStart=/opt/roman-pipeline/.venv/bin/rp inventory --scan 1000-1150
+Nice=10
+ReadWritePaths=/var/lib/roman-worker /tank/roman
+# Of the tank datasets, only /tank/roman is visible.
+TemporaryFileSystem=/tank:ro
+BindPaths=/tank/roman
+# --- sandbox (deploy/service-users/README.md) ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+InaccessiblePaths=-/srv

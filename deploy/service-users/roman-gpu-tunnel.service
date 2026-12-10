@@ -1,0 +1,43 @@
+[Unit]
+Description=Roman pipeline: ssh tunnel to the big-dumb GPU render daemon, 127.0.0.1:8771 (user roman-worker, sandboxed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=roman-worker
+Group=roman
+Environment=HOME=/var/lib/roman-worker
+# "big-dumb" is the host entry in /var/lib/roman-worker/.ssh/config (prepare.sh).
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 127.0.0.1:8771:127.0.0.1:8771 big-dumb
+Restart=always
+RestartSec=5
+ReadWritePaths=/var/lib/roman-worker
+# No tank data at all.
+TemporaryFileSystem=/tank:ro
+# --- sandbox (deploy/service-users/README.md) ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+InaccessiblePaths=-/srv
+
+[Install]
+WantedBy=multi-user.target
