@@ -464,7 +464,7 @@ as a console violation before a release.
 | `worker-src blob:` | Aladin starts a worker from a blob. |
 | `img-src data:` | The favicon is a `data:` SVG. |
 | `style-src 'unsafe-inline'` | React style attributes and Aladin's own styles. |
-| `alasky.cds.unistra.fr`, `alaskybis.cds.unistra.fr`, `alasky.unistra.fr` | The CDS sky surveys and Aladin's mirrors for them. |
+| `alasky.cds.unistra.fr`, `alaskybis.cds.unistra.fr` | The CDS sky surveys and Aladin's mirror for them. Not `alasky.unistra.fr`: only Aladin's usage record (off) and its FITS service (not used) call it. |
 
 Font files stay separate files in the build (`assetsInlineLimit`), because
 `font-src` allows only `'self'`. When the app gets a new external host, add it
