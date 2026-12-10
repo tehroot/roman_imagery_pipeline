@@ -651,7 +651,7 @@ def _render_and_store(cfg: Config, req: BoxRequest, key: str, arrays: dict, spec
     buf = io.BytesIO()
     np.savez(buf, spec=np.frombuffer(json.dumps(spec).encode(), np.uint8), **arrays)
     body = buf.getvalue()
-    prog.set("gpu", f"{len(spec_cells)} cells, {len(body) / 1e6:.0f} MB to big-dumb")
+    prog.set("gpu", f"{len(spec_cells)} cells, {len(body) / 1e6:.0f} MB to the GPU host")
     t1 = time.time()
     r = requests.post(f"{DAEMON_URL}/render", data=body, timeout=600,
                       headers={"Content-Type": "application/octet-stream"})

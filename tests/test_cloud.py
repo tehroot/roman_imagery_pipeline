@@ -188,7 +188,9 @@ def fake_render(calls, empty=False, fail=None):
 def worker(aws, tmp_path, name="w1"):
     from roman_pipeline.cloud.worker import Worker
 
-    return Worker(Config(root=tmp_path), aws, name)
+    cfg = Config(root=tmp_path)
+    cfg.gpu.host = "gpu-host-x"           # an invented GPU host name (the member must never see it)
+    return Worker(cfg, aws, name)
 
 
 def test_worker_skybox_to_s3_and_catalog(aws, tmp_path, monkeypatch):
@@ -216,11 +218,15 @@ def test_worker_skybox_to_s3_and_catalog(aws, tmp_path, monkeypatch):
 def test_worker_error_empty_and_cancel(aws, tmp_path, monkeypatch):
     from roman_pipeline import skybox
 
-    monkeypatch.setattr(skybox, "render_box", fake_render([], fail="unknown ROMAN filter(s) F999"))
+    def bad_filter(cfg, man, req, prog=None, max_fetch_gb=25.0):     # the package's own validation text
+        skybox.BoxRequest(ra=50.6, dec=-37.2, filters=("F999", "F158", "F062")).normalised()
+
+    monkeypatch.setattr(skybox, "render_box", bad_filter)
     jid = submit()
     w = worker(aws, tmp_path)
     assert w.poll_once() == "error"
-    assert "F999" in call("GET", f"/api/jobs/{jid}", MEMBER)[1]["error"]
+    err = call("GET", f"/api/jobs/{jid}", MEMBER)[1]["error"]
+    assert "F999" in err and err.endswith(f"(job {jid})")
     monkeypatch.setattr(skybox, "render_box", fake_render([], empty=True))
     jid2 = submit()
     assert w.poll_once() == "empty"
@@ -461,3 +467,77 @@ def test_composite_refuses_a_bad_png_name(aws, tmp_path):
                       Body=json.dumps({"png": "../../../etc/x.png"}).encode())
     with pytest.raises(ValueError, match="bad PNG name"):
         worker(aws, tmp_path).fetch_render(key)
+
+
+# --- member messages (F10) -------------------------------------------------------------------------
+
+LEAK = "[Errno 2] No such file: '/tank/roman/archive/x.asdf' via gpu-host-x at 192.0.2.45"
+
+
+def _no_leak(text):
+    return not any(x in text for x in ("/tank", "gpu-host-x", "192.0.2", "Errno", "roman-test-bucket"))
+
+
+def test_job_error_text_has_no_local_detail(aws, tmp_path, monkeypatch):
+    from roman_pipeline import skybox
+
+    def fails_at_gpu(cfg, man, req, prog=None, max_fetch_gb=25.0):
+        prog.set("gpu", "3 cells, 7 MB to gpu-host-x")
+        raise OSError(LEAK)
+
+    monkeypatch.setattr(skybox, "render_box", fails_at_gpu)
+    jid = submit()
+    assert worker(aws, tmp_path).poll_once() == "error"
+    it = raw(aws, jid)
+    assert it["error"] == f"GPU step failed (job {jid})" and _no_leak(it["detail"]) and _no_leak(json.dumps(
+        call("GET", f"/api/jobs/{jid}", MEMBER)[1]))
+    assert "the server" in it["detail"]                               # the host name was replaced
+
+
+def test_library_value_error_is_not_passed_through(aws, tmp_path, monkeypatch):
+    import json as js
+    from roman_pipeline import skybox
+
+    def lib_error(cfg, man, req, prog=None, max_fetch_gb=25.0):
+        prog.set("bin", "")
+        js.loads("{bad")                                                  # a ValueError raised in a library
+
+    monkeypatch.setattr(skybox, "render_box", lib_error)
+    jid = submit()
+    assert worker(aws, tmp_path).poll_once() == "error"
+    assert raw(aws, jid)["error"] == f"render failed (job {jid})"
+
+
+def test_batch_tile_error_has_no_local_detail(aws, tmp_path, monkeypatch):
+    from roman_pipeline import skybox
+
+    good = fake_render([])
+
+    def second_fails(cfg, man, req, prog=None, max_fetch_gb=25.0):
+        if req.ra > 50.62:
+            prog.set("download", "")
+            raise RuntimeError(LEAK)
+        return good(cfg, man, req, prog, max_fetch_gb)
+
+    monkeypatch.setattr(skybox, "render_box", second_fails)
+    tiles = [{"ra": 50.6 + i * 0.05, "dec": -37.2, "w": 2, "h": 2, "scale": 0.11} for i in range(2)]
+    jid = submit("batch", {"tiles": tiles, "filters": ["F213", "F158", "F062"]})
+    assert worker(aws, tmp_path).poll_once() == "done"
+    t = [x for x in call("GET", f"/api/jobs/{jid}", MEMBER)[1]["result"]["tiles"] if x["status"] == "error"]
+    assert len(t) == 1 and t[0]["error"] == f"download from MAST failed (job {jid}, tile {t[0]['idx']})"
+
+
+def test_message_rules():
+    from roman_pipeline.cloud import messages as m
+    from roman_pipeline.diskguard import DiskFull
+
+    assert m.safe_text("unknown ROMAN filter(s) F999") == "unknown ROMAN filter(s) F999"
+    for bad in ("/tank/roman/x", "s3://bucket/key", "see https://x", "user@host", "host 10.1.2.3", "x" * 301):
+        assert m.safe_text(bad) is None
+    assert m.safe_text("render on gpu-host-x", ("gpu-host-x",)) is None
+    assert m.clean_detail("7 MB to GPU-HOST-X", ("gpu-host-x",)) == "7 MB to the server"
+    assert m.clean_detail("wrote /tank/roman/x") == ""
+    assert m.member_message(DiskFull("the data file system has 87 GB free"), "download", "j1") == m.DISK + " (job j1)"
+    assert m.member_message(m.JobLimit("time limit of 10 min reached"), "gpu", "j1", 3) == \
+        "time limit of 10 min reached (job j1, tile 3)"
+    assert m.member_message(KeyError("x"), None, "j1") == "internal error (job j1)"

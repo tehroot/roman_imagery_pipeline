@@ -26,6 +26,7 @@ from pathlib import Path
 
 from ..config import Config
 from ..skybox import Progress
+from .messages import JobLimit, clean_detail, member_message, safe_text
 
 log = logging.getLogger(__name__)
 
@@ -55,18 +56,14 @@ def content_type(p: Path) -> str:
     return CONTENT_TYPES.get(p.suffix.lower()) or mimetypes.guess_type(p.name)[0] or "application/octet-stream"
 
 
-class JobLimit(RuntimeError):
-    """The job reached a limit of its tier (time, upload size); the message is for the member."""
-
-
 class CloudProgress(Progress):
     """skybox.Progress that also writes the stage to the job item (throttled). With a deadline,
     the next progress step after it raises JobLimit: the pipeline stops at a clean point."""
 
-    def __init__(self, push, deadline: float | None = None, limit_text: str = ""):
+    def __init__(self, push, deadline: float | None = None, limit_text: str = "", names=()):
         super().__init__()
         self._push, self._last, self._last_stage = push, 0.0, None
-        self.deadline, self.limit_text = deadline, limit_text
+        self.deadline, self.limit_text, self.names = deadline, limit_text, tuple(names)
 
     def set(self, stage: str, detail: str = "") -> None:
         if self.deadline is not None and time.time() > self.deadline:
@@ -75,7 +72,7 @@ class CloudProgress(Progress):
         now = time.time()
         if stage != self._last_stage or now - self._last >= PROGRESS_MIN_S:
             self._last, self._last_stage = now, stage
-            self._push(stage, detail)
+            self._push(stage, clean_detail(detail, self.names))   # no host names or paths in the item (F10)
 
 
 class Worker:
@@ -86,6 +83,9 @@ class Worker:
         self.stop = threading.Event()
         self.max_upload: int | None = None     # bytes, for the current job
         self.uploaded = 0
+        # Names that must not reach a job item (F10): GPU host, this host, bucket, table.
+        self.names = tuple(n for n in {cfg.gpu.host, socket.gethostname(), getattr(cloud, "bucket", None),
+                                       getattr(cloud, "table_name", None)} if n)
 
     def man(self):
         from ..manifest import Manifest
@@ -174,11 +174,11 @@ class Worker:
             log.error("cloud job %s still running %d s after its time limit: ending the worker process",
                       jid, HARD_STOP_S)
             try:
-                self.cloud.finish(jid, self.name, attempt, "error", time.time(), error=limit_text, **fin)
+                self.cloud.finish(jid, self.name, attempt, "error", time.time(), error=f"{limit_text} (job {jid})", **fin)
             finally:
                 os._exit(3)   # systemd restarts the worker (Restart=on-failure)
 
-        prog = CloudProgress(push, deadline, limit_text)
+        prog = CloudProgress(push, deadline, limit_text, self.names)
         threading.Thread(target=lease, name=f"lease-{jid}", daemon=True).start()
         threading.Thread(target=watchdog, name=f"watchdog-{jid}", daemon=True).start()
         log.info("cloud job %s (%s) attempt %d started (limit %.0f s)", jid, item["kind"], attempt, runtime)
@@ -192,7 +192,8 @@ class Worker:
             if cancel.is_set():
                 status = "cancelled"
             elif over():
-                if not self.cloud.finish(jid, self.name, attempt, "error", time.time(), error=limit_text, **fin):
+                if not self.cloud.finish(jid, self.name, attempt, "error", time.time(),
+                                         error=f"{limit_text} (job {jid})", **fin):
                     return "lost"
                 return "error"
             if not self.cloud.finish(jid, self.name, attempt, status, time.time(), result=res, **fin):
@@ -200,13 +201,14 @@ class Worker:
             return status
         except JobLimit as e:
             log.warning("cloud job %s: %s", jid, e)
-            if not self.cloud.finish(jid, self.name, attempt, "error", time.time(), error=str(e), **fin):
+            if not self.cloud.finish(jid, self.name, attempt, "error", time.time(),
+                                     error=member_message(e, prog.stage, jid), **fin):
                 return "lost"
             return "error"
         except Exception as e:  # noqa: BLE001 - the job fails, the worker goes on
-            log.error("cloud job %s failed\n%s", jid, traceback.format_exc())
-            if not self.cloud.finish(jid, self.name, attempt, "error", time.time(),
-                                     error=str(e)[:2000] or type(e).__name__, **fin):
+            log.error("cloud job %s failed at stage %s\n%s", jid, prog.stage, traceback.format_exc())
+            msg = member_message(e, prog.stage, jid, names=self.names)   # the full text stays in the journal
+            if not self.cloud.finish(jid, self.name, attempt, "error", time.time(), error=msg, **fin):
                 return "lost"
             return "error"
         finally:
@@ -287,7 +289,7 @@ def run_skybox(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
         req = snap_request(req)
     info = render_box(w.cfg, w.man(), req, prog, max_fetch_gb=float(spec.get("budget_gb", 20)))
     if info.get("status") == "empty":
-        return {"status": "empty", "reason": info.get("reason")}
+        return {"status": "empty", "reason": safe_text(info.get("reason"), w.names) or "no data for this box"}
     files, entry = w.upload_render(info)
     w.cloud.catalog_add([entry])
     return {"key": info["key"], "files": files, "wcs": info.get("wcs"), "cached": bool(info.get("cached"))}
@@ -319,21 +321,23 @@ def run_batch(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
             left = budget - used[0]
         if req.fetch and left <= 0:
             req.fetch = False  # the batch download budget is used up: local data only
+        tp = Progress()
         try:
-            info = render_box(w.cfg, w.man(), req, Progress(), max_fetch_gb=max(left, 0.001))
+            info = render_box(w.cfg, w.man(), req, tp, max_fetch_gb=max(left, 0.001))
             f = info.get("fetch") or {}
             gb = float(f.get("download_gb", 0) or 0) if isinstance(f, dict) else 0.0
             with lock:
                 used[0] += gb
             if info.get("status") == "empty":
-                out[i] = {**r, "status": "empty", "reason": info.get("reason")}
+                out[i] = {**r, "status": "empty", "reason": safe_text(info.get("reason"), w.names) or "no data"}
             else:
                 files, entry = w.upload_render(info)
                 w.cloud.catalog_add([entry])
                 out[i] = {**r, "status": "done", "key": info["key"], "png": f"data/skybox/{info['png']}",
                           "files": files}
         except Exception as e:  # noqa: BLE001 - one tile must not stop the batch
-            out[i] = {**r, "status": "error", "error": str(e)[:500]}
+            log.error("cloud job %s tile %d failed at stage %s\n%s", jid, i, tp.stage, traceback.format_exc())
+            out[i] = {**r, "status": "error", "error": member_message(e, tp.stage, jid, tile=i, names=w.names)}
         with lock:
             done[0] += 1
             prog.set("tiles", f"{done[0]}/{len(tiles)}")
