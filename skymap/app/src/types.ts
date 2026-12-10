@@ -38,6 +38,35 @@ export interface JwstVisit {
   rings: Ring[]
 }
 
+/** JWST visits of one program in one area (centres linked within link_deg), drawn as one union outline. */
+export interface JwstGroup {
+  id: string
+  program: number
+  title: string
+  /** Visits in the group. */
+  n: number
+  t0: string
+  /** The newest visit end: the draw order and the colour (year) follow it. */
+  t1: string
+  year: number
+  recent: boolean
+  instruments: string[]
+  targets: string[]
+  ra: number
+  dec: number
+  /** Visit ids, newest first. */
+  visits: string[]
+  rings: Ring[]
+}
+
+/** jwst_groups.json: groups of all visits, and of the visits since 2026-09-01 only; each list oldest first. */
+export interface JwstGroupData {
+  generated: string
+  link_deg: number
+  all: JwstGroup[]
+  recent: JwstGroup[]
+}
+
 /** The part of one JWST visit that Roman visits of one field cluster cover. */
 export interface Overlap {
   id: string
@@ -188,6 +217,8 @@ export interface SkyData {
   mocs: { roman: object; jwst: object; overlap: object }
   /** Revisit depth maps (depth_moc.json); null when the file is missing (older data builds). */
   depth: DepthData | null
+  /** JWST visits grouped by program and area (jwst_groups.json); null when the file is missing. */
+  jwstGroups: JwstGroupData | null
   imagery: ProductIndex
   constellations: { lines: [number, number][][]; names: { id: string; name: string; rank: number; ra: number; dec: number }[] }
 }
@@ -216,6 +247,7 @@ export interface DepthData {
 export type Selection =
   | { kind: 'roman'; item: RomanVisit; count?: number }
   | { kind: 'jwst'; item: JwstVisit; count?: number }
+  | { kind: 'jwstGroup'; item: JwstGroup; count?: number }
   | { kind: 'overlap'; item: Overlap; count?: number }
   | { kind: 'schedule'; item: ScheduleVisit }
   | { kind: 'product'; item: RomanProduct }
@@ -234,6 +266,8 @@ export interface Layers {
   overlapFoot: boolean
   schedule: boolean
   jwstAllTime: boolean
+  /** JWST visits as one outline per program and area, coloured by year, the newest on top. */
+  jwstGroup: boolean
   constellations: boolean
   /** Pipeline imagery (HiPS) layers and their outlines. */
   imagery: boolean

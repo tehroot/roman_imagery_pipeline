@@ -1,7 +1,7 @@
 import A from 'aladin-lite'
 import { useEffect, useRef, useState, type MutableRefObject, type PointerEvent as RPointerEvent } from 'react'
 import { buildOutlines, hullRing, needRefresh, selectOutlines, sepDeg, type CoverState, type Outline } from './footprints'
-import { DEPTH_COLORS } from './depth'
+import { DEPTH_COLORS, groupYearColor } from './depth'
 import { packRings, ringContains } from './healpix'
 import { ellipseRing, objectsNear, typeText, type CatObject } from './objects'
 import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, type RenderJob, type SkyboxWcs } from './skybox'
@@ -234,6 +234,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
   // that a click selects.
   const pickCell = useRef<(ra: number, dec: number) => Pick | null>(() => null)
   const pickDense = useRef<(ra: number, dec: number) => Pick | null>(() => null)
+  const pickGroup = useRef<(ra: number, dec: number) => Pick | null>(() => null)
   const cellsActive = useRef(false) // skycell outlines or state maps are shown
   // The pointer is inside a shown skycell and Alt is not held: the visit and overlap outlines take no hover or click,
   // so the cell gets them (Alt + click selects the outline under the pointer). Set before Aladin's own handlers run.
@@ -404,9 +405,13 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       const jr = lazy(() => buildOutlines(data.jwst.filter((v) => v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_recent')
       const ja = lazy(() => buildOutlines(data.jwst.filter((v) => !v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_all')
       const ov = lazy(() => buildOutlines(data.overlaps, (o) => o.rings, (o): Sel => ({ kind: 'overlap', item: o }), (o) => o.jwst_t0), 'overlap')
+      // JWST groups (program and area): the files list them oldest first, so the newest draw on top
+      const groupSel = (g: NonNullable<SkyData['jwstGroups']>['all'][number]): Sel => ({ kind: 'jwstGroup', item: g })
+      const jgAll = lazy(() => buildOutlines(data.jwstGroups?.all ?? [], (g) => g.rings, groupSel, (g) => g.t1), 'jwst_groups_all')
+      const jgRecent = lazy(() => buildOutlines(data.jwstGroups?.recent ?? [], (g) => g.rings, groupSel, (g) => g.t1), 'jwst_groups_recent')
       const idle = (f: () => void) =>
         typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(f, { timeout: 4000 }) : window.setTimeout(f, 200)
-      const prewarm = [romanHull, jr, ja, ov, romanDetail]
+      const prewarm = [romanHull, jr, ja, ov, romanDetail, ...(data.jwstGroups ? [jgAll, jgRecent] : [])]
       const next = () => {
         const f = prewarm.shift()
         if (!f) return
@@ -456,6 +461,10 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         }
         groups.jwstRecent = { overlay: overlay('JWST visits since 2026-09-01', COLORS.jwst), make: poly(COLORS.jwst), coarse: jr, detail: jr }
         groups.jwstAll = { overlay: overlay('JWST visits, all time, near Roman', COLORS.jwst), make: poly(COLORS.jwst), coarse: ja, detail: ja }
+        // grouped JWST outlines: the colour is the year of the newest visit of the group
+        const groupMake = (o: O) => poly(groupYearColor((o.sels[0] as Extract<Sel, { kind: 'jwstGroup' }>).item.year))(o)
+        groups.jwstGroupsRecent = { overlay: overlay('JWST programs since 2026-09-01', COLORS.jwst), make: groupMake, coarse: jgRecent, detail: jgRecent }
+        groups.jwstGroupsAll = { overlay: overlay('JWST programs, all time', COLORS.jwst), make: groupMake, coarse: jgAll, detail: jgAll }
         groups.overlap = { overlay: overlay('Roman x JWST overlap', COLORS.overlap, 2), make: poly(COLORS.overlap, true), coarse: ov, detail: ov }
         mark('poly_prepare')
         refreshPolys.current = (force = false) => {
@@ -507,16 +516,34 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
           ;(w.__skyPolysLog ??= []).push(polyStats.current) // every refresh, for the profiler
           if (w.__skyPolysLog.length > 100) w.__skyPolysLog.shift()
         }
-        Object.assign(objs.current, { jwstRecent: groups.jwstRecent.overlay, jwstAll: groups.jwstAll.overlay, roman: groups.roman.overlay, overlap: groups.overlap.overlay })
-        for (const k of ['jwstRecent', 'jwstAll', 'roman', 'overlap']) shown.current[k] = true
+        Object.assign(objs.current, {
+          jwstRecent: groups.jwstRecent.overlay,
+          jwstAll: groups.jwstAll.overlay,
+          jwstGroupsRecent: groups.jwstGroupsRecent.overlay,
+          jwstGroupsAll: groups.jwstGroupsAll.overlay,
+          roman: groups.roman.overlay,
+          overlap: groups.overlap.overlay,
+        })
+        for (const k of ['jwstRecent', 'jwstAll', 'jwstGroupsRecent', 'jwstGroupsAll', 'roman', 'overlap']) shown.current[k] = true
         // click lookup above DENSE_FOV: the overlap first (it draws on top), then the JWST visits before 2026-09-01
         pickDense.current = (ra: number, dec: number) => {
           const L = layersRef.current
-          const pools = [L.overlapFoot ? ov() : [], L.jwstFoot && L.jwstAllTime ? ja() : []]
+          const pools = [L.overlapFoot ? ov() : [], L.jwstFoot && L.jwstAllTime && !(L.jwstGroup && data.jwstGroups) ? ja() : []]
           for (const pool of pools) {
             let best: O | null = null
             for (const x of pool) if (sepDeg(ra, dec, x.ra, x.dec) < x.radius && (!best || x.radius < best.radius) && ringContains(x.ring, ra, dec)) best = x
             if (best) return { sel: { ...best.sels[0], count: best.sels.length } as NonNullable<Selection>, ring: best.ring }
+          }
+          return null
+        }
+        // a click inside a JWST group (Aladin hits only edges): the newest group that contains the position, as drawn
+        pickGroup.current = (ra: number, dec: number) => {
+          const L = layersRef.current
+          if (!L.jwstFoot || !L.jwstGroup || !data.jwstGroups) return null
+          const pool = L.jwstAllTime ? jgAll() : jgRecent()
+          for (let i = pool.length - 1; i >= 0; i--) {
+            const x = pool[i]
+            if (sepDeg(ra, dec, x.ra, x.dec) < x.radius && ringContains(x.ring, ra, dec)) return { sel: { ...x.sels[0], count: x.sels.length } as NonNullable<Selection>, ring: x.ring }
           }
           return null
         }
@@ -612,8 +639,9 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         if (f > POLY_MAX_FOV) return depth()
         const cell = () => (cellsActive.current ? pickCell.current(ra, dec) : null)
         const dense = () => (f > DENSE_FOV ? pickDense.current(ra, dec) : null)
-        if (f > DENSE_FOV && click && layersRef.current.depth) return depth() ?? dense() ?? cell()
-        return (f <= CELL_LINE_FOV ? (cell() ?? dense()) : (dense() ?? cell())) ?? depth()
+        const group = () => pickGroup.current(ra, dec)
+        if (f > DENSE_FOV && click && layersRef.current.depth) return depth() ?? dense() ?? group() ?? cell()
+        return (f <= CELL_LINE_FOV ? (cell() ?? dense() ?? group()) : (dense() ?? group() ?? cell())) ?? depth()
       }
       // debug and test hook (as window.__skyPolys): the item that a click at (ra, dec) selects
       ;(window as unknown as { __skyPick: unknown }).__skyPick = (ra: number, dec: number) => {
@@ -791,9 +819,13 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         for (let i = 0; i < DEPTH_COLORS[tel].length; i++) vis(`depth_${tel}_${i}`, depthOn && !clean && (tel === 'roman' ? layers.romanMoc : layers.jwstMoc))
       vis('overlapMoc', layers.overlapMoc && !clean)
       vis('roman', layers.romanFoot && detail)
-      vis('jwstRecent', layers.jwstFoot && detail)
+      // grouped: one outline per program and area (few enough for all zooms with outlines); else each visit
+      const grouped = layers.jwstGroup && !!data.jwstGroups
+      vis('jwstRecent', layers.jwstFoot && detail && !grouped)
       // dense layers: outlines only at and below DENSE_FOV; above it the JWST and overlap coverage maps show them
-      vis('jwstAll', layers.jwstFoot && layers.jwstAllTime && fov <= DENSE_FOV)
+      vis('jwstAll', layers.jwstFoot && layers.jwstAllTime && fov <= DENSE_FOV && !grouped)
+      vis('jwstGroupsRecent', layers.jwstFoot && detail && grouped && !layers.jwstAllTime)
+      vis('jwstGroupsAll', layers.jwstFoot && detail && grouped && layers.jwstAllTime)
       vis('overlap', layers.overlapFoot && fov <= DENSE_FOV)
       for (const k of ['schedPast', 'schedNext', 'schedNow', 'schedFirstNext']) vis(k, layers.schedule)
       // constellation figures help at wide fields; below 3 degrees they only add lines
@@ -820,7 +852,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     }
     applyLayers.current()
     mark('effect_layers')
-  }, [ready, layers, fov, building, imageryInView, imageryClean, dynUrl, data.depth])
+  }, [ready, layers, fov, building, imageryInView, imageryClean, dynUrl, data.depth, data.jwstGroups])
 
   useEffect(() => {
     if (ready) checkInView.current()

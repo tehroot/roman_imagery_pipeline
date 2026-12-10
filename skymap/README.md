@@ -433,6 +433,8 @@ uv run --with mocpy --with shapely python -I skymap/build_footprints.py
 - Use `--no-horizons` to skip the JPL Horizons positions of moving targets.
 - Use `--depth-only` to make only `depth_moc.json` (revisit depth) from the
   visit files already in the output, with no MAST query (about 20 s).
+- Use `--groups-only` to make only `jwst_groups.json` (JWST visits grouped by
+  program) from `jwst_visits.json`, with no MAST query (about 1 s).
 
 ## Run the app
 
@@ -677,6 +679,41 @@ Roman and JWST coverage switches still choose the telescope). Off by default.
 - Measured 2026-12-10 (headless Chrome, LMC): frame time while the view moves
   16.7 ms median with the layer off and on, at 8° and at 40°; a click list
   30-70 ms (1,474 Roman visits at the deepest point).
+
+### JWST visits grouped by program (2026-12-10)
+
+"Group JWST visits by program (colour: year)" in the Layers tab is on by
+default. It draws one outline for each program and area in place of one outline
+for each visit. Off: each visit as before.
+
+| | Each visit | Grouped |
+|---|---|---|
+| Outlines, all visits (3,818) | 8,544 rings | 775 groups, 2,369 rings |
+| Corner points | 60,339 | 22,467 |
+| COSMOS, 2° view: outlines in the overlay | 2,799 | 1,017 |
+
+- Data: `jwst_groups.json`, made by `build_footprints.py` (also
+  `--groups-only`, about 1 s). The visits of a program join a group when their
+  centres are within 1° of each other (single link). The group outline is the
+  union of the visit outlines (shapely, gnomonic about the group centre,
+  simplified at 0.5″; holes dropped). Two lists: all visits, and the visits
+  since 2026-09-01 only, so the "Include JWST visits before 2026-09-01" switch
+  still applies. 930 kB.
+- Order and colour: the newest group draws on top (the list is oldest first).
+  The colour is the year of the newest visit of the group, 2022 (dim) to 2026
+  (bright), with the JWST ramp of the revisit depth layer. The legend shows the
+  years while the layer is on.
+- Grouped outlines show at all zooms that have outlines (below 25°). The
+  per-visit outlines of older visits show only below 3°.
+- A click inside a group selects the newest group at that position, as drawn.
+  The card gives the program title, the visit count, the time span, the
+  instruments and the most common targets, and lists the visits newest first.
+  A click on a visit in the list opens that visit. A click on an overlap region
+  still selects the overlap region (it draws on top).
+- Measured 2026-12-10 (headless Chrome, dev server, 3 runs): frame time while
+  the view moves in COSMOS at 2°: 16.5 ms median grouped, 20.5-21 ms per visit
+  (one frame of 470 ms). At 8° in COSMOS, and at 2° and 8° in the LMC: 16.6-16.7
+  ms in both modes.
 
 ### Skycell hover and click (2026-12-09)
 

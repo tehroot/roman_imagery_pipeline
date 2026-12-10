@@ -4,7 +4,7 @@ import * as cat from './objects'
 import * as skybox from './skybox'
 import * as batchLib from './batch'
 import * as zipdl from './zipdl'
-import { DEPTH_COLORS } from './depth'
+import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
 import type { RenderJob } from './skybox'
 import { fmtAge, fmtDuration, fmtRaDec, fmtUtc, loadSkyData } from './data'
@@ -217,6 +217,7 @@ export default function App() {
     overlapFoot: true,
     schedule: true,
     jwstAllTime: true,
+    jwstGroup: true,
     constellations: true,
     imagery: true,
     renderable: true,
@@ -746,6 +747,7 @@ export default function App() {
             setProjection={setProjection}
             fov={fov}
             depthAvailable={!!data.depth}
+            groupsAvailable={!!data.jwstGroups}
           />
           <Sources data={data} />
         </div>
@@ -779,7 +781,7 @@ export default function App() {
           onSelect={select}
           onFov={setFov}
         />
-        <Legend depth={layers.depth && !!data.depth} />
+        <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} />
         <nav className="sky-nav" aria-label="Move the view">
           <button onClick={nav.jwst}>
             <i style={{ background: COLORS.jwst }} />
@@ -2479,6 +2481,7 @@ const OverlapSummary = memo(function OverlapSummary({ data, goto, select }: { da
 
 function LayerControls(p: {
   depthAvailable: boolean
+  groupsAvailable: boolean
   layers: Layers
   setLayers: (l: Layers) => void
   survey: string
@@ -2506,7 +2509,15 @@ function LayerControls(p: {
     ['overlapMoc', 'Overlap coverage map', COLORS.overlap],
     ['romanFoot', 'Roman visit footprints', COLORS.roman],
     ['jwstFoot', 'JWST visit footprints', COLORS.jwst],
-    ['jwstAllTime', `Include JWST visits before 2026-09-01 (outlines below ${DENSE_FOV}°)`, COLORS.jwst],
+    [
+      'jwstGroup',
+      'Group JWST visits by program (colour: year)',
+      groupYearColor(2026),
+      p.groupsAvailable
+        ? 'One outline per program and area; the newest program draws on top. A click lists the visits of the program.'
+        : 'Not in this data build: run skymap/build_footprints.py --groups-only.',
+    ],
+    ['jwstAllTime', p.layers.jwstGroup && p.groupsAvailable ? 'Include JWST visits before 2026-09-01' : `Include JWST visits before 2026-09-01 (outlines below ${DENSE_FOV}°)`, COLORS.jwst],
     ['overlapFoot', `Overlap regions (outlines below ${DENSE_FOV}°)`, COLORS.overlap],
     ['schedule', 'JWST schedule markers', COLORS.now],
     ['constellations', 'Constellation lines and names', 'rgb(175, 195, 240)'],
@@ -2519,7 +2530,7 @@ function LayerControls(p: {
       <div className="toggles">
         {rows.map(([k, label, c, hint]) => (
           <label key={k} className="toggle" htmlFor={`layer-${k}`} title={hint}>
-            <input id={`layer-${k}`} type="checkbox" checked={p.layers[k]} onChange={() => t(k)} disabled={k === 'depth' && !p.depthAvailable} />
+            <input id={`layer-${k}`} type="checkbox" checked={p.layers[k]} onChange={() => t(k)} disabled={(k === 'depth' && !p.depthAvailable) || (k === 'jwstGroup' && !p.groupsAvailable)} />
             <span className="swatch" style={{ background: c }} />
             {label}
           </label>
@@ -2606,6 +2617,13 @@ function DepthVisits({ roman, jwst, select }: { roman: RomanVisit[]; jwst: JwstV
       )}
     </div>
   )
+}
+
+/** The visits of a JWST group, newest first: a click selects one visit (its own outline and card). */
+function GroupVisits({ ids, jwst, select }: { ids: string[]; jwst: JwstVisit[]; select: (s: Selection) => void }) {
+  const byId = useMemo(() => new Map(jwst.map((v) => [v.id, v])), [jwst])
+  const visits = ids.map((id) => byId.get(id)).filter((v): v is JwstVisit => !!v)
+  return <DepthVisits roman={[]} jwst={visits} select={select} />
 }
 
 function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean }) {
@@ -2717,6 +2735,18 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
       ['Exposures', String(v.n_exp)],
       ['Center', fmtRaDec(v.ra, v.dec)],
     ]
+  } else if (sel.kind === 'jwstGroup') {
+    const g = sel.item
+    title = `JWST program ${g.program}`
+    pos = [g.ra, g.dec]
+    rows = [
+      ['Title', g.title],
+      ['Visits', `${g.n} in this area${g.rings.length > 1 ? ` (${g.rings.length} outlines)` : ''}`],
+      ['Time', `${fmtUtc(g.t0)} to ${fmtUtc(g.t1)}`],
+      ['Instruments', g.instruments.join(', ')],
+      ['Targets', g.targets.join(', ') + (g.n > g.targets.length ? ', …' : '')],
+      ['Center', fmtRaDec(g.ra, g.dec)],
+    ]
   } else if (sel.kind === 'overlap') {
     const o = sel.item
     title = `Shared region: ${o.jwst_target}`
@@ -2774,6 +2804,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
         ))}
       </dl>
       {sel.kind === 'depth' && <DepthVisits roman={sel.item.roman} jwst={sel.item.jwst} select={select} />}
+      {sel.kind === 'jwstGroup' && <GroupVisits ids={sel.item.visits} jwst={data.jwst} select={select} />}
       {covering.length > 0 && (
         <div className="sel-imagery">
           <span className="fine">Pipeline imagery at this position:</span>
@@ -2833,7 +2864,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
 
 const DEPTH_BAND_TEXT = ['1 visit', '2-5', '6-20', '21-100', 'more than 100']
 
-function Legend({ depth }: { depth: boolean }) {
+function Legend({ depth, groups }: { depth: boolean; groups: boolean }) {
   const items: [string, string][] = [
     [COLORS.roman, 'Roman'],
     [COLORS.jwst, 'JWST'],
@@ -2859,6 +2890,17 @@ function Legend({ depth }: { depth: boolean }) {
               <i style={{ background: DEPTH_COLORS.roman[i] }} />
               <i style={{ background: DEPTH_COLORS.jwst[i] }} />
               {l}
+            </span>
+          ))}
+        </>
+      )}
+      {groups && (
+        <>
+          <span className="legend-head">JWST programs, newest visit</span>
+          {GROUP_YEARS.map((y, i) => (
+            <span key={y}>
+              <i style={{ background: groupYearColor(y) }} />
+              {i === GROUP_YEARS.length - 1 ? `${y} and later` : i === 0 ? `${y} and earlier` : y}
             </span>
           ))}
         </>

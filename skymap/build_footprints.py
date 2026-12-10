@@ -12,6 +12,8 @@ Outputs (skymap/app/public/data/):
     schedule.json       JWST weekly schedule with resolved coordinates
     roman_moc.json, jwst_moc.json, overlap_moc.json   HEALPix coverage (MOC)
     depth_moc.json      revisit depth: one MOC per visit-count band, Roman and JWST
+    jwst_groups.json    JWST visits grouped by program and area (one union outline per group),
+                        for all visits and for the visits since 2026-09-01
     meta.json           build time, counts, sources, latest exposures
 """
 
@@ -24,7 +26,7 @@ import re
 import sys
 import time
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +48,8 @@ MOC_DEPTH = 12  # HEALPix order 12: cell size about 0.86 arcmin
 # (about 1.7 arcmin) keep the file small over 235 deg2; JWST detectors are smaller than that, so order 12.
 DEPTH_BANDS = [(1, 1), (2, 5), (6, 20), (21, 100), (101, None)]
 DEPTH_ORDER = {"roman": 11, "jwst": 12}
+GROUP_LINK_DEG = 1.0  # visits of one program join a group when their centres are within this distance (single link)
+GROUP_SIMPLIFY_DEG = 0.5 / 3600
 
 ROMAN_COLS = ["fileSetName", "program", "program_title", "exposure_type", "optical_element",
               "exposure_start_time", "exposure_time", "s_region", "visit_id"]
@@ -477,6 +481,67 @@ def write_depth(rv: list[dict], jv: list[dict]) -> dict:
     return out
 
 
+def jwst_groups(visits: list[dict]) -> list[dict]:
+    """One group per program and area: the visits of a program whose centres link within GROUP_LINK_DEG.
+    Each group has the union of its visit rings (holes dropped), the time span, and its visit ids, newest first."""
+    by_prog = defaultdict(list)
+    for v in visits:
+        by_prog[v["program"]].append(v)
+    out = []
+    for prog, vs in sorted(by_prog.items()):
+        parent = list(range(len(vs)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        xyz = unit(np.array([v["ra"] for v in vs]), np.array([v["dec"] for v in vs]))
+        cos_link = math.cos(math.radians(GROUP_LINK_DEG))
+        for i in range(len(vs)):
+            for j in np.nonzero(xyz[i + 1:] @ xyz[i] >= cos_link)[0]:
+                parent[find(i)] = find(i + 1 + int(j))
+        clusters = defaultdict(list)
+        for i, v in enumerate(vs):
+            clusters[find(i)].append(v)
+        for k, members in enumerate(sorted(clusters.values(), key=lambda m: min(v["t0"] for v in m))):
+            u = union_footprint([ring for v in members for ring in v["rings"]], simplify_deg=GROUP_SIMPLIFY_DEG)
+            if u is None:
+                continue
+            (ra, dec), rings, *_ = u
+            members.sort(key=lambda v: v["t1"], reverse=True)
+            t1 = members[0]["t1"]
+            out.append({
+                "id": f"{prog}-{k + 1}",
+                "program": prog,
+                "title": members[0]["title"],
+                "n": len(members),
+                "t0": min(v["t0"] for v in members),
+                "t1": t1,
+                "year": int(t1[:4]),
+                "recent": any(v["recent"] for v in members),
+                "instruments": sorted({i for v in members for i in v["instruments"]}),
+                "targets": [t for t, _ in Counter(v["target"] for v in members).most_common(3)],
+                "ra": round(ra, 5),
+                "dec": round(dec, 5),
+                "visits": [v["id"] for v in members],
+                "rings": rings,
+            })
+    out.sort(key=lambda g: g["t1"])  # oldest first: the draw order puts the newest on top
+    return out
+
+
+def write_jwst_groups(jv: list[dict]) -> dict:
+    t = time.time()
+    out = {"generated": datetime.now(UTC).isoformat()[:19] + "Z", "link_deg": GROUP_LINK_DEG,
+           "all": jwst_groups(jv), "recent": jwst_groups([v for v in jv if v["recent"]])}
+    (OUT / "jwst_groups.json").write_text(json.dumps(out, separators=(",", ":")))
+    nr = sum(len(g["rings"]) for g in out["all"])
+    log(f"jwst groups: {len(out['all'])} all ({nr} rings), {len(out['recent'])} recent, {time.time() - t:.1f} s")
+    return out
+
+
 # ---------------------------------------------------------------- main
 
 def strip(vs):
@@ -489,10 +554,14 @@ def main():
     ap.add_argument("--no-horizons", action="store_true")
     ap.add_argument("--reuse-jwst", action="store_true", help="reuse the cached all-time JWST rows near Roman fields")
     ap.add_argument("--depth-only", action="store_true", help="only depth_moc.json, from the visit files already in the output")
+    ap.add_argument("--groups-only", action="store_true", help="only jwst_groups.json, from the visit file already in the output")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     if args.depth_only:
         write_depth(json.loads((OUT / "roman_visits.json").read_text()), json.loads((OUT / "jwst_visits.json").read_text()))
+        return
+    if args.groups_only:
+        write_jwst_groups(json.loads((OUT / "jwst_visits.json").read_text()))
         return
 
     log("JWST schedule")
@@ -540,6 +609,7 @@ def main():
     for name, moc in (("roman_moc", rmoc), ("jwst_moc", jmoc), ("overlap_moc", omoc)):
         (OUT / f"{name}.json").write_text(json.dumps(moc_to_aladin_json(moc) if moc is not None else {}))
     write_depth(rv, jv)
+    write_jwst_groups(jv)
 
     (OUT / "roman_visits.json").write_text(json.dumps(strip(rv)))
     (OUT / "jwst_visits.json").write_text(json.dumps(strip(jv)))

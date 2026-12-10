@@ -32,7 +32,7 @@ async function get<T>(name: string): Promise<T> {
 const getOptional = <T,>(name: string): Promise<T | null> => get<T>(name).catch(() => null)
 
 export async function loadSkyData(): Promise<SkyData> {
-  const [meta, roman, jwst, overlaps, groups, schedule, rm, jm, om, cLines, cNames, imagery, depth] = await Promise.all([
+  const [meta, roman, jwst, overlaps, groups, schedule, rm, jm, om, cLines, cNames, imagery, depth, jwstGroups] = await Promise.all([
     get<SkyData['meta']>('meta.json'),
     get<SkyData['roman']>('roman_visits.json'),
     get<SkyData['jwst']>('jwst_visits.json'),
@@ -46,8 +46,9 @@ export async function loadSkyData(): Promise<SkyData> {
     get<SkyData['constellations']['names']>('sky/constellation_names.json'),
     loadImagery(),
     getOptional<SkyData['depth']>('depth_moc.json'),
+    getOptional<SkyData['jwstGroups']>('jwst_groups.json'),
   ])
-  return { meta, roman, jwst, overlaps, groups, schedule, mocs: { roman: rm, jwst: jm, overlap: om }, depth, constellations: { lines: cLines, names: cNames }, imagery }
+  return { meta, roman, jwst, overlaps, groups, schedule, mocs: { roman: rm, jwst: jm, overlap: om }, depth, jwstGroups, constellations: { lines: cLines, names: cNames }, imagery }
 }
 
 // ---------- formatting helpers
