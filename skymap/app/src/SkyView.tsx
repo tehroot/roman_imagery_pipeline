@@ -5,7 +5,7 @@ import { packRings, ringContains } from './healpix'
 import { ellipseRing, objectsNear, typeText, type CatObject } from './objects'
 import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, type RenderJob, type SkyboxWcs } from './skybox'
 import type { Box, Region } from './batch'
-import type { Layers, RomanProduct, Selection, SkyData, ScheduleVisit } from './types'
+import type { Layers, Ring, RomanProduct, Selection, SkyData, ScheduleVisit } from './types'
 
 export const COLORS = {
   roman: '#ffb347',
@@ -155,6 +155,8 @@ interface Props {
   dynUrl: string | null
   /** The object chosen in the search or on the map: its catalogue ellipse is drawn. */
   selectedObject: CatObject | null
+  /** The selected skycell: its edge stays highlighted. */
+  selectedCell: RenderableCell | null
   /** Skybox renders of this session: a dashed box per render, an image layer per shown finished render. */
   renders: RenderJob[]
   /** Roman L3 skycells known to the render API, and their fields (for the labelled markers). */
@@ -177,6 +179,10 @@ interface Props {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any
+const sameRing = (a: Ring | null, b: Ring | null) =>
+  a === b || (!!a && !!b && a.length === b.length && a.every(([ra, dec], i) => ra === b[i][0] && dec === b[i][1]))
+/** An item under the pointer: what a click selects, and the edge that the hover highlights. */
+type Pick = { sel: NonNullable<Selection>; ring: Ring }
 
 /** Start-up timing, readable in the console as window.__skyPerf (milliseconds). */
 const perf: Record<string, number> = {}
@@ -210,7 +216,7 @@ function scheduleState(v: ScheduleVisit, now: number): 'now' | 'next' | 'past' {
   return s > now ? 'next' : 'past'
 }
 
-export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, renders, cells, fields, dynUrl, selectedObject, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
+export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, renders, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
   const divRef = useRef<HTMLDivElement>(null)
   const al = useRef<Any>(null)
   const objs = useRef<Record<string, Any>>({})
@@ -222,9 +228,18 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
   const applyLayers = useRef<() => void>(() => {})
   const cellWorker = useRef<Worker | null>(null)
   const cellMocReq = useRef(0)
-  // click lookup from the app data, for layers whose outlines are hidden at the current scale
-  const pickCell = useRef<(ra: number, dec: number) => Selection | null>(() => null)
-  const pickDense = useRef<(ra: number, dec: number) => Selection | null>(() => null)
+  // Lookup from the app data: the skycell under the pointer (inside, not only on the edge), and the dense-layer item
+  // where that layer shows only as a map. Click and hover use the same lookup, so the highlighted edge is the item
+  // that a click selects.
+  const pickCell = useRef<(ra: number, dec: number) => Pick | null>(() => null)
+  const pickDense = useRef<(ra: number, dec: number) => Pick | null>(() => null)
+  const cellsActive = useRef(false) // skycell outlines or state maps are shown
+  // The pointer is inside a shown skycell and Alt is not held: the visit and overlap outlines take no hover or click,
+  // so the cell gets them (Alt + click selects the outline under the pointer). Set before Aladin's own handlers run.
+  const outlinesYield = useRef(false)
+  const hoverRing = useRef<Ring | null>(null)
+  const selCellRef = useRef<RenderableCell | null>(selectedCell)
+  const drawHighlight = useRef<() => void>(() => {})
   // catalogued objects in the view: fetched 400 ms after the view stops moving
   const [viewObjects, setViewObjects] = useState<CatObject[]>([])
   const objTimer = useRef<number | undefined>(undefined)
@@ -417,6 +432,11 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
             selectionColor: '#ffffff',
           })
           p.__sel = { ...o.sels[0], count: o.sels.length }
+          // Aladin's hover and click test (an edge hit): off while the pointer is inside a shown skycell (outlinesYield)
+          const hit = Object.getPrototypeOf(p).isInStroke
+          p.isInStroke = function (this: Any, ...a: unknown[]) {
+            return !outlinesYield.current && hit.apply(this, a)
+          }
           return p
         }
         perfLast = performance.now()
@@ -493,7 +513,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
           for (const pool of pools) {
             let best: O | null = null
             for (const x of pool) if (sepDeg(ra, dec, x.ra, x.dec) < x.radius && (!best || x.radius < best.radius) && ringContains(x.ring, ra, dec)) best = x
-            if (best) return { ...best.sels[0], count: best.sels.length } as Selection
+            if (best) return { sel: { ...best.sels[0], count: best.sels.length } as NonNullable<Selection>, ring: best.ring }
           }
           return null
         }
@@ -558,22 +578,67 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
           selectRef.current(s)
         }
       })
-      // Above DENSE_FOV (skycells: CELL_LINE_FOV) the layers show as maps, which take no clicks: find the item under the
-      // pointer in the app data. A click on a drawn outline or marker (Aladin's events above) wins.
+      // The item under the pointer from the app data, for areas, not edges: Aladin hits a polygon only on its edge.
+      // - skycells: the whole cell, while its outlines or state maps show (Aladin does not test their edges)
+      // - overlap regions and older JWST visits above DENSE_FOV, where they show only as maps
+      // Where the skycell outlines show, a skycell comes first; where both show as maps, the dense layer comes first.
+      // A click on a drawn outline or marker (Aladin's events above) wins over both.
+      const pickAt = (ra: number, dec: number): Pick | null => {
+        const f = aladin.getFov()[0]
+        if (f > POLY_MAX_FOV) return null
+        const cell = () => (cellsActive.current ? pickCell.current(ra, dec) : null)
+        const dense = () => (f > DENSE_FOV ? pickDense.current(ra, dec) : null)
+        return f <= CELL_LINE_FOV ? (cell() ?? dense()) : (dense() ?? cell())
+      }
+      // debug and test hook (as window.__skyPolys): the item that a click at (ra, dec) selects
+      ;(window as unknown as { __skyPick: unknown }).__skyPick = (ra: number, dec: number) => {
+        const p = pickAt(ra, dec)
+        return p && { kind: p.sel.kind, cellsActive: cellsActive.current }
+      }
       aladin.on('click', (e: { ra: number; dec: number; isDragging?: boolean }) => {
         if (e?.isDragging || e?.ra == null) return
         const t = performance.now()
         window.setTimeout(() => {
           if (Math.abs(hitAt - t) < 50) return
-          const f = aladin.getFov()[0]
-          if (f > POLY_MAX_FOV) return
-          const L = layersRef.current
-          const s =
-            (f > DENSE_FOV ? pickDense.current(e.ra, e.dec) : null) ??
-            (L.renderable && f > CELL_LINE_FOV && f <= CELL_MAX_FOV ? pickCell.current(e.ra, e.dec) : null)
-          if (s) selectRef.current(s)
+          const p = pickAt(e.ra, e.dec)
+          if (p) selectRef.current(p.sel)
         }, 0)
       })
+      // Hover: highlight the edge of the item that a click would select (at most once per frame).
+      let hoverAt: { ra: number | null; dec: number | null } | null = null
+      let hoverFrame = 0
+      const setHover = (ring: Ring | null) => {
+        if (ring === hoverRing.current) return
+        hoverRing.current = ring
+        drawHighlight.current()
+      }
+      aladin.on('mouseMove', (e: { ra: number | null; dec: number | null }) => {
+        hoverAt = e
+        if (hoverFrame) return
+        hoverFrame = requestAnimationFrame(() => {
+          hoverFrame = 0
+          // Aladin has a drawn outline or marker under the pointer (its hover list): a click selects that item instead
+          const aladinHover = !!aladin.view.lastHoveredObject?.length
+          const p = !aladinHover && hoverAt?.ra != null && hoverAt.dec != null ? pickAt(hoverAt.ra, hoverAt.dec) : null
+          setHover(p?.ring ?? null)
+          // Aladin sets the cursor to "default" on each move with no drawn item under it
+          if (p) aladin.view.setCursor('pointer')
+        })
+      })
+      divRef.current?.addEventListener('mouseleave', () => setHover(null))
+      // Capture phase on the map container: runs before Aladin's handlers on its canvas, which test the edges.
+      const canvas = aladin.view.catalogCanvas as HTMLCanvasElement
+      const setYield = (e: MouseEvent) => {
+        if (e.type === 'mousemove' && e.buttons) return // a drag moves the view
+        let inCell = false
+        if (!e.altKey && cellsActive.current) {
+          const r = canvas.getBoundingClientRect()
+          const w = aladin.pix2world(e.clientX - r.left, e.clientY - r.top)
+          inCell = !!w && !!pickCell.current(w[0], w[1])
+        }
+        outlinesYield.current = inCell
+      }
+      for (const t of ['mousemove', 'mousedown', 'mouseup']) divRef.current?.addEventListener(t, setYield as EventListener, { capture: true })
       // The panel shows the field of view; it re-renders at most every 200 ms, plus once at the end of a zoom.
       let fovSent = 0
       let fovTimer: number | undefined
@@ -693,6 +758,10 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       const cellMaps = layers.renderable && fov > CELL_LINE_FOV && fov <= CELL_MAX_FOV && !clean
       for (const k of ['cellReady', 'cellDownload', 'cellOther']) vis(k, cellLines)
       for (const k of ['cellMocReady', 'cellMocDownload', 'cellMocOther']) vis(k, cellMaps)
+      cellsActive.current = cellLines || cellMaps
+      // the view changed: the hovered item can be another one; the next mouse move finds it
+      hoverRing.current = null
+      drawHighlight.current()
       vis('fieldMarks', layers.renderable && fov > 3)
       vis('objMarks', layers.objects && fov <= OBJ_MAX_FOV)
       vis('objEllipses', layers.objects && fov <= OBJ_MAX_FOV)
@@ -792,9 +861,11 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       cellDownload: { color: COLORS.render, lineWidth: 1.5 },
       cellOther: { color: 'rgba(170, 180, 200, 0.55)', lineWidth: 1 },
     }
+    // Aladin hits a polygon only on its edge, and it tests every polygon on each mouse move. The skycells take
+    // clicks and hover from pickCell (the whole cell) instead, so Aladin skips them.
     const make = (k: keyof typeof sets) => (x: O) => {
-      const p = A.polygon(x.ring, { ...style[k], hoverColor: '#ffffff', selectionColor: '#ffffff' })
-      p.__sel = x.sels[0]
+      const p = A.polygon(x.ring, style[k])
+      p.isInStroke = () => false
       return p
     }
     let cover: CoverState | null = null
@@ -861,14 +932,63 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     o.fieldMarks.addSources(
       fields.map((f) => A.source(f.ra, f.dec, { label: `Roman ${f.program}`, __sel: { kind: 'skycell', item: [...f.cells].sort((a, b) => Number(b.ready) - Number(a.ready))[0] } })),
     )
-    // click lookup above CELL_LINE_FOV, where the outlines are hidden
+    // Skycell under a point, for click and hover: a 1-degree grid of the cells (hover runs it once per frame).
+    // Where cells overlap, the first state wins: ready, then download needed, then other filters.
+    const grid = new Map<number, O[]>()
+    const polar: O[] = [] // cells near a pole: the RA span of a grid row is too wide there
+    const key = (ri: number, di: number) => di * 360 + (((ri % 360) + 360) % 360)
+    for (const set of [sets.cellReady, sets.cellDownload, sets.cellOther])
+      for (const x of set) {
+        if (Math.abs(x.dec) + x.radius > 85) {
+          polar.push(x)
+          continue
+        }
+        const dr = x.radius / Math.cos((Math.abs(x.dec) + x.radius) * (Math.PI / 180))
+        for (let di = Math.floor(x.dec - x.radius); di <= Math.floor(x.dec + x.radius); di++)
+          for (let ri = Math.floor(x.ra - dr); ri <= Math.floor(x.ra + dr); ri++) {
+            const k = key(ri, di)
+            const b = grid.get(k)
+            if (b) b.push(x)
+            else grid.set(k, [x])
+          }
+      }
     pickCell.current = (ra: number, dec: number) => {
-      for (const set of [sets.cellReady, sets.cellDownload, sets.cellOther])
-        for (const x of set) if (sepDeg(ra, dec, x.ra, x.dec) < x.radius && ringContains(x.ring, ra, dec)) return x.sels[0]
+      for (const pool of [grid.get(key(Math.floor(ra), Math.floor(dec))) ?? [], polar])
+        for (const x of pool) if (sepDeg(ra, dec, x.ra, x.dec) < x.radius && ringContains(x.ring, ra, dec)) return { sel: x.sels[0], ring: x.ring }
       return null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, cells, fields])
+
+  // ---- highlight: the edge of the item under the pointer and of the selected skycell, in one overlay over the others
+  useEffect(() => {
+    if (!ready) return
+    const aladin = al.current
+    const o = objs.current
+    selCellRef.current = selectedCell
+    // what the overlay holds now (kept on the overlay record: this effect runs again for each new selection)
+    o.highlightState ??= { sel: null, hov: null }
+    const last = o.highlightState as { sel: Ring | null; hov: Ring | null }
+    drawHighlight.current = () => {
+      const sel = cellsActive.current ? (selCellRef.current?.s_region ?? null) : null
+      const hov = hoverRing.current
+      // the selected cell can be another object for the same cell (a reloaded cell list): compare the corners
+      if (sameRing(sel, last.sel) && sameRing(hov, last.hov)) return
+      last.sel = sel
+      last.hov = hov
+      if (!o.highlight) {
+        o.highlight = A.graphicOverlay({ name: 'Highlight', color: '#ffffff', lineWidth: 2 })
+        aladin.addOverlay(o.highlight)
+      }
+      o.highlight.removeAll()
+      const polys: Any[] = []
+      if (sel) polys.push(A.polygon(sel, { color: '#ffffff', lineWidth: 3 }))
+      if (hov && !sameRing(hov, sel)) polys.push(A.polygon(hov, { color: 'rgba(255, 255, 255, 0.85)', lineWidth: 2 }))
+      for (const p of polys) p.isInStroke = () => false // the highlight takes no clicks: the item under it does
+      if (polys.length) o.highlight.addFootprints(polys)
+    }
+    drawHighlight.current()
+  }, [ready, selectedCell])
 
   // ---- catalogued objects: labelled markers and catalogue ellipses for the view; the selected object's ellipse
   useEffect(() => {

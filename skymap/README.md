@@ -491,7 +491,7 @@ regions (1,501) and the JWST visits before 2026-09-01 (1,035).
 | Roman skycells (`CELL_LINE_FOV`) | at and below 5° | 5° to 15°: one state map per render state (ready, download, other filters); above 15°: one marker per field |
 
 - A click where a layer shows only as a map finds the item in the app data
-  (point in polygon) and opens it. A click on a drawn outline or marker wins.
+  (point in polygon) and opens it. A click on a drawn marker wins.
 - The skycell state maps are HEALPix order 11 (1.7′, about 9 px at 5° on
   1600 px), built in a Web Worker (`src/cellMoc.worker.ts`, `src/healpix.ts`):
   the 53,158 skycells take 0.2 s in Node and 3.5 to 6 s in the app on this Mac
@@ -548,8 +548,32 @@ Start-up, measured earlier in headless Chrome (Apple M2 Pro):
 
 - The Aladin layer menu is off. It rebuilt on each added layer and cost 3.5 s.
 - Console: `window.__skyPerf` (start-up), `window.__skyPolys` (outlines in the
-  overlays now, last refresh), `window.__skyOutlineBuildMs`, `window.__skyCellMoc`
+  overlays now, last refresh), `window.__skyOutlineBuildMs`, `window.__skyPick`, `window.__skyCellMoc`
   (skycell state maps: worker, main thread and total ms), `window.aladin`.
+
+### Skycell hover and click (2026-12-09)
+
+Aladin hits a polygon only on its edge (`isPointInStroke` with the line width
+plus 3 px), also when it has a fill. In the LMC at 4°, 14 of 30 test points were
+on Roman visit edges (up to 19 at one point), so a skycell took a click only
+between edges. Now:
+
+- The whole skycell takes the hover and the click while its outlines or state
+  maps show (at and below 15°, not over live tiles below 3°). The app finds the
+  cell with a 1° grid of the cells (`pickCell`, under 1 ms).
+- The hover draws a white edge on the item that a click selects. The selected
+  skycell keeps a thicker white edge until the panel closes. One overlay
+  (`Highlight`) holds both.
+- Inside a shown skycell, the visit and overlap outlines take no hover or click.
+  Alt + click (Option + click on a Mac) selects the outline under the pointer,
+  as before. Markers (fields, objects, images) always win.
+- Aladin does not test the skycell polygons (`isInStroke` returns false): it
+  tests every polygon in every overlay on each mouse move.
+- Order where both show: below 5° the skycell, then the overlap or older JWST
+  item; from 5° to 15° (both maps) the overlap or JWST item first.
+- Test (4°, LMC): 12 of 12 points inside cells selected the highlighted cell; the
+  9 other points were outside all cells. Hover moves: 0 frames over 33 ms.
+- `window.__skyPick(ra, dec)` gives the kind of item that a click there selects.
 
 ## Why this is not a claude.ai artifact
 

@@ -762,6 +762,7 @@ export default function App() {
           renders={renders}
           dynUrl={dynUrl}
           selectedObject={sel?.kind === 'object' ? sel.item : null}
+          selectedCell={sel?.kind === 'skycell' ? sel.item : null}
           cells={cells}
           fields={fields}
           viewRef={viewRef}
@@ -2193,7 +2194,7 @@ function LayerControls(p: {
   fov: number
 }) {
   const t = (k: keyof Layers) => p.setLayers({ ...p.layers, [k]: !p.layers[k] })
-  const rows: [keyof Layers, string, string][] = [
+  const rows: [keyof Layers, string, string, string?][] = [
     ['romanMoc', 'Roman coverage map', COLORS.roman],
     ['jwstMoc', 'JWST coverage map', COLORS.jwst],
     ['overlapMoc', 'Overlap coverage map', COLORS.overlap],
@@ -2203,15 +2204,15 @@ function LayerControls(p: {
     ['overlapFoot', `Overlap regions (outlines below ${DENSE_FOV}°)`, COLORS.overlap],
     ['schedule', 'JWST schedule markers', COLORS.now],
     ['constellations', 'Constellation lines and names', 'rgb(175, 195, 240)'],
-    ['renderable', `Roman skycells you can render (outlines below ${CELL_LINE_FOV}°)`, COLORS.render],
+    ['renderable', `Roman skycells you can render (outlines below ${CELL_LINE_FOV}°)`, COLORS.render, 'A click inside a cell selects it. Alt-click (Option-click on a Mac) selects the visit outline under the pointer.'],
     ['objects', 'Catalogued objects below 3° (OpenNGC, bright stars)', COLORS.object],
   ]
   return (
     <section className="block">
       <h2>Layers</h2>
       <div className="toggles">
-        {rows.map(([k, label, c]) => (
-          <label key={k} className="toggle" htmlFor={`layer-${k}`}>
+        {rows.map(([k, label, c, hint]) => (
+          <label key={k} className="toggle" htmlFor={`layer-${k}`} title={hint}>
             <input id={`layer-${k}`} type="checkbox" checked={p.layers[k]} onChange={() => t(k)} />
             <span className="swatch" style={{ background: c }} />
             {label}
