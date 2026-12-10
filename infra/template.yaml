@@ -669,7 +669,7 @@ Resources:
     Properties:
       Description: Worker access key rotation due in 7 days (every 90 days)
       ScheduleExpression: rate(90 days)
-      StartDate: "2027-03-02T14:00:00Z"            # one week before the first rotation, 2027-03-09
+      StartDate: "2027-03-02T14:00:00.000Z"        # one week before the first rotation; format with milliseconds
       FlexibleTimeWindow: {Mode: "OFF"}
       Target:
         Arn: !Ref AlarmTopic
