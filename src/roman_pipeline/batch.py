@@ -97,6 +97,12 @@ class WorkQueue:
         self._tls = threading.local()
         self.live: dict[tuple, Progress] = {}       # (work, idx) or (work, None) -> progress of running parts
         self._wake = threading.Event()
+        # seq of a work item (long poll with since=): its own counter, plus the seq of its live
+        # Progress objects (added to the counter when one ends, so seq never goes back), plus a
+        # counter that grows when any work item starts or ends (queue positions change).
+        self._seq: dict[str, int] = {}
+        self._seq_all = 0
+        self._seq_lock = threading.Lock()
         man = self.man()
         man.db.executescript(SCHEMA)
         # Restart: running parts go back to the queue (stored renders make repeats fast).
@@ -197,7 +203,26 @@ class WorkQueue:
             man.db.execute("UPDATE work SET status='cancelled', finished=? WHERE id=? AND status IN ('queued','running')",
                            [time.time(), wid])
             man.db.execute("UPDATE work_tiles SET status='cancelled' WHERE work=? AND status='queued'", [wid])
+        self._bump()
         return self.view(wid)
+
+    def _bump(self, wid: str | None = None, n: int = 1) -> None:
+        with self._seq_lock:
+            if wid is None:
+                self._seq_all += n
+            else:
+                self._seq[wid] = self._seq.get(wid, 0) + n
+
+    def _retire(self, key: tuple) -> None:
+        """Remove a live Progress; its seq stays counted in the work item's seq."""
+        p = self.live.pop(key, None)
+        if p is not None:
+            self._bump(key[0], p.seq + 1)
+
+    def seq(self, wid: str) -> int:
+        with self._seq_lock:
+            base = self._seq.get(wid, 0) + self._seq_all
+        return base + sum(p.seq for (w, _), p in list(self.live.items()) if w == wid)
 
     def _status(self, wid: str) -> str:
         r = self.man().db.execute("SELECT status FROM work WHERE id=?", [wid]).fetchone()
@@ -209,7 +234,8 @@ class WorkQueue:
         if not w:
             raise KeyError(wid)
         v = {"id": wid, "kind": w["kind"], "label": w["label"], "status": w["status"],
-             "created": w["created"], "elapsed_s": round((w["finished"] or time.time()) - (w["started"] or w["created"]), 1)}
+             "created": w["created"], "elapsed_s": round((w["finished"] or time.time()) - (w["started"] or w["created"]), 1),
+             "seq": self.seq(wid)}
         if w["error"]:
             v["error"] = w["error"]
         if w["status"] == "queued":                # 1 = the next batch or export to start
@@ -286,10 +312,15 @@ class WorkQueue:
         q = "SELECT id FROM work" + (" WHERE kind=?" if kind else "") + " ORDER BY created DESC LIMIT ?"
         return [self.view(r[0], jobs=False) for r in self.man().db.execute(q, ([kind] if kind else []) + [limit])]
 
-    def wait(self, wid: str, timeout: float) -> dict:
-        end = time.time() + timeout
+    def wait(self, wid: str, timeout: float, since: int | None = None) -> dict:
+        """Until the work ends or the timeout; with since: also when its seq grows, but not
+        before 1 s (as GET /jobs/{id})."""
+        t0 = time.time()
+        end = t0 + timeout
         while time.time() < end and self._status(wid) in ("queued", "running"):
-            time.sleep(0.5)
+            if since is not None and self.seq(wid) > since and time.time() - t0 >= min(1.0, timeout):
+                break
+            time.sleep(0.2 if since is not None else 0.5)
         return self.view(wid)
 
     # --- the worker ----------------------------------------------------------------------
@@ -304,6 +335,7 @@ class WorkQueue:
                     continue
                 self.man().db.execute("UPDATE work SET status='running', started=COALESCE(started, ?) WHERE id=?",
                                       [time.time(), r[0]])
+                self._bump()                       # queue positions of the waiting items change
                 try:
                     res = self._run_batch(r[0]) if r[1] == "batch" else self._run_export(r[0])
                     if self._status(r[0]) == "running":
@@ -315,7 +347,8 @@ class WorkQueue:
                     self.man().db.execute("UPDATE work SET status='error', finished=?, error=? WHERE id=?",
                                           [time.time(), f"{e}\n{traceback.format_exc()[-1500:]}", r[0]])
                 finally:
-                    self.live.pop((r[0], None), None)
+                    self._retire((r[0], None))
+                    self._bump()
             except Exception:  # noqa: BLE001 - the loop must not die
                 log.exception("work queue loop")
                 time.sleep(5)
@@ -345,6 +378,7 @@ class WorkQueue:
             prog = Progress(job=f"{wid}-{idx}")
             self.live[(wid, idx)] = prog
             man.db.execute("UPDATE work_tiles SET status='running' WHERE work=? AND idx=?", [wid, idx])
+            self._bump(wid)
             t0 = time.time()
             try:
                 res = render_box(self.cfg, man, req, prog)
@@ -364,7 +398,7 @@ class WorkQueue:
                                "WHERE work=? AND idx=?", [str(e)[:1000], round(time.time() - t0, 1), time.time(),
                                                           wid, idx])
             finally:
-                self.live.pop((wid, idx), None)
+                self._retire((wid, idx))
 
         todo = [r[0] for r in self.man().db.execute(
             "SELECT idx FROM work_tiles WHERE work=? AND status='queued' ORDER BY idx", [wid])]

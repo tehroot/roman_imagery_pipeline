@@ -165,3 +165,27 @@ def test_downloads_route_lists_active_transfers():
     finally:
         transfers.end("t.asdf")
     assert server.downloads()["downloads"] == []
+
+
+def test_work_seq_is_monotonic_and_long_poll(tmp_path):
+    """Batch and export views: seq grows with the live progress, does not go back when a part
+    ends, and wait(since=) answers on a change after at least 1 s."""
+    from roman_pipeline.batch import WorkQueue
+    from roman_pipeline.config import Config
+
+    q = WorkQueue(Config(root=tmp_path))
+    q.man().db.execute("INSERT INTO work (id, kind, label, status, created, started, spec_json) "
+                       "VALUES ('w1', 'export', 't', 'running', ?, ?, '{}')", [time.time(), time.time()])
+    s0 = q.view("w1")["seq"]
+    p = Progress(job="w1")
+    q.live[("w1", None)] = p
+    p.set_files("blocks", 1, 10)
+    s1 = q.view("w1")["seq"]
+    assert s1 > s0 and q.view("w1")["progress"]["files_done"] == 1
+    q._retire(("w1", None))                                     # the part ends
+    assert q.view("w1")["seq"] > s1
+    s2 = q.view("w1")["seq"]
+    threading.Timer(0.3, q._bump, args=("w1",)).start()
+    t = time.time()
+    v = q.wait("w1", 10, since=s2)
+    assert v["seq"] > s2 and 0.9 <= time.time() - t < 3

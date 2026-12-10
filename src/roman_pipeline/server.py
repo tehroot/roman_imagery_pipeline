@@ -581,10 +581,10 @@ def _queue():
 threading.Thread(target=_queue, name="work-queue-start", daemon=True).start()
 
 
-def _work_view(wid: str, kind: str, wait: float) -> dict:
+def _work_view(wid: str, kind: str, wait: float, since: int | None = None) -> dict:
     q = _queue()
     try:
-        v = q.wait(wid, wait) if wait else q.view(wid)
+        v = q.wait(wid, wait, since) if wait else q.view(wid)
     except KeyError as e:
         raise HTTPException(404, f"unknown {kind} {wid}") from e
     if v["kind"] != kind:
@@ -603,8 +603,8 @@ def batch_post(body: dict):
 
 
 @app.get("/batch/{wid}")
-def batch_get(wid: str, wait: float = Query(0, ge=0, le=300)):
-    return _work_view(wid, "batch", wait)
+def batch_get(wid: str, wait: float = Query(0, ge=0, le=300), since: int | None = Query(None, ge=0)):
+    return _work_view(wid, "batch", wait, since)
 
 
 @app.delete("/batch/{wid}")
@@ -629,8 +629,8 @@ def export_post(body: dict):
 
 
 @app.get("/export/{wid}")
-def export_get(wid: str, wait: float = Query(0, ge=0, le=300)):
-    return _work_view(wid, "export", wait)
+def export_get(wid: str, wait: float = Query(0, ge=0, le=300), since: int | None = Query(None, ge=0)):
+    return _work_view(wid, "export", wait, since)
 
 
 @app.delete("/export/{wid}")
