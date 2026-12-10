@@ -314,6 +314,7 @@ export default function App() {
           elapsedS: end.elapsed_s,
           result: end.result,
           downloaded,
+          snapped: end.snapped === true,
           pngUrl: end.png_url ?? (end.result?.png ? `/files/${end.result.png}` : undefined),
           key: end.result?.key,
           error: end.status === 'error' ? (end.error ?? end.message ?? end.detail ?? 'render failed') : end.status === 'empty' ? (end.result?.reason ?? 'no Roman data in this box') : undefined,
@@ -1550,7 +1551,11 @@ const RenderPanel = memo(function RenderPanel(p: {
       {singles.length > 0 && (
         <ul className="list">
           {singles.map((r) => {
-            const [W, H] = skybox.sidePx(r.req)
+            const bx = skybox.renderedBox(r)
+            const [W, H] = bx.px
+            const asked = r.snapped
+              ? ` · asked ${r.req.w.toFixed(1)}′ × ${r.req.h.toFixed(1)}′${Math.abs(r.req.scale - bx.scale) > 0.0005 ? ` at ${r.req.scale.toFixed(3)}″/px` : ''}`
+              : ''
             const ended = skybox.isEnded(r.status)
             const secs = ended ? r.elapsedS : Math.round((now - r.started) / 1000)
             return (
@@ -1560,14 +1565,14 @@ const RenderPanel = memo(function RenderPanel(p: {
                 )}
                 <div className="render-body">
                   <span className="row-title">
-                    {skybox.TELESCOPE_TEXT[skybox.telescopeOf(r.req)]} · {r.skycell ?? `${r.req.w.toFixed(1)}′ × ${r.req.h.toFixed(1)}′`} · {r.req.profile}{' '}
+                    {skybox.TELESCOPE_TEXT[skybox.telescopeOf(r.req)]} · {r.skycell ?? `${bx.w.toFixed(1)}′ × ${bx.h.toFixed(1)}′`} · {r.req.profile}{' '}
                     <span className={`count ${r.status === 'error' || r.status === 'empty' ? 'bad' : ''}`}>
                       {/* an ended job: the status is the truth (the API can leave stage at e.g. "select" for an empty box) */}
                       {ended ? (skybox.STAGE_TEXT[r.status] ?? r.status) : (skybox.STAGE_TEXT[r.stage] ?? r.stage)}
                     </span>
                   </span>
-                  <span className="row-meta">
-                    {W} × {H} px at {r.req.scale.toFixed(3)}″/px · {skybox.usedFilters(r).join(' / ') || 'automatic filters'}
+                  <span className="row-meta" title={asked ? 'The server renders on a fixed grid, a little larger than the box asked for, so that nearby renders reuse one image.' : undefined}>
+                    {W} × {H} px at {bx.scale.toFixed(3)}″/px{asked} · {skybox.usedFilters(r).join(' / ') || 'automatic filters'}
                     {typeof secs === 'number' ? ` · ${secs.toFixed(ended ? 1 : 0)} s` : ''}
                     {r.result?.cached ? ' · from cache' : ''}
                     {r.result?.programs?.length ? ` · programs ${r.result.programs.join(', ')}` : ''}
@@ -1579,7 +1584,7 @@ const RenderPanel = memo(function RenderPanel(p: {
                         Compare with JWST
                       </button>
                     )}
-                    <button className="link-btn" onClick={() => p.goto(r.req.ra, r.req.dec, (Math.max(r.req.w, r.req.h) / 60) * 1.3)}>
+                    <button className="link-btn" onClick={() => p.goto(bx.ra, bx.dec, (Math.max(bx.w, bx.h) / 60) * 1.3)}>
                       Go to
                     </button>
                     {r.pngUrl && (
@@ -1971,7 +1976,9 @@ function CompareView({ pair, close }: { pair: [RenderJob, RenderJob]; close: () 
   const [a, b] = pair
   const label = (r: RenderJob) => `${skybox.TELESCOPE_TEXT[skybox.telescopeOf(r.req)]} ${skybox.usedFilters(r).join(' / ')}`
   const src = (r: RenderJob) => skybox.fileUrl(r.pngUrl!)
-  const [W, H] = skybox.sidePx(a.req)
+  // the rendered grid (the API can snap the asked box to a larger one; both renders of a pair get the same grid)
+  const bx = skybox.renderedBox(a)
+  const [W, H] = bx.px
   return (
     <div className="compare" role="dialog" aria-label="Compare Roman and JWST">
       <div className="compare-head">
@@ -2044,7 +2051,7 @@ function CompareView({ pair, close }: { pair: [RenderJob, RenderJob]; close: () 
         </div>
       )}
       <p className="fine">
-        Same box and pixel grid: {W.toLocaleString()} × {H.toLocaleString()} px at {a.req.scale.toFixed(3)}″/px, {fmtRaDec(a.req.ra, a.req.dec)}. JWST programs{' '}
+        Same box and pixel grid: {W.toLocaleString()} × {H.toLocaleString()} px at {bx.scale.toFixed(3)}″/px, {fmtRaDec(bx.ra, bx.dec)}. JWST programs{' '}
         {b.result?.programs?.join(', ') || 'not listed'}. The JWST depth changes between programs, so shallow areas show noise in that filter's colour;
         NIRCam wisps and claws show at the core stretch. Both are display stretches, not photometric colours.
       </p>

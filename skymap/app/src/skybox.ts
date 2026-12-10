@@ -5,6 +5,11 @@
 // Endpoints used: GET /health, GET /profiles, GET /skybox (starts a job), GET /jobs/{id}?wait=<s> (long poll),
 // GET /files/<key>.png. Limits from the API: each side 16..8192 px (HTTP 400 otherwise); a box that needs
 // more than 60 new coadds or 25 GB from MAST ends with status "error".
+//
+// Grid snapping (API default since 2026-12-09): GET /skybox renders a box on a fixed grid that holds the asked box
+// (scale 0.055 x 2^(k/2) "/px, edges in 256 px steps), so nearby requests reuse one stored render. The rendered
+// box is in the job result (`wcs`); the app places and labels a render by it (renderedBox), never by its request.
+// The grid depends only on ra, dec, w, h and scale, so a Roman and a JWST request of the same box stay aligned.
 
 /**
  * API root. Default: ./skybox-api/ on the app's own server, which the dev and preview servers proxy to the render
@@ -67,7 +72,11 @@ export interface JobView {
   png_url?: string
   error?: string
   message?: string
+  /** The box as rendered. */
   request?: Record<string, unknown>
+  /** The box as asked, only when the API snapped it to its grid (then `snapped` is true). */
+  requested?: Record<string, unknown>
+  snapped?: boolean
   result?: {
     key: string
     png: string
@@ -214,7 +223,10 @@ export interface RenderJob {
   job?: string
   /** Render key (result.key; jobs[].key of a batch): the input of POST /composite. */
   key?: string
+  /** The request as the app sent it. The API can render a larger box on its grid: see renderedBox. */
   req: SkyboxRequest
+  /** The API rendered a box on its grid, not exactly `req`. */
+  snapped?: boolean
   started: number
   status: string
   stage: JobStage
@@ -234,6 +246,24 @@ export interface RenderJob {
   pair?: string
   /** The job went through a MAST download stage: the skycell list changes after it. */
   downloaded?: boolean
+}
+
+/** A render's box: centre (deg), size (arcmin), scale ("/px) and size in pixels. */
+export interface BoxInfo {
+  ra: number
+  dec: number
+  w: number
+  h: number
+  scale: number
+  px: [number, number]
+}
+
+/** The box as rendered (from the result WCS) when the job has one, else as requested. */
+export function renderedBox(r: Pick<RenderJob, 'req' | 'result'>): BoxInfo {
+  const w = r.result?.wcs
+  if (!w) return { ra: r.req.ra, dec: r.req.dec, w: r.req.w, h: r.req.h, scale: r.req.scale, px: sidePx(r.req) }
+  const scale = Math.abs(w.cdelt[1]) * 3600
+  return { ra: w.crval[0], dec: w.crval[1], w: (w.naxis[0] * scale) / 60, h: (w.naxis[1] * scale) / 60, scale, px: [w.naxis[0], w.naxis[1]] }
 }
 
 /** Job states that do not change again. "planned": not yet sent (a batch tile); "cancelled": never sent. */
