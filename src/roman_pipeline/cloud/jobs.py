@@ -264,10 +264,12 @@ def new_job(kind: str, spec: dict, owner: str, owner_name: str, label: str = "",
             "limits": json.dumps(worker_limits(tier or MEMBER, kind))}
 
 
-def view(item: dict, url_for=None) -> dict:
-    """The public JSON form of a job item. url_for(s3_key) -> URL (presigned for members/)."""
-    v = {k: item.get(k) for k in ("id", "kind", "status", "label", "owner_name", "created", "started",
-                                  "finished", "stage", "detail", "worker", "error", "attempts")}
+def view(item: dict, url_for=None, admin: bool = False) -> dict:
+    """The public JSON form of a job item. url_for(s3_key) -> URL (presigned for members/).
+    "worker" (a worker name, possibly a host name) only for admins."""
+    keys = ("id", "kind", "status", "label", "owner_name", "created", "started", "finished", "stage", "detail",
+            "error", "attempts") + (("worker",) if admin else ())
+    v = {k: item.get(k) for k in keys}
     v = {k: (float(x) if hasattr(x, "as_tuple") else x) for k, x in v.items() if x is not None}  # Decimal
     v["spec"] = json.loads(item.get("spec") or "{}")
     if item.get("cancel") and item.get("status") in ("queued", "running"):

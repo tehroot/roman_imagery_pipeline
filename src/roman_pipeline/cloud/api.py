@@ -135,17 +135,17 @@ def _route(event: dict) -> dict:
         if res == "active":
             return _resp(429, {"error": f"limit of {tier['active_jobs']} queued or running jobs reached; "
                                         "wait for one to finish or cancel one"})
-        return _resp(202, jobs.view(item))
+        return _resp(202, jobs.view(item, admin=who["admin"]))
     if len(parts) == 2 and method == "GET":
         q = event.get("queryStringParameters") or {}
         owner = q.get("owner") if who["admin"] and q.get("owner") else who["sub"]
-        return _resp(200, {"jobs": [jobs.view(i) for i in c.list_jobs(owner, int(q.get("limit", 50)))]})
+        return _resp(200, {"jobs": [jobs.view(i, admin=who["admin"]) for i in c.list_jobs(owner, int(q.get("limit", 50)))]})
     item = c.get_job(parts[2]) if len(parts) >= 3 and parts[2].startswith("j") else None
     if item is None or (item["owner"] != who["sub"] and not who["admin"]):
         return _resp(404, {"error": "no such job"})
     if len(parts) == 3 and method == "GET":
-        return _resp(200, jobs.view(item, _url_for(c)))
+        return _resp(200, jobs.view(item, _url_for(c), admin=who["admin"]))
     if len(parts) == 4 and parts[3] == "cancel" and method == "POST":
         c.request_cancel(item["id"], time.time(), owner=item["owner"], counted=bool(item.get("counted")))
-        return _resp(200, jobs.view(c.get_job(item["id"]), _url_for(c)))
+        return _resp(200, jobs.view(c.get_job(item["id"]), _url_for(c), admin=who["admin"]))
     return _resp(405, {"error": "method not allowed"})

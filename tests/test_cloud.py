@@ -204,7 +204,8 @@ def test_worker_skybox_to_s3_and_catalog(aws, tmp_path, monkeypatch):
     assert w.poll_once() is None                                    # nothing left to claim
     assert calls[0][1] == 5.0 and calls[0][0].filters == ("F213", "F158", "F062")
     v = call("GET", f"/api/jobs/{jid}", MEMBER)[1]
-    assert v["status"] == "done" and v["worker"] == "w1" and v["attempts"] == 1
+    assert v["status"] == "done" and v["attempts"] == 1 and "worker" not in v    # members: no worker name
+    assert raw(aws, jid)["worker"] == "w1"
     names = {f["name"]: f for f in v["result"]["files"]}
     key = v["result"]["key"]
     assert set(names) == {f"{key}.png", f"{key}.json"} and names[f"{key}.png"]["url"] == f"/data/skybox/{key}.png"
@@ -607,3 +608,12 @@ def test_me_shows_groups_tier_and_limits(aws):
     assert code == 200 and not v["member"] and v["tier"] is None and v["limits"] is None
     assert call("GET", "/api/me")[0] == 401
     assert call("POST", "/api/me", MEMBER)[0] == 404
+
+
+def test_worker_name_only_for_admins(aws):
+    jid = submit()
+    aws.table.update_item(Key={"id": jid}, UpdateExpression="SET worker = :w", ExpressionAttributeValues={":w": "host-x"})
+    assert "worker" not in call("GET", f"/api/jobs/{jid}", MEMBER)[1]
+    assert all("worker" not in j for j in call("GET", "/api/jobs", MEMBER)[1]["jobs"])
+    admin = {"sub": "u-1", "email": "a@example.org", "cognito:groups": "[admins]"}
+    assert call("GET", f"/api/jobs/{jid}", admin)[1]["worker"] == "host-x"
