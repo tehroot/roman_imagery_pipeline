@@ -627,6 +627,51 @@ Resources:
           Type: Schedule
           Properties: {Schedule: rate(5 minutes)}
 
+  UsageReportFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasBudgetEmail
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Daily usage e-mail (owner, 2026-12-11) to watch public-render growth, home uploads, S3 size and cost.
+        must: Read only, except one SNS publish to the alarm topic.
+      guard:
+        SuppressedRules:
+          - LAMBDA_INSIDE_VPC  # calls only AWS APIs
+    Properties:
+      Description: Daily usage report (roman_pipeline.cloud.usage)
+      CodeUri: ../build/lambda-api.zip
+      Handler: roman_pipeline.cloud.usage.handler
+      Timeout: 120
+      MemorySize: 256
+      Environment:
+        Variables:
+          ROMAN_JOBS_TABLE: !Ref JobsTable
+          ROMAN_BUCKET: !Ref DataBucket
+          TOPIC_ARN: !Ref AlarmTopic
+          PUBLIC_JOBS_PER_DAY: !Ref PublicJobsPerDay
+          DISTRIBUTION_ID: !If [UseCloudFront, !Ref Distribution, ""]
+          WEB_ACL_NAME: !If [HasWebAcl, !Select [2, !Split ["/", !Ref CloudFrontWebAclArn]], ""]
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !GetAtt JobsTable.Arn
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt DataBucket.Arn
+              Condition: {StringLike: {"s3:prefix": ["data/skybox/*", "data/hips/*"]}}
+            - Effect: Allow                      # no resource-level permissions for these reads
+              Action: [cloudwatch:GetMetricStatistics, ce:GetCostAndUsage]
+              Resource: "*"
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlarmTopic
+      Events:
+        Daily:
+          Type: Schedule
+          Properties: {Schedule: "cron(0 13 * * ? *)"}   # 13:00 UTC = 08:00 EST, for the previous UTC day
+
   MonitorPolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:

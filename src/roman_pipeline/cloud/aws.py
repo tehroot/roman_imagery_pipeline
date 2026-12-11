@@ -320,6 +320,15 @@ class Cloud:
                                ExpressionAttributeNames={"#n": name},
                                ExpressionAttributeValues={":i": _dec({**info, "seen": now})})
 
+    def count_upload(self, now: float, nbytes: int, public: bool) -> None:
+        """Daily upload totals (item u#<UTC day>) for the usage report (cloud/usage.py)."""
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        expr, vals = "ADD all_bytes :b, all_files :one", {":b": int(nbytes), ":one": 1, ":ttl": int(now + 40 * 86400)}
+        if public:
+            expr += ", public_bytes :b, public_files :one"
+        self.table.update_item(Key={"id": f"u#{day}"}, UpdateExpression=expr + " SET #ttl = :ttl",
+                               ExpressionAttributeNames={"#ttl": "ttl"}, ExpressionAttributeValues=vals)
+
     def workers(self) -> dict:
         it = self.table.get_item(Key={"id": "workers"}).get("Item") or {}
         return _undec(it.get("w", {}))

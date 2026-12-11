@@ -776,3 +776,41 @@ def test_publish_hips_uploads_only_new_or_changed(aws, tmp_path):
     (d / "Npix1.webp").write_bytes(b"w1-new")
     os.utime(d / "Npix1.webp", (2e9, 2e9))
     assert pub.publish_hips(aws, cfg)["hips_uploaded"] == 1
+
+
+def test_usage_report_and_upload_counter(aws):
+    from roman_pipeline.cloud import usage
+
+    now = time.time()
+    y = time.strftime("%Y-%m-%d", time.gmtime(now - 86400))
+    aws.count_upload(now - 86400, 1_000_000, True)
+    aws.count_upload(now - 86400, 500_000, False)
+    aws.table.put_item(Item={"id": f"q#public#{y}", "n": 7})
+    aws.worker_heartbeat("c240", {"job": None, "data_free_gb": 4321.5}, now - 120)
+    aws.s3.put_object(Bucket=aws.bucket, Key="data/skybox/a.png", Body=b"x" * 2000)
+    aws.s3.put_object(Bucket=aws.bucket, Key="data/hips/index.json", Body=b"{}")
+
+    class CW:
+        def get_metric_statistics(self, **k):
+            return {"Datapoints": [{"Sum": 1234.0}]}
+
+    class CE:
+        def get_cost_and_usage(self, **k):
+            raise RuntimeError("no access")              # a failing source shows n/a
+
+    r = usage.report(aws.table, aws.s3, aws.bucket, CW(), CE(),
+                     {"PUBLIC_JOBS_PER_DAY": "1000", "DISTRIBUTION_ID": "D1", "WEB_ACL_NAME": "acl"}, now)
+    assert r["day"] == y and r["public_renders"] == 7 and r["public_cap"] == 1000
+    assert r["uploads_all_bytes"] == 1_500_000 and r["uploads_public_files"] == 1
+    assert r["s3_skybox_bytes"] == 2000 and r["s3_hips_files"] == 1 and r["data_free_gb"] == 4321.5
+    assert r["cloudfront_requests"] == 1234.0 and r["cost_month_usd"] is None
+    t = usage.text(r)
+    assert "Public renders:          7 of 1,000" in t and "4,322 GB" in t and "n/a" in t
+
+
+def test_monitor_sees_waiting_jobs_of_every_class(aws):
+    from roman_pipeline.cloud import monitor
+
+    now = time.time()
+    aws.table.put_item(Item={"id": "jp", "dispatch": "p", "lease_until": int(now - 10)})
+    assert monitor.check(aws.table, now)["waiting"] is True

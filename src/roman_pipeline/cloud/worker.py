@@ -112,7 +112,14 @@ class Worker:
     def _beat(self) -> None:
         while not self.stop.is_set():
             try:
-                self.cloud.worker_heartbeat(self.name, {"job": self.current, "host": socket.gethostname()}, time.time())
+                info = {"job": self.current, "host": socket.gethostname()}
+                try:      # free space on the data disk, for the daily usage report (cloud/usage.py)
+                    import shutil
+
+                    info["data_free_gb"] = round(shutil.disk_usage(self.cfg.root).free / 1e9, 1)
+                except OSError:
+                    pass
+                self.cloud.worker_heartbeat(self.name, info, time.time())
             except Exception:
                 log.warning("worker heartbeat failed", exc_info=True)
             self.stop.wait(HEARTBEAT_S)
@@ -238,6 +245,10 @@ class Worker:
             raise JobLimit(f"output larger than the upload limit of {self.max_upload / 1e9:.0f} GB for this job")
         self.cloud.upload(p, key, content_type(p), tagging="class=public" if getattr(self, "public", False) else None)
         self.uploaded += size
+        try:
+            self.cloud.count_upload(time.time(), size, bool(getattr(self, "public", False)))
+        except Exception:  # noqa: BLE001 - statistics only
+            log.warning("upload counter failed", exc_info=True)
 
     # --- results ----------------------------------------------------------------------
     def upload_render(self, info: dict) -> tuple[list[dict], dict]:

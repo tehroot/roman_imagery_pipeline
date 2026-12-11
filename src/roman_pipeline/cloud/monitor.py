@@ -26,9 +26,13 @@ def check(table, now: float) -> dict:
     workers = (table.get_item(Key={"id": "workers"}).get("Item") or {}).get("w") or {}
     seen = [float(w.get("seen", 0)) for w in workers.values() if isinstance(w, dict)]
     age = now - max(seen) if seen else None
-    r = table.query(IndexName=DISPATCH_INDEX, Limit=1,
-                    KeyConditionExpression=Key("dispatch").eq("1") & Key("lease_until").lt(Decimal(repr(now))))
-    waiting = bool(r.get("Items"))
+    waiting = False
+    for klass in ("t", "1", "p"):      # trusted/admins, members, public (cloud/jobs.py DISPATCH_ORDER)
+        r = table.query(IndexName=DISPATCH_INDEX, Limit=1,
+                        KeyConditionExpression=Key("dispatch").eq(klass) & Key("lease_until").lt(Decimal(repr(now))))
+        if r.get("Items"):
+            waiting = True
+            break
     silent = waiting and (age is None or age > SILENT_S)
     return {"waiting": waiting, "last_seen_age_s": None if age is None else round(age), "silent": silent}
 
