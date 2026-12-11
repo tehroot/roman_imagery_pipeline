@@ -5,6 +5,7 @@ import * as skybox from './skybox'
 import * as batchLib from './batch'
 import * as zipdl from './zipdl'
 import * as auth from './auth'
+import * as gallery from './gallery'
 import { Tour, type TourStep } from './Tour'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
@@ -164,13 +165,13 @@ const TABS: [Tab, string][] = [
 const TOUR_KEY = 'skymap.tour.offered'
 
 /** The overlay layers (outlines, coverage maps, markers): everything but the imagery and the JWST display modifiers. */
-const OVERLAY_KEYS: (keyof Layers)[] = ['romanMoc', 'jwstMoc', 'overlapMoc', 'romanFoot', 'jwstFoot', 'overlapFoot', 'schedule', 'constellations', 'renderable', 'objects', 'depth']
+const OVERLAY_KEYS: (keyof Layers)[] = ['romanMoc', 'jwstMoc', 'overlapMoc', 'romanFoot', 'jwstFoot', 'overlapFoot', 'schedule', 'constellations', 'renderable', 'objects', 'depth', 'shared']
 const none = Object.fromEntries(OVERLAY_KEYS.map((k) => [k, false])) as Partial<Layers>
 /** Quick views of the Layers tab: a set of overlay layers for one use. The imagery layer is not changed. */
 const QUICK_VIEWS: { id: string; label: string; hint: string; set: Partial<Layers> }[] = [
-  { id: 'all', label: 'Everything', hint: 'All outlines, coverage maps and markers', set: { ...none, romanMoc: true, jwstMoc: true, overlapMoc: true, romanFoot: true, jwstFoot: true, overlapFoot: true, schedule: true, constellations: true, renderable: true, objects: true } },
+  { id: 'all', label: 'Everything', hint: 'All outlines, coverage maps and markers', set: { ...none, romanMoc: true, jwstMoc: true, overlapMoc: true, romanFoot: true, jwstFoot: true, overlapFoot: true, schedule: true, constellations: true, renderable: true, objects: true, shared: true } },
   { id: 'imagery', label: 'Imagery only', hint: 'No outlines, maps or markers: only the sky and the Roman imagery', set: { ...none } },
-  { id: 'roman', label: 'Roman', hint: 'Roman coverage, visits and the skycells with data', set: { ...none, romanMoc: true, romanFoot: true, renderable: true, constellations: true, objects: true } },
+  { id: 'roman', label: 'Roman', hint: 'Roman coverage, visits and the skycells with data', set: { ...none, romanMoc: true, romanFoot: true, renderable: true, constellations: true, objects: true, shared: true } },
   { id: 'jwst', label: 'JWST', hint: 'JWST coverage, programs and the schedule', set: { ...none, jwstMoc: true, jwstFoot: true, schedule: true, constellations: true, objects: true } },
   { id: 'overlap', label: 'Overlap', hint: 'Where both have looked, with both outlines', set: { ...none, overlapMoc: true, overlapFoot: true, romanFoot: true, jwstFoot: true, constellations: true, objects: true } },
   { id: 'depth', label: 'Revisit depth', hint: 'How often each place was observed', set: { ...none, depth: true, romanMoc: true, jwstMoc: true, constellations: true } },
@@ -244,6 +245,7 @@ export default function App() {
     renderable: true,
     objects: true,
     depth: false,
+    shared: true,
   })
   // "Hide layers": the layers before (to restore them); while set, the map also hides the grid, the legend and the
   // render boxes. A change of a layer in the Layers tab ends it.
@@ -341,6 +343,58 @@ export default function App() {
   }, [])
   const viewRef = useRef<(() => ViewState) | null>(null)
   const [renders, setRenders] = useState<RenderJob[]>([])
+  // Shared renders: the site catalogue of all finished renders (all visitors see it), read at the start and every
+  // 5 min. A shown one becomes a render row for the map only (not in this browser's render list).
+  const [sharedAll, setSharedAll] = useState<gallery.SharedRender[]>([])
+  const [sharedOn, setSharedOn] = useState<Record<string, RenderJob>>({})
+  const [sharedBusy, setSharedBusy] = useState<string | null>(null)
+  const [sharedErr, setSharedErr] = useState<{ key: string; msg: string } | null>(null)
+  useEffect(() => {
+    const ac = new AbortController()
+    const load = () => gallery.loadShared(ac.signal).then(setSharedAll, () => {})
+    load()
+    const t = setInterval(load, 300_000)
+    return () => {
+      clearInterval(t)
+      ac.abort()
+    }
+  }, [])
+  const toggleShared = useCallback(
+    (s: gallery.SharedRender) => {
+      setSharedErr(null)
+      if (sharedOn[s.key]) {
+        setSharedOn((o) => {
+          const n = { ...o }
+          delete n[s.key]
+          return n
+        })
+        return
+      }
+      setSharedBusy(s.key)
+      gallery.sharedAsRender(s).then(
+        (r) => {
+          setSharedOn((o) => ({ ...o, [s.key]: r }))
+          setSharedBusy(null)
+        },
+        (e) => {
+          setSharedErr({ key: s.key, msg: e instanceof Error ? e.message : String(e) })
+          setSharedBusy(null)
+        },
+      )
+    },
+    [sharedOn],
+  )
+  // newest first; without the expired ones (the catalogue can be 60 s old)
+  const shared = useMemo(() => sharedAll.filter((s) => gallery.notExpired(s, now)).sort((a, b) => b.created - a.created), [sharedAll, now])
+  // the map's render rows: this browser's renders, then the shown shared renders that are not one of them
+  const mapRenders = useMemo(() => {
+    const own = new Set(renders.map((r) => r.key).filter(Boolean))
+    const extra = Object.values(sharedOn).filter((r) => !own.has(r.key))
+    return extra.length ? [...renders, ...extra] : renders
+  }, [renders, sharedOn])
+  const sharedCtl = useMemo<SharedCtl>(() => ({ on: sharedOn, busy: sharedBusy, err: sharedErr, toggle: toggleShared }), [sharedOn, sharedBusy, sharedErr, toggleShared])
+  // the Renders tab: this browser's renders (where it can render or a member is signed in) and the shared renders
+  const rendersTab = renderMode != null || !!member || shared.length > 0
   const [batches, setBatches] = useState<BatchInfo[]>([])
   const [renderProfile, setRenderProfile] = useState('core')
   const [renderFetch, setRenderFetch] = useState(true)
@@ -981,14 +1035,14 @@ export default function App() {
           </p>
         </header>
         <nav className="tabs" role="tablist" aria-label="Panel sections">
-          {TABS.filter(([k]) => !(renderMode == null && !member && k === 'renders')).map(([k, label]) => (
+          {TABS.filter(([k]) => rendersTab || k !== 'renders').map(([k, label]) => (
             <button key={k} role="tab" data-tab={k} aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
               {label}
               {k === 'renders' && busy > 0 && <span className="tab-count">{busy}</span>}
             </button>
           ))}
         </nav>
-        <div className="tab-body" hidden={tab !== 'find' && !(renderMode == null && !member && tab === 'renders')}>
+        <div className="tab-body" hidden={tab !== 'find' && !(!rendersTab && tab === 'renders')}>
           <ObjectSearch goto={goto} select={select} />
           <DatasetsPanel goto={goto} />
           <DataPanel fields={fields} index={cellIndex} filters={renderFilters} titles={programTitle} goto={goto} publicMode={publicMode} />
@@ -1013,13 +1067,13 @@ export default function App() {
             select={select}
           />
         </div>
-        <div className="tab-body" hidden={tab !== 'renders' || (renderMode == null && !member)}>
+        <div className="tab-body" hidden={tab !== 'renders' || !rendersTab}>
           {member && <CloudJobs member={member} show={showCloudJob} submitted={renders.filter((r) => r.cloud && r.job).length} />}
           {renderMode != null && (
           <RenderPanel
             api={api}
             cloud={renderMode !== 'local'}
-            note={renderMode === 'public' ? 'Public renders use the data on the pipeline server and run when it has free time; members have priority. The images stay available for 30 days.' : undefined}
+            note={renderMode === 'public' ? 'Public renders use the data on the pipeline server and run when it has free time; members have priority. The images stay available for 30 days, and all visitors see them in the shared renders.' : undefined}
             renders={renders}
             setRenders={setRenders}
             batches={batches}
@@ -1034,6 +1088,7 @@ export default function App() {
             goto={goto}
           />
           )}
+          <SharedList shared={shared} ctl={sharedCtl} goto={goto} select={select} />
         </div>
         <div className="tab-body" hidden={tab !== 'coverage'}>
           <Now data={data} now={now} goto={goto} select={select} />
@@ -1076,7 +1131,8 @@ export default function App() {
           imageryOpacity={imageryOpacity}
           imageryClean={imageryClean}
           clean={clean}
-          renders={renders}
+          renders={mapRenders}
+          shared={shared}
           dynUrl={dynUrl}
           selectedObject={sel?.kind === 'object' ? sel.item : null}
           selectedCell={sel?.kind === 'skycell' ? sel.item : null}
@@ -1091,30 +1147,33 @@ export default function App() {
           onSelect={select}
           onFov={setFov}
         />
-        {!clean && <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} />}
-        <nav className="sky-nav" aria-label="Move the view">
-          <button onClick={nav.jwst}>
-            <i style={{ background: COLORS.jwst }} />
-            JWST pointing
-          </button>
-          <button onClick={nav.roman}>
-            <i style={{ background: COLORS.roman }} />
-            Roman latest
-          </button>
-          {data.imagery.products.length > 0 && (
-            <button onClick={nav.imagery}>
-              <i style={{ background: COLORS.imagery }} />
-              Roman imagery
+        {/* the map buttons, and the legend below them (one column: the legend starts where the buttons end) */}
+        <div className="map-right">
+          <nav className="sky-nav" aria-label="Move the view">
+            <button onClick={nav.jwst}>
+              <i style={{ background: COLORS.jwst }} />
+              JWST pointing
             </button>
-          )}
-          <button onClick={nav.sky}>Whole sky</button>
-          <button onClick={toggleHide} aria-pressed={clean} title={clean ? 'Show the layers that were on before' : 'Hide all outlines, coverage maps, markers, the grid and the legend; the imagery stays'}>
-            {clean ? 'Show layers' : 'Hide layers'}
-          </button>
-          <button onClick={() => setSky(!sky)} aria-pressed={!sky}>
-            {sky ? 'Hide background sky' : 'Show background sky'}
-          </button>
-        </nav>
+            <button onClick={nav.roman}>
+              <i style={{ background: COLORS.roman }} />
+              Roman latest
+            </button>
+            {data.imagery.products.length > 0 && (
+              <button onClick={nav.imagery}>
+                <i style={{ background: COLORS.imagery }} />
+                Roman imagery
+              </button>
+            )}
+            <button onClick={nav.sky}>Whole sky</button>
+            <button onClick={toggleHide} aria-pressed={clean} title={clean ? 'Show the layers that were on before' : 'Hide all outlines, coverage maps, markers, the grid and the legend; the imagery stays'}>
+              {clean ? 'Show layers' : 'Hide layers'}
+            </button>
+            <button onClick={() => setSky(!sky)} aria-pressed={!sky}>
+              {sky ? 'Hide background sky' : 'Show background sky'}
+            </button>
+          </nav>
+          {!clean && <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} />}
+        </div>
         {renderMode != null && (
         <RenderBar
           api={api}
@@ -1167,7 +1226,7 @@ export default function App() {
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
         {touring && <Tour key={touring} steps={touring === 'render' ? renderTourSteps : tourSteps} onClose={() => setTouring(false)} openTab={tourTab} goto={tourGoto} />}
-        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} />}
+        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} sharedCtl={sharedCtl} />}
       </main>
     </div>
   )
@@ -2372,6 +2431,80 @@ function StoredList({ renders, setRenders, goto }: { renders: RenderJob[]; setRe
   )
 }
 
+/** Shared renders: how many rows the list shows before "Show more". */
+const SHARED_PAGE = 20
+const fmtWhen = (ms: number) => new Date(ms).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const sharedPx = (s: gallery.SharedRender) => `${Math.round((s.w * 60) / s.scale).toLocaleString()} × ${Math.round((s.h * 60) / s.scale).toLocaleString()} px at ${s.scale.toFixed(3)}″/px`
+/** A view that holds the whole render box with some sky around it (degrees). */
+const sharedFov = (s: gallery.SharedRender) => (Math.max(s.w, s.h) / 60) * 1.6
+
+/** Controls of the shared renders, for the list and the selection card. */
+interface SharedCtl {
+  on: Record<string, RenderJob>
+  busy: string | null
+  err: { key: string; msg: string } | null
+  toggle: (s: gallery.SharedRender) => void
+}
+
+function SharedImageButton({ s, ctl }: { s: gallery.SharedRender; ctl: SharedCtl }) {
+  const on = !!ctl.on[s.key]
+  return (
+    <button className="link-btn" onClick={() => ctl.toggle(s)} disabled={ctl.busy === s.key} aria-pressed={on}>
+      {ctl.busy === s.key ? 'Loading…' : on ? 'Hide image' : 'Show image'}
+    </button>
+  )
+}
+
+/** The site catalogue of all finished renders (members, public and admin), newest first. */
+const SharedList = memo(function SharedList({ shared, ctl, goto, select }: { shared: gallery.SharedRender[]; ctl: SharedCtl; goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void }) {
+  const [n, setN] = useState(SHARED_PAGE)
+  if (!shared.length) return null
+  return (
+    <section className="block">
+      <h2>Shared renders</h2>
+      <p className="fine">The finished renders of all visitors and members, newest first. Public renders stay for 30 days.</p>
+      <ul className="list">
+        {shared.slice(0, n).map((s) => (
+          <li key={s.key} className="render-row">
+            <div className="render-body">
+              <button
+                className="row-title link-btn"
+                onClick={() => {
+                  select({ kind: 'shared', item: s })
+                  goto(s.ra, s.dec, sharedFov(s))
+                }}
+              >
+                {gallery.sharedTitle(s)}
+              </button>
+              <span className="row-meta">
+                {[sharedPx(s), fmtWhen(s.created * 1000), s.expires ? `kept until ${fmtWhen(s.expires * 1000)}` : null].filter(Boolean).join(' · ')}
+              </span>
+              {ctl.err?.key === s.key && <span className="row-meta warn">{ctl.err.msg}</span>}
+              <span className="render-actions">
+                <button className="link-btn" onClick={() => goto(s.ra, s.dec, sharedFov(s))}>
+                  Go to
+                </button>
+                <SharedImageButton s={s} ctl={ctl} />
+                <a className="link-btn" href={gallery.sharedUrl(s.png)} target="_blank" rel="noreferrer">
+                  PNG
+                </a>
+                <a className="link-btn" href={gallery.sharedUrl(s.json)} target="_blank" rel="noreferrer">
+                  JSON
+                </a>
+              </span>
+            </div>
+          </li>
+        ))}
+      </ul>
+      {n < shared.length && (
+        <button className="link-btn" onClick={() => setN(n + SHARED_PAGE)}>
+          Show more ({shared.length - n})
+        </button>
+      )}
+    </section>
+  )
+})
+
 const RenderPanel = memo(function RenderPanel(p: {
   api: { ok: boolean; detail: string } | null
   /** Cloud mode: the renders are member jobs; no local API (no warning, no server list). */
@@ -3167,6 +3300,7 @@ function LayerControls(p: {
     ['constellations', 'Constellation lines and names', 'rgb(175, 195, 240)'],
     ['renderable', `Roman skycells you can render (outlines below ${CELL_LINE_FOV}°)`, COLORS.render, 'A click inside a cell selects it. Alt-click (Option-click on a Mac) selects the visit outline under the pointer.'],
     ['objects', 'Catalogued objects below 3° (OpenNGC, bright stars)', COLORS.object],
+    ['shared', 'Shared renders (all visitors and members)', COLORS.shared, 'An outline per finished render; a click shows its details and a button for the image. The list is in the Renders tab.'],
   ]
   return (
     <section className="block">
@@ -3312,7 +3446,7 @@ function GroupVisits({ ids, data, select }: { ids: string[]; data: SkyData; sele
   return <DepthVisits roman={[]} jwst={visits} select={select} />
 }
 
-function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean }) {
+function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender, sharedCtl }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean; sharedCtl: SharedCtl }) {
   // the catalogued objects of a selected skycell
   const [cellObjects, setCellObjects] = useState<cat.CatObject[] | null>(null)
   const cellName = sel.kind === 'skycell' ? sel.item.skycell : null
@@ -3330,7 +3464,19 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
   let pos: [number | null, number | null] = [null, null]
   let fovGo = sel.kind === 'overlap' ? 0.4 : 1.2
   let link: string | null = null
-  if (sel.kind === 'product') {
+  if (sel.kind === 'shared') {
+    const s = sel.item
+    title = `Shared render: ${gallery.sharedTitle(s)}`
+    pos = [s.ra, s.dec]
+    fovGo = sharedFov(s)
+    rows = [
+      ['Image', sharedPx(s)],
+      ['Box', `${s.w.toFixed(2)}′ × ${s.h.toFixed(2)}′`],
+      ['Made', fmtWhen(s.created * 1000)],
+      ...(s.expires ? [['Kept until', fmtWhen(s.expires * 1000)] as [string, string]] : []),
+      ['Center', fmtRaDec(s.ra, s.dec)],
+    ]
+  } else if (sel.kind === 'product') {
     const p = sel.item
     title = p.title
     pos = [p.ra, p.dec]
@@ -3497,6 +3643,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
       </dl>
       {sel.kind === 'depth' && <DepthVisits roman={sel.item.roman} jwst={sel.item.jwst} select={select} />}
       {sel.kind === 'jwstGroup' && <GroupVisits ids={sel.item.visits} data={data} select={select} />}
+      {sel.kind === 'shared' && sharedCtl.err?.key === sel.item.key && <p className="warn">{sharedCtl.err.msg}</p>}
       {covering.length > 0 && (
         <div className="sel-imagery">
           <span className="fine">Pipeline imagery at this position:</span>
@@ -3543,6 +3690,16 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
               Use {skybox.choiceName(x)}
             </button>
           ))}
+        {sel.kind === 'shared' && (
+          <>
+            <button className="action" onClick={() => sharedCtl.toggle(sel.item)} disabled={sharedCtl.busy === sel.item.key} aria-pressed={!!sharedCtl.on[sel.item.key]}>
+              {sharedCtl.busy === sel.item.key ? 'Loading…' : sharedCtl.on[sel.item.key] ? 'Hide image' : 'Show image'}
+            </button>
+            <a className="action" href={gallery.sharedUrl(sel.item.png)} target="_blank" rel="noreferrer">
+              PNG
+            </a>
+          </>
+        )}
         {link && (
           <a className="action" href={link} target="_blank" rel="noreferrer">
             HiPS properties
@@ -3566,6 +3723,7 @@ function Legend({ depth, groups }: { depth: boolean; groups: boolean }) {
     [COLORS.next, 'JWST next'],
     [COLORS.imagery, 'Pipeline imagery'],
     [COLORS.render, 'Skybox render'],
+    [COLORS.shared, 'Shared render'],
   ]
   return (
     <div className="legend">
@@ -3738,6 +3896,7 @@ const Help = memo(function Help(p: {
               tab shows the stage: waiting in the queue, selecting skycells,{mode === 'public' ? '' : ' downloading from MAST,'} binning, and the GPU stretch.
             </li>
             <li>When it is done, the image shows on the map. The checkbox shows or hides it; Go to moves the map to it; PNG and JSON download it.</li>
+            {mode !== 'local' && <li>Each finished render on this site is shared with all visitors (the shared renders).</li>}
           </ol>
         )}
         {canRender && (
@@ -3783,11 +3942,19 @@ const Help = memo(function Help(p: {
           <summary>Public renders: limits</summary>
           <p>
             Public renders use only the Roman data that are on the pipeline server, Roman data only, and run when the server has free time: members go
-            first. Each address can start 5 renders per hour; the site allows 100 per day and 20 waiting at a time; a render may take at most 5 minutes.
+            first. Each address can start 5 renders per hour; the site allows 1,000 per day and 20 waiting at a time; a render may take at most 5 minutes.
             Images stay for 30 days. When the queue is full, the bar says so.
           </p>
         </details>
       )}
+      <details>
+        <summary>Shared renders</summary>
+        <p>
+          The finished renders of all visitors and members are shared: each has a violet outline on the map (layer &quot;Shared renders&quot;), and the
+          Renders tab lists them, newest first. A click on an outline or a row shows the details; Show image puts the image on the map, and PNG and
+          JSON download it. The list has no names or accounts. Public renders stay for 30 days; then they leave the list.{mode === 'local' ? ' Renders made here directly on the pipeline server are not shared.' : ''}
+        </p>
+      </details>
       <details>
         <summary>Members and cloud jobs</summary>
         <p>

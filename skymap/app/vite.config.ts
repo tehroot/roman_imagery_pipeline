@@ -104,7 +104,14 @@ export default defineConfig(({ mode }) => {
           '/oauth2/revoke': { target: loginTarget, changeOrigin: true, secure: true },
         }
       : {}),
-    ...(cloudApiTarget ? { '/api': { target: cloudApiTarget, changeOrigin: true, secure: true } } : {}),
+    ...(cloudApiTarget
+      ? {
+          '/api': { target: cloudApiTarget, changeOrigin: true, secure: true },
+          // the shared renders catalogue and the render files of the site (src/gallery.ts; public files, no token)
+          '/data/catalog/renders.json': { target: cloudApiTarget, changeOrigin: true, secure: true },
+          '/data/skybox': { target: cloudApiTarget, changeOrigin: true, secure: true },
+        }
+      : {}),
   }
   const proxy = {
     ...cloudRoutes,

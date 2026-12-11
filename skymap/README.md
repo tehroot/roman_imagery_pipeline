@@ -549,6 +549,44 @@ app calls no font service.
 - Test: hide and show restored the exact layer set; each quick view set its
   layers and was marked; a saved view was stored, applied and deleted; a layer
   change while hidden ended the hidden state; no page errors.
+- The map buttons and the legend are one column (`.map-right`), so the legend
+  starts below the last button. (0.6.0 had a fixed legend top of 232 px, and
+  the sixth button, "Hide layers", ran under it.)
+
+### Shared renders (2026-12-11)
+
+All visitors see every finished render (member, public and admin): the C240
+publishes the catalogue `/data/catalog/renders.json` (`{"version": 1,
+"updated", "renders": [...]}`, oldest first, `Cache-Control: public,
+max-age=60`). An entry has `key`, `png` and `json` (site paths under
+`data/skybox/`), `telescope`, `filters`, `profile`, `ra`, `dec`, `w`, `h`
+(arcmin), `scale` (″/px), `created` and, for a public render, `expires` (epoch
+seconds; the files go after 30 days). It has no owner or worker data.
+
+- `src/gallery.ts` reads the file at the start and every 5 min, keeps the
+  valid entries, and leaves out the expired ones (the copy can be 60 s old).
+  A 403, 404 or non-JSON answer gives an empty list.
+- Layer "Shared renders" (on by default; in the Everything and Roman quick
+  views): a violet outline per render, and a marker above 0.25° fov. A click
+  selects the render: its card has the image size, the box, the times, Show
+  image / Hide image and PNG.
+- The Renders tab lists the shared renders, newest first (20 at a time), with
+  Go to, Show image, PNG and JSON. The tab now shows for all visitors when the
+  catalogue has entries, also where rendering is closed.
+- Show image reads the render's JSON for the WCS and adds a render row for the
+  map only (`sharedOn`, merged with this browser's renders in `mapRenders`;
+  not in the render list or its zip). A render that is already in this
+  browser's list is not added twice.
+- Only the renders of the site (member and public cloud jobs, which the home
+  worker uploads) are shared; renders made directly against the C240 API are
+  not. The Help says "Each finished render on this site is shared with all
+  visitors" (not in local mode), and has a "Shared renders" topic. The public daily cap in the Help is 1,000 (stack parameter
+  `PublicJobsPerDay`).
+- Dev server: with `CLOUD_API_PROXY` set, `/data/catalog/renders.json` and
+  `/data/skybox/` go to the site (public files, no token).
+- Test (dev server, live catalogue of 25): 25 outlines; 20 rows and "Show more
+  (5)"; the card from a row; Show image loaded the PNG as one image layer,
+  Hide image removed it; the layer switch hid the outlines; no page errors.
 - Test (2026-12-11): all 10 steps with the card inside the window and the
   ring on its part; Esc closes; the offer becomes "Tour"; no page errors.
 

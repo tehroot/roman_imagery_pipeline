@@ -7,6 +7,7 @@ import { packRings, ringContains } from './healpix'
 import { ellipseRing, objectsNear, typeText, type CatObject } from './objects'
 import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, type RenderJob, type SkyboxWcs } from './skybox'
 import type { Box, Region } from './batch'
+import type { SharedRender } from './gallery'
 import type { Layers, Ring, RomanProduct, Selection, SkyData, ScheduleVisit } from './types'
 
 export const COLORS = {
@@ -18,6 +19,8 @@ export const COLORS = {
   past: '#5d7591',
   imagery: '#ffe9a8',
   render: '#7dffb0',
+  /** The shared renders of all visitors (catalogue). */
+  shared: '#d9b8ff',
   object: '#d7dcea',
 }
 
@@ -171,6 +174,8 @@ interface Props {
   selectedCell: RenderableCell | null
   /** Skybox renders of this session: a dashed box per render, an image layer per shown finished render. */
   renders: RenderJob[]
+  /** The shared renders (site catalogue): an outline and a marker each; a click selects one. */
+  shared: SharedRender[]
   /** Roman L3 skycells known to the render API, and their fields (for the labelled markers). */
   cells: RenderableCell[]
   fields: DataField[]
@@ -240,7 +245,7 @@ function dropImageLayer(aladin: Any, name: string) {
   aladin.removeImageLayer(name)
 }
 
-export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
+export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, shared, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
   const divRef = useRef<HTMLDivElement>(null)
   const al = useRef<Any>(null)
   const objs = useRef<Record<string, Any>>({})
@@ -661,6 +666,12 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       im.addSources(prods.map((p) => A.source(p.ra, p.dec, { name: p.id, label: `Roman ${p.program} image`, __sel: { kind: 'product', item: p } })))
       Object.assign(objs.current, { imageryOutline: io, imageryMarks: im })
 
+      // Shared renders (site catalogue): an outline per render and a marker (filled from the `shared` prop)
+      const so = A.graphicOverlay({ name: 'Shared renders', color: COLORS.shared, lineWidth: 1.5 })
+      aladin.addOverlay(so)
+      const sm = cat('Shared renders: markers', COLORS.shared, 11, 'triangle')
+      Object.assign(objs.current, { sharedOutline: so, sharedMarks: sm })
+
       // Skybox renders: a dashed box per request (running or finished)
       const rb = A.graphicOverlay({ name: 'Skybox render boxes', color: COLORS.render, lineWidth: 2, lineDash: [6, 4] })
       aladin.addOverlay(rb)
@@ -916,6 +927,9 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       vis('constNames', layers.constellations && fov > 3)
       vis('imageryOutline', layers.imagery)
       vis('imageryMarks', layers.imagery && fov > 2)
+      // a render is a few arcmin: the marker finds it at wide fields; below 0.25° it would cover the image
+      vis('sharedOutline', layers.shared)
+      vis('sharedMarks', layers.shared && fov > 0.25)
       // over a shown pipeline image the skycell outlines would cover it: the same rule as the coverage fills
       // skycells: outlines at and below CELL_LINE_FOV, state maps (WebGL) from there to CELL_MAX_FOV
       const cellLines = layers.renderable && fov <= CELL_LINE_FOV && !clean
@@ -1248,6 +1262,22 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       }
     }
   }, [ready, renders])
+
+  // ---- shared renders: an outline (the box) and a marker at the centre; both select the render
+  useEffect(() => {
+    if (!ready) return
+    const { sharedOutline: so, sharedMarks: sm } = objs.current
+    so.removeAll()
+    sm.removeAll()
+    so.addFootprints(
+      shared.map((s) => {
+        const g = A.polygon(boxCorners(s), { color: COLORS.shared, lineWidth: 1.5, hoverColor: '#ffffff', selectionColor: '#ffffff' })
+        g.__sel = { kind: 'shared', item: s }
+        return g
+      }),
+    )
+    sm.addSources(shared.map((s) => A.source(s.ra, s.dec, { name: s.key, __sel: { kind: 'shared', item: s } })))
+  }, [ready, shared])
 
   // ---- stitched exports: one image layer per shown export PNG; a hidden export gives its layer back (as the renders)
   const exportLayers = useRef<Record<string, Any>>({})

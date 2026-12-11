@@ -1,4 +1,5 @@
 import type { CatObject } from './objects'
+import type { SharedRender } from './gallery'
 import type { RenderableCell } from './skybox'
 
 export type Ring = [number, number][]
@@ -261,6 +262,8 @@ export type Selection =
   | { kind: 'product'; item: RomanProduct }
   | { kind: 'skycell'; item: RenderableCell }
   | { kind: 'object'; item: CatObject }
+  /** A render from the shared catalogue (/data/catalog/renders.json). */
+  | { kind: 'shared'; item: SharedRender }
   /** The visits whose outlines contain a clicked position (revisit depth layer), newest first. */
   | { kind: 'depth'; item: { ra: number; dec: number; roman: RomanVisit[]; jwst: JwstVisit[] } }
   | null
@@ -285,4 +288,6 @@ export interface Layers {
   objects: boolean
   /** Revisit depth: visit-count bands in place of the Roman and JWST coverage fills. */
   depth: boolean
+  /** The shared renders of all visitors and members: an outline and a marker each. */
+  shared: boolean
 }
