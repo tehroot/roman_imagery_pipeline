@@ -144,6 +144,7 @@ class Worker:
         lim = json.loads(item.get("limits") or "null") or worker_limits(MEMBER, item["kind"])
         runtime = float(lim["runtime_s"])
         self.max_upload, self.uploaded = int(lim["max_upload_bytes"]), 0
+        self.public = lim.get("tier") == "public"   # anonymous: local data only, results tagged for expiry
         limit_text = f"time limit of {runtime / 60:.0f} min reached ({lim.get('tier', 'member')} limit)"
         deadline = time.time() + runtime
         self.current = jid
@@ -197,6 +198,8 @@ class Worker:
         over = lambda: time.time() > deadline  # noqa: E731
         try:
             spec = json.loads(item["spec"])
+            if self.public and item["kind"] != "skybox":
+                raise JobLimit("public rendering supports kind skybox only")
             res = RUNNERS[item["kind"]](self, jid, spec, prog, lambda: cancel.is_set() or lost.is_set() or over())
             status = res.pop("status", "done")
             if lost.is_set():
@@ -233,7 +236,7 @@ class Worker:
         size = p.stat().st_size
         if self.max_upload is not None and self.uploaded + size > self.max_upload:
             raise JobLimit(f"output larger than the upload limit of {self.max_upload / 1e9:.0f} GB for this job")
-        self.cloud.upload(p, key, content_type(p))
+        self.cloud.upload(p, key, content_type(p), tagging="class=public" if getattr(self, "public", False) else None)
         self.uploaded += size
 
     # --- results ----------------------------------------------------------------------
@@ -241,11 +244,12 @@ class Worker:
         """Upload a stored skybox render (png, json, bands) to data/skybox/; the catalog entry."""
         d = self.cfg.products_dir / "skybox"
         names = [info["png"], f"{info['key']}.json"] + ([info["bands"]["file"]] if info.get("bands") else [])
-        files = []
+        files, new = [], 0
         for n in names:
             p, key = d / n, f"data/skybox/{n}"
             if not self.cloud.exists(key):   # content-addressed: an existing object is the same render
                 self.upload(p, key)
+                new += 1
             files.append({"name": n, "s3_key": key, "bytes": p.stat().st_size})
         req = info.get("request") or {}
         prof = info.get("profile")
@@ -256,6 +260,10 @@ class Worker:
                  "h": req.get("height_arcmin"), "scale": req.get("scale_arcsec"), "created": time.time()}
         if info.get("mode"):  # a composite
             entry.update({"kind": "composite", "base": info.get("base"), "top": info.get("top")})
+        if getattr(self, "public", False) and new == len(names):    # files tagged class=public: they expire
+            from .jobs import PUBLIC_RESULT_DAYS
+
+            entry["expires"] = entry["created"] + PUBLIC_RESULT_DAYS * 86400
         return files, entry
 
     def fetch_render(self, key: str) -> None:
@@ -296,6 +304,8 @@ def _box_request(spec: dict):
 def run_skybox(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
     from ..skybox import render_box, snap_request
 
+    if getattr(w, "public", False):   # again here (the API forces it too): no downloads, no MAST partial reads
+        spec = {**spec, "budget_gb": 0, "fetch": False}
     req = _box_request(spec)
     if spec.get("snap", True):        # as the local API: a grid-aligned box, for render-cache hits
         req = snap_request(req)

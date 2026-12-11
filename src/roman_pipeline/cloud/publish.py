@@ -7,6 +7,7 @@ therefore writes what the sky map needs as static JSON to S3 data/catalog/, whic
     data/catalog/datasets.json     the body of local GET /datasets
     data/catalog/profiles.json     the body of local GET /profiles (filters F213,F158,F062)
     data/catalog/objects.json      every catalogued object with its skycell links (client-side search)
+    data/catalog/local_cells.json  local Roman cells (filter, centre, radius): public renders are local only
     data/catalog/manifest.json     index: generated time, data_version, rows, inventory_refreshed,
                                    which files exist, and per file its bytes, sha256 and encoding
 
@@ -48,7 +49,18 @@ def build(man) -> dict[str, dict]:
     from ..renderable import renderable
 
     return {"renderable.json": renderable(man, None, None, include_mast=True), "datasets.json": datasets_view(man),
-            "profiles.json": profiles_view(PROFILE_FILTERS), "objects.json": all_objects(man)}
+            "profiles.json": profiles_view(PROFILE_FILTERS), "objects.json": all_objects(man),
+            "local_cells.json": local_cells(man)}
+
+
+def local_cells(man) -> dict:
+    """Where local Roman L3 data exist: per cell its filter, centre and radius (arcmin). The API
+    refuses a public render of a box that no local cell overlaps (cloud/api.py)."""
+    from ..tiles import _all_local_cells
+
+    cells = [{"f": c["f"], "ra": round(c["ra"], 5), "dec": round(c["dec"], 5), "r": round(c["radius_arcmin"], 3)}
+             for c in _all_local_cells(man)]
+    return {"count": len(cells), "cells": cells}
 
 
 def _data_version(man) -> str | None:
@@ -102,6 +114,7 @@ def publish(cloud, man, force: bool = False, now: float | None = None) -> dict:
                     "rows": rend.get("count"), "inventory_refreshed": rend.get("inventory_refreshed"),
                     "published": {"renderable": "renderable.json" in files, "datasets": "datasets.json" in files,
                                   "profiles": "profiles.json" in files, "objects": "objects.json" in files,
+                                  "local_cells": "local_cells.json" in files,
                                   "hips": False},
                     "files": files, "renderable": "renderable.json", "datasets": "datasets.json"}
         _put(cloud, "manifest.json", json.dumps(manifest, separators=(",", ":")).encode())

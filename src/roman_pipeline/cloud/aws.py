@@ -72,8 +72,14 @@ def _tx_cond_failed(e: ClientError) -> bool:
     return bool(codes) and codes[0] == "ConditionalCheckFailed"
 
 
-def _ttl(now: float) -> int:
+def _ttl(now: float, owner: str | None = None) -> int:
+    """When a final job item expires: public jobs after one day, others after JOB_TTL_DAYS."""
+    if owner == "public":
+        return int(now + 86400)
     return int(now + JOB_TTL_DAYS * 86400)
+
+
+DISPATCH_ORDER = ("t", "1", "p")   # cloud/jobs.py: trusted/admins, members, public
 
 
 class Cloud:
@@ -90,10 +96,12 @@ class Cloud:
         self.s3 = s.client("s3", **kw)
 
     # --- jobs (API side) ------------------------------------------------------------------
-    def submit(self, item: dict, owner: str, limit: int, now: float, active_limit: int | None = None) -> str:
-        """Count one job for the owner today (UTC), count it as active (if active_limit), and write
-        the job, in one transaction. Returns "ok", "daily" (the day's limit is reached) or
-        "active" (too many queued or running jobs); nothing is written unless "ok"."""
+    def submit(self, item: dict, owner: str, limit: int, now: float, active_limit: int | None = None,
+               extra: tuple[str, int, int] | None = None) -> str:
+        """Count one job for the owner today (UTC), count it as active (if active_limit), count it on
+        an extra counter (extra = (key, limit, ttl): the public per-IP hour), and write the job, in one
+        transaction. Returns "ok", "daily" (the day's limit is reached), "active" (too many queued or
+        running jobs) or "extra"; nothing is written unless "ok"."""
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         tx = [{"Update": {"TableName": self.table_name, "Key": {"id": f"q#{owner}#{day}"},
                           "UpdateExpression": "ADD n :one SET #ttl = :ttl",
@@ -106,6 +114,12 @@ class Cloud:
                                   "UpdateExpression": "ADD n :one",
                                   "ConditionExpression": "attribute_not_exists(n) OR n < :lim",
                                   "ExpressionAttributeValues": {":one": 1, ":lim": active_limit}}})
+        if extra is not None:
+            tx.append({"Update": {"TableName": self.table_name, "Key": {"id": extra[0]},
+                                  "UpdateExpression": "ADD n :one SET #ttl = :ttl",
+                                  "ConditionExpression": "attribute_not_exists(n) OR n < :lim",
+                                  "ExpressionAttributeNames": {"#ttl": "ttl"},
+                                  "ExpressionAttributeValues": {":one": 1, ":lim": extra[1], ":ttl": extra[2]}}})
         tx.append({"Put": {"TableName": self.table_name, "Item": _dec(item),
                            "ConditionExpression": "attribute_not_exists(id)"}})
         try:
@@ -117,9 +131,19 @@ class Cloud:
             codes = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
             if codes and codes[0] == "ConditionalCheckFailed":
                 return "daily"
-            if active_limit is not None and len(codes) > 1 and codes[1] == "ConditionalCheckFailed":
-                return "active"
+            i = 1
+            if active_limit is not None:
+                if len(codes) > i and codes[i] == "ConditionalCheckFailed":
+                    return "active"
+                i += 1
+            if extra is not None and len(codes) > i and codes[i] == "ConditionalCheckFailed":
+                return "extra"
             raise
+
+    def counter(self, key: str) -> int:
+        """The value of a counter item (q#..., a#...), 0 if missing."""
+        r = self.table.get_item(Key={"id": key}).get("Item") or {}
+        return int(r.get("n", 0))
 
     def count_active(self, owner: str) -> int:
         """The owner's queued and running jobs that count against the active limit (from the
@@ -160,7 +184,8 @@ class Cloud:
         upd = {"TableName": self.table_name, "Key": {"id": jid},
                "UpdateExpression": "SET #s = :c, finished = :t, stage = :c, #ttl = :ttl REMOVE dispatch",
                "ConditionExpression": "#s = :q", "ExpressionAttributeNames": {"#s": "status", "#ttl": "ttl"},
-               "ExpressionAttributeValues": {":c": "cancelled", ":q": "queued", ":t": _dec(now), ":ttl": _ttl(now)}}
+               "ExpressionAttributeValues": {":c": "cancelled", ":q": "queued", ":t": _dec(now),
+                                             ":ttl": _ttl(now, owner)}}
         try:
             if counted and owner:
                 self.ddb.transact_write_items(TransactItems=[{"Update": upd}, self._release(owner)])
@@ -179,19 +204,30 @@ class Cloud:
                 raise
 
     # --- worker side ------------------------------------------------------------------------
-    def queue_position(self, created: float) -> int:
-        """1 + the jobs ahead in the dispatch index (queued earlier, or running with an expired
-        lease). Counts keys only; eventually consistent, so an estimate."""
-        r = self.table.query(IndexName=DISPATCH_INDEX, Select="COUNT",
-                             KeyConditionExpression=Key("dispatch").eq("1") & Key("lease_until").lt(_dec(created)))
-        return 1 + int(r.get("Count", 0))
+    def queue_position(self, created: float, klass: str = "1", now: float | None = None) -> int:
+        """1 + the jobs ahead: in the same dispatch class those queued earlier, in the classes served
+        first all that wait now. Counts keys only; eventually consistent, so an estimate."""
+        now = now or time.time()
+        n = 0
+        for k in DISPATCH_ORDER:
+            until = created if k == klass else now
+            r = self.table.query(IndexName=DISPATCH_INDEX, Select="COUNT",
+                                 KeyConditionExpression=Key("dispatch").eq(k) & Key("lease_until").lt(_dec(until)))
+            n += int(r.get("Count", 0))
+            if k == klass:
+                break
+        return 1 + n
 
     def poll(self, now: float, limit: int = 10) -> list[str]:
         """Job ids that a worker can claim now: queued, or running with an expired lease.
         The index is eventually consistent; the claim (a conditional write) decides."""
-        r = self.table.query(IndexName=DISPATCH_INDEX, Limit=limit,
-                             KeyConditionExpression=Key("dispatch").eq("1") & Key("lease_until").lt(_dec(now)))
-        return [i["id"] for i in r.get("Items", [])]
+        for k in DISPATCH_ORDER:     # a class is served only when the classes before it have nothing
+            r = self.table.query(IndexName=DISPATCH_INDEX, Limit=limit,
+                                 KeyConditionExpression=Key("dispatch").eq(k) & Key("lease_until").lt(_dec(now)))
+            ids = [i["id"] for i in r.get("Items", [])]
+            if ids:
+                return ids
+        return []
 
     def claim(self, jid: str, worker: str, now: float, lease_s: float = LEASE_S) -> dict | None:
         """Take a job: queued, or running with an expired lease; never one with a cancel flag.
@@ -248,7 +284,7 @@ class Cloud:
         A counted job also releases the owner's active-job slot, in the same transaction."""
         cond, names, vals = self._fenced(worker, attempt)
         expr = "SET #st = :s, finished = :t, stage = :s, #ttl = :ttl"
-        vals = {**vals, ":s": status, ":t": _dec(now), ":ttl": _ttl(now)}
+        vals = {**vals, ":s": status, ":t": _dec(now), ":ttl": _ttl(now, owner)}
         names = {**names, "#ttl": "ttl"}
         if result is not None:
             expr += ", #res = :res"
@@ -298,9 +334,13 @@ class Cloud:
                 return False
             raise
 
-    def upload(self, path, key: str, content_type: str, immutable: bool = True) -> None:
+    def upload(self, path, key: str, content_type: str, immutable: bool = True, tagging: str | None = None) -> None:
+        """tagging: an S3 tag set ("class=public": the lifecycle rule removes it after 30 days)."""
         cc = "public, max-age=31536000, immutable" if immutable else "public, max-age=60"
-        self.s3.upload_file(str(path), self.bucket, key, ExtraArgs={"ContentType": content_type, "CacheControl": cc})
+        extra = {"ContentType": content_type, "CacheControl": cc}
+        if tagging:
+            extra["Tagging"] = tagging
+        self.s3.upload_file(str(path), self.bucket, key, ExtraArgs=extra)
 
     def presign(self, key: str, seconds: int = 900) -> str:
         return self.s3.generate_presigned_url("get_object", Params={"Bucket": self.bucket, "Key": key},
@@ -320,7 +360,9 @@ class Cloud:
             by_key = {r["key"]: r for r in cat["renders"]}
             for r in entries:
                 by_key[r["key"]] = r
-            cat["renders"] = sorted(by_key.values(), key=lambda r: r.get("created", 0))
+            now = time.time()       # public renders carry "expires" (S3 removes their files then)
+            cat["renders"] = sorted((r for r in by_key.values() if not (r.get("expires") and r["expires"] < now)),
+                                    key=lambda r: r.get("created", 0))
             cat["updated"] = time.time()
             try:
                 self.s3.put_object(Bucket=self.bucket, Key=CATALOG_KEY, Body=json.dumps(cat).encode(),

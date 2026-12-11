@@ -6,12 +6,16 @@ Routes (CloudFront sends /api/* here; the JWT authorizer guards all but health):
   GET  /api/jobs/{id}             one job (owner or admin)
   POST /api/jobs/{id}/cancel
   GET  /api/me                    the caller: sub, email, groups, member, tier and its limits
-  GET  /api/health                public: {"ok", "status": "online"|"offline"} only (own route throttle)
+  GET  /api/health                public: {"ok", "status": "online"|"offline", "public": "open"|"busy"|"closed"}
+  POST /api/public/jobs           no login: a public skybox render (local data only); 202 view + "token" (once)
+  GET  /api/public/jobs/{id}      header X-Job-Token; a wrong or missing token gives 404
+  POST /api/public/jobs/{id}/cancel
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import time
@@ -41,9 +45,147 @@ def _tier(who: dict) -> dict:
             "max_budget_gb": float(e.get("MAX_BUDGET_GB", jobs.MEMBER["max_budget_gb"]))}
 
 
-def _resp(code: int, body) -> dict:
-    return {"statusCode": code, "headers": {"Content-Type": "application/json", "Cache-Control": "no-store"},
+def _resp(code: int, body, headers: dict | None = None) -> dict:
+    return {"statusCode": code,
+            "headers": {"Content-Type": "application/json", "Cache-Control": "no-store", **(headers or {})},
             "body": json.dumps(body, default=str)}
+
+
+# --- public (anonymous) renders ------------------------------------------------------------
+
+NOT_LOCAL = "not available for public rendering: needs data that is not on the pipeline server"
+_LOCAL = {"t": 0.0, "cells": None}
+LOCAL_CELLS_KEY = "data/catalog/local_cells.json"
+
+
+def _public_open() -> bool:
+    return os.environ.get("PUBLIC_RENDERING", "closed") == "open"
+
+
+def _public_state(c) -> str:
+    if not _public_open():
+        return "closed"
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    if (c.counter(f"q#public#{day}") >= jobs.PUBLIC["jobs_per_day"]
+            or c.counter("a#public") >= jobs.PUBLIC["active_jobs"]):
+        return "busy"
+    return "open"
+
+
+def _client_ip(event: dict) -> str:
+    """The viewer's address. Through the site (CloudFront): the last X-Forwarded-For entry that is
+    not the connecting CloudFront address (CloudFront appends the viewer's address; entries the
+    viewer sent come before it). Directly: the connecting address."""
+    rc = event.get("requestContext") or {}
+    src = (rc.get("http") or {}).get("sourceIp", "")
+    site = os.environ.get("SITE_DOMAIN")
+    if site and rc.get("domainName") == site:
+        xff = [x.strip() for x in ((event.get("headers") or {}).get("x-forwarded-for") or "").split(",") if x.strip()]
+        xff = [x for x in xff if x != src]
+        if xff:
+            return xff[-1]
+    return src
+
+
+def _local_cells(c) -> list | None:
+    """The published local coverage (cloud/publish.py), cached 10 min; None when unavailable."""
+    now = time.time()
+    if _LOCAL["cells"] is None or now - _LOCAL["t"] > 600:
+        try:
+            o = c.s3.get_object(Bucket=c.bucket, Key=LOCAL_CELLS_KEY)
+            _LOCAL["cells"] = json.loads(o["Body"].read())["cells"]
+        except Exception as e:  # noqa: BLE001 - the worker enforces local data anyway
+            print(f"local cells: {type(e).__name__}")
+            _LOCAL["cells"] = None
+        _LOCAL["t"] = now
+    return _LOCAL["cells"]
+
+
+def _sep_arcmin(ra1, dec1, ra2, dec2) -> float:
+    import math
+
+    r1, d1, r2, d2 = map(math.radians, (ra1, dec1, ra2, dec2))
+    c = math.sin(d1) * math.sin(d2) + math.cos(d1) * math.cos(d2) * math.cos(r1 - r2)
+    return math.degrees(math.acos(max(-1.0, min(1.0, c)))) * 60
+
+
+def _covered(cells: list, spec: dict) -> bool:
+    """A local cell of a requested filter overlaps the box (partial coverage is enough)."""
+    half = 0.5 * (spec["width_arcmin"] ** 2 + spec["height_arcmin"] ** 2) ** 0.5
+    want = {f.upper() for f in (spec.get("filters") or [])}
+    return any((not want or c["f"] in want) and _sep_arcmin(spec["ra"], spec["dec"], c["ra"], c["dec"]) <= half + c["r"]
+               for c in cells)
+
+
+def _busy(reason: str, retry: int) -> dict:
+    return _resp(429, {"error": "public rendering is busy; try again later", "reason": reason,
+                       "retry_after_s": retry}, {"Retry-After": str(retry)})
+
+
+def _public(event: dict, method: str, parts: list) -> dict:
+    c = cloud()
+    now = time.time()
+    if len(parts) == 3 and method == "POST":
+        if not _public_open():
+            return _resp(503, {"error": "public rendering is closed"})
+        raw = event.get("body") or "{}"
+        if event.get("isBase64Encoded"):
+            raw = base64.b64decode(raw).decode()
+        if len(raw) > jobs.MAX_BODY_BYTES + 1024:
+            return _resp(413, {"error": "request too large"})
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError:
+            raise jobs.JobError("body must be JSON") from None
+        if not isinstance(body, dict) or not isinstance(body.get("spec"), dict):
+            raise jobs.JobError("body must be an object with a spec object")
+        if body.get("kind", "skybox") not in jobs.PUBLIC_KINDS:
+            raise jobs.JobError("public rendering supports kind skybox only")
+        spec = {k: v for k, v in body["spec"].items() if k not in ("fetch", "budget_gb")}
+        if str(spec.get("telescope") or "roman").lower() != "roman":
+            raise jobs.JobError("public rendering supports Roman data only")
+        spec = jobs.check_spec("skybox", spec, jobs.PUBLIC)
+        spec.update(fetch=False, budget_gb=0)       # local data only: no downloads, no MAST partial reads
+        cells = _local_cells(c)
+        if cells is not None and not _covered(cells, spec):
+            return _resp(400, {"error": NOT_LOCAL})
+        item = jobs.new_job("skybox", spec, "public", "public", body.get("label", ""), now, jobs.PUBLIC)
+        token, item["token_hash"] = jobs.new_token()
+        ip = hashlib.sha256(_client_ip(event).encode()).hexdigest()[:20]
+        hour = int(now // 3600)
+        extra = (f"q#ip#{ip}#{hour}", jobs.PUBLIC["per_ip_per_hour"], int(now + 7200))
+        res = c.submit(item, "public", jobs.PUBLIC["jobs_per_day"], now, jobs.PUBLIC["active_jobs"], extra)
+        if res == "active":       # the counter can drift: recount once
+            n = c.count_active("public")
+            if n < jobs.PUBLIC["active_jobs"]:
+                c.set_active("public", n)
+                res = c.submit(item, "public", jobs.PUBLIC["jobs_per_day"], now, jobs.PUBLIC["active_jobs"], extra)
+        if res == "daily":
+            return _busy("daily_cap", int(86400 - now % 86400))
+        if res == "active":
+            return _busy("queue_full", 60)
+        if res == "extra":
+            return _busy("rate_limit", int(3600 - now % 3600))
+        v = jobs.view(item)
+        v["queue_position"] = c.queue_position(now, "p")
+        return _resp(202, {**v, "token": token})
+    jid = parts[3] if len(parts) >= 4 else ""
+    item = c.get_job(jid) if jid else None
+    tok = (event.get("headers") or {}).get("x-job-token")
+    if not item or item.get("owner") != "public" or not jobs.token_ok(item, tok):
+        return _resp(404, {"error": "no such job"})
+    if len(parts) == 4 and method == "GET":
+        v = jobs.view(item, _url_for(c))
+        if v.get("status") == "queued":
+            try:
+                v["queue_position"] = c.queue_position(float(item["created"]), item.get("dispatch", "p"))
+            except Exception:  # noqa: BLE001
+                pass
+        return _resp(200, v)
+    if len(parts) == 5 and parts[4] == "cancel" and method == "POST":
+        c.request_cancel(jid, now, owner="public", counted=bool(item.get("counted")))
+        return _resp(200, jobs.view(c.get_job(jid), _url_for(c)))
+    return _resp(405, {"error": "method not allowed"})
 
 
 def _groups(claims: dict) -> set[str]:
@@ -87,7 +229,13 @@ def _route(event: dict) -> dict:
         # Public: a status word only (no worker names, host names or job ids).
         now = time.time()
         online = any(now - w.get("seen", 0) < ONLINE_S for w in cloud().workers().values())
-        return _resp(200, {"ok": True, "status": "online" if online else "offline"})
+        try:
+            pub = _public_state(cloud())
+        except Exception:  # noqa: BLE001 - the health answer must not fail for it
+            pub = "closed"
+        return _resp(200, {"ok": True, "status": "online" if online else "offline", "public": pub})
+    if parts[:3] == ["api", "public", "jobs"]:
+        return _public(event, method, parts)
     if parts == ["api", "me"] and method == "GET":
         # The caller as the job checks see them (the app shows the groups and limits from here).
         who = _caller(event)
@@ -147,7 +295,7 @@ def _route(event: dict) -> dict:
         v = jobs.view(item, _url_for(c), admin=who["admin"])
         if v.get("status") == "queued":
             try:
-                v["queue_position"] = c.queue_position(float(item["created"]))
+                v["queue_position"] = c.queue_position(float(item["created"]), item.get("dispatch", "1"))
             except Exception:  # noqa: BLE001 - an estimate; never fail the view for it
                 pass
         return _resp(200, v)

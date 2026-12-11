@@ -157,7 +157,7 @@ def test_api_submit_view_cancel_quota(aws, monkeypatch):
     # the refused submit wrote no job (quota and job are one transaction)
     assert len(call("GET", "/api/jobs", MEMBER)[1]["jobs"]) == 2
     code, h = call("GET", "/api/health")
-    assert code == 200 and h == {"ok": True, "status": "offline"}
+    assert code == 200 and h == {"ok": True, "status": "offline", "public": "closed"}
 
 
 # --- worker ------------------------------------------------------------------------------------
@@ -355,7 +355,7 @@ def test_worker_heartbeat_and_health(aws):
     aws.worker_heartbeat("c240", {"job": None}, time.time())
     aws.worker_heartbeat("cloud-gpu-1", {"job": "j1"}, time.time() - 600)
     _, h = call("GET", "/api/health")
-    assert h == {"ok": True, "status": "online"}                     # public: a status word only
+    assert h == {"ok": True, "status": "online", "public": "closed"}  # public: status words only
     assert "c240" not in json.dumps(h) and "j1" not in json.dumps(h)
 
 
@@ -651,3 +651,97 @@ def test_queue_position_of_queued_jobs(aws):
     ids = [submit() for _ in range(3)]
     assert call("GET", f"/api/jobs/{ids[0]}", MEMBER)[1]["queue_position"] == 1
     assert call("GET", f"/api/jobs/{ids[2]}", MEMBER)[1]["queue_position"] == 3
+
+
+# --- public (anonymous) renders --------------------------------------------------------------
+
+PUB_SPEC = {"ra": 50.6, "dec": -37.2, "w": 2, "h": 2, "scale": 0.11, "filters": "F213,F158,F062"}
+
+
+def pub_ev(method, path, body=None, token=None, ip="203.0.113.7"):
+    e = ev(method, path, body=body)
+    e["headers"] = {"x-forwarded-for": f"{ip}, 198.51.100.1"}
+    e["requestContext"]["http"]["sourceIp"] = "198.51.100.1"         # the CloudFront edge
+    e["requestContext"]["domainName"] = "site.example.org"
+    if token:
+        e["headers"]["x-job-token"] = token
+    r = api.handler(e)
+    return r["statusCode"], json.loads(r["body"]), r["headers"]
+
+
+@pytest.fixture
+def public(aws, monkeypatch):
+    monkeypatch.setenv("PUBLIC_RENDERING", "open")
+    monkeypatch.setenv("SITE_DOMAIN", "site.example.org")
+    monkeypatch.setattr(api, "_LOCAL", {"t": 0.0, "cells": None})
+    aws.s3.put_object(Bucket=aws.bucket, Key=api.LOCAL_CELLS_KEY, Body=json.dumps(
+        {"cells": [{"f": "F158", "ra": 50.6, "dec": -37.2, "r": 3.0}]}).encode())
+    return aws
+
+
+def test_public_closed_by_default(aws, monkeypatch):
+    monkeypatch.delenv("PUBLIC_RENDERING", raising=False)
+    assert pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC})[0] == 503
+    assert call("GET", "/api/health")[1]["public"] == "closed"
+
+
+def test_public_submit_view_token_and_local_only(public):
+    code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": {**PUB_SPEC, "fetch": True,
+                                                                                "budget_gb": 50}})
+    assert code == 202 and v["status"] == "queued" and v["token"] and v["queue_position"] == 1
+    assert "owner_name" not in v and "worker" not in v
+    item = raw(public, v["id"])
+    assert item["dispatch"] == "p" and item["owner"] == "public" and "token" not in item
+    spec = json.loads(item["spec"])
+    assert spec["fetch"] is False and spec["budget_gb"] == 0                 # never from the client
+    assert pub_ev("GET", f"/api/public/jobs/{v['id']}", token=v["token"])[0] == 200
+    assert pub_ev("GET", f"/api/public/jobs/{v['id']}", token="wrong")[0] == 404
+    assert pub_ev("GET", f"/api/public/jobs/{v['id']}")[0] == 404
+    mid = submit()                                                               # a member job
+    assert pub_ev("GET", f"/api/public/jobs/{mid}", token=v["token"])[0] == 404
+    assert public.poll(time.time() + 1)[0] == mid                                # members first
+    code, c, _ = pub_ev("POST", f"/api/public/jobs/{v['id']}/cancel", token=v["token"])
+    assert code == 200 and c["status"] == "cancelled" and public.counter("a#public") == 0
+    assert int(raw(public, v["id"])["ttl"]) < time.time() + 2 * 86400              # public items: 1 day
+
+
+def test_public_refusals(public, monkeypatch):
+    far = {**PUB_SPEC, "ra": 200.0, "dec": 10.0}
+    code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": far})
+    assert code == 400 and v["error"] == api.NOT_LOCAL
+    assert pub_ev("POST", "/api/public/jobs", {"kind": "batch", "spec": PUB_SPEC})[0] == 400
+    assert pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": {**PUB_SPEC, "telescope": "jwst"}})[0] == 400
+    for _ in range(5):
+        assert pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC})[0] == 202
+    code, v, h = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC})
+    assert code == 429 and v["reason"] == "rate_limit" and int(h["Retry-After"]) > 0
+    # a spoofed first X-Forwarded-For entry does not escape the per-IP limit
+    code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC}, ip="10.9.9.9, 203.0.113.7")
+    assert code == 429 and v["reason"] == "rate_limit"
+    monkeypatch.setitem(jobs.PUBLIC, "active_jobs", 5)                           # 5 waiting = queue full
+    code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC}, ip="203.0.113.8")
+    assert code == 429 and v["reason"] == "queue_full"
+    assert call("GET", "/api/health")[1]["public"] == "busy"
+
+
+def test_public_job_runs_local_only_and_tags_results(public, tmp_path, monkeypatch):
+    from roman_pipeline import skybox
+
+    calls = []
+    monkeypatch.setattr(skybox, "render_box", fake_render(calls))
+    code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC})
+    w = worker(public, tmp_path)
+    assert w.poll_once() == "done"
+    req, budget = calls[0]
+    assert req.fetch is False and budget == 0.0
+    res = json.loads(raw(public, v["id"])["result"])
+    for f in res["files"]:
+        tags = public.s3.get_object_tagging(Bucket=public.bucket, Key=f["s3_key"])["TagSet"]
+        assert {"Key": "class", "Value": "public"} in tags
+    entry = {"key": "old", "created": 0, "expires": 1}
+    public.catalog_add([entry])
+    from roman_pipeline.cloud.aws import CATALOG_KEY
+    cat = json.loads(public.s3.get_object(Bucket=public.bucket, Key=CATALOG_KEY)["Body"].read())
+    keys = {r["key"] for r in cat["renders"]}
+    assert "old" not in keys and res["key"] in keys                              # expired entries drop out
+    assert next(r for r in cat["renders"] if r["key"] == res["key"])["expires"] > time.time() + 29 * 86400

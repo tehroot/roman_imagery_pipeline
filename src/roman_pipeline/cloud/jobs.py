@@ -39,6 +39,40 @@ PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MEMBER = {"tier": "member", "jobs_per_day": 50, "active_jobs": 3, "max_budget_gb": 20.0,
           "max_export_side": 16384, "max_upload_bytes": 2 * 10**9,
           "runtime_s": {"skybox": 600, "composite": 600, "batch": 3600, "export": 3600}}
+# Anonymous public renders (owner decisions 2026-12-11): skybox only, local data only (budget 0:
+# no downloads, no MAST partial reads), member box limits, 5 min, the lowest priority.
+PUBLIC = {"tier": "public", "jobs_per_day": 100, "active_jobs": 20, "max_budget_gb": 0.0,
+          "max_export_side": 16384, "max_upload_bytes": 2 * 10**9, "per_ip_per_hour": 5,
+          "runtime_s": {"skybox": 300}}
+PUBLIC_KINDS = ("skybox",)
+PUBLIC_RESULT_DAYS = 30     # S3 lifecycle on the tag class=public (infra/template.yaml)
+PUBLIC_JOB_TTL_S = 86400    # a public job item expires one day after its end
+
+# Dispatch classes, served in this order (no preemption): trusted/admins, members, public.
+DISPATCH_ORDER = ("t", "1", "p")
+
+
+def dispatch_class(tier: dict | None) -> str:
+    return {"trusted": "t", "public": "p"}.get((tier or {}).get("tier"), "1")
+
+
+def new_token() -> tuple[str, str]:
+    """A public job's secret (returned once) and its stored hash."""
+    import hashlib
+    import secrets
+
+    tok = secrets.token_urlsafe(24)
+    return tok, hashlib.sha256(tok.encode()).hexdigest()
+
+
+def token_ok(item: dict, token: str | None) -> bool:
+    import hashlib
+    import hmac
+
+    h = item.get("token_hash")
+    return bool(h and token) and hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), h)
+
+
 TRUSTED = {"tier": "trusted", "jobs_per_day": 500, "active_jobs": 10, "max_budget_gb": 100.0,
            "max_export_side": MAX_EXPORT_SIDE, "max_upload_bytes": 25 * 10**9,
            "runtime_s": {"skybox": 21600, "composite": 21600, "batch": 21600, "export": 21600}}
@@ -260,7 +294,7 @@ def new_job(kind: str, spec: dict, owner: str, owner_name: str, label: str = "",
     now = now or time.time()
     return {"id": "j" + uuid.uuid4().hex[:15], "kind": kind, "owner": owner, "owner_name": owner_name[:120],
             "status": "queued", "label": str(label)[:200], "spec": json.dumps(spec), "created": now,
-            "stage": "queued", "dispatch": "1", "lease_until": now,
+            "stage": "queued", "dispatch": dispatch_class(tier), "lease_until": now,
             "limits": json.dumps(worker_limits(tier or MEMBER, kind))}
 
 
@@ -269,6 +303,8 @@ def view(item: dict, url_for=None, admin: bool = False) -> dict:
     "worker" (a worker name, possibly a host name) only for admins."""
     keys = ("id", "kind", "status", "label", "owner_name", "created", "started", "finished", "stage", "detail",
             "error", "attempts") + (("worker",) if admin else ())
+    if item.get("owner") == "public":       # anonymous: no owner fields
+        keys = tuple(k for k in keys if k != "owner_name")
     v = {k: item.get(k) for k in keys}
     v = {k: (float(x) if hasattr(x, "as_tuple") else x) for k, x in v.items() if x is not None}  # Decimal
     v["spec"] = json.loads(item.get("spec") or "{}")

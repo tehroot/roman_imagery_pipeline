@@ -54,6 +54,13 @@ Parameters:
   MaxBudgetGb:
     Type: Number
     Default: 20
+  PublicRendering:
+    Type: String
+    Default: closed
+    AllowedValues: [closed, open]
+    Description: >
+      Anonymous public renders (/api/public/jobs). Owner decision 2026-12-11: open only after the
+      region lock (WAF geo, region and anonymizer rules) is live.
   SiteContentSecurityPolicy:
     Type: String
     # The sky-map session tests this string in the Vite preview first; change it in one place here.
@@ -108,6 +115,11 @@ Resources:
           - Id: member-exports-30-days
             Status: Enabled
             Prefix: members/exports/
+            ExpirationInDays: 30
+          - Id: public-renders-30-days         # renders of anonymous jobs (the worker tags them)
+            Status: Enabled
+            Prefix: data/skybox/
+            TagFilters: [{Key: class, Value: public}]
             ExpirationInDays: 30
           - Id: abort-multipart
             Status: Enabled
@@ -433,6 +445,10 @@ Resources:
       # so a flood of it cannot use up the stage limit that member requests share.
       RouteSettings:
         "GET /api/health": {ThrottlingBurstLimit: 5, ThrottlingRateLimit: 2}
+        # Anonymous renders: all callers together (per caller: the Lambda's per-IP limit and WAF).
+        "POST /api/public/jobs": {ThrottlingBurstLimit: 5, ThrottlingRateLimit: 1}
+        "GET /api/public/jobs/{id}": {ThrottlingBurstLimit: 20, ThrottlingRateLimit: 10}
+        "POST /api/public/jobs/{id}/cancel": {ThrottlingBurstLimit: 5, ThrottlingRateLimit: 2}
       # Access log (F8): no body, no Authorization header, no query string; member = token sub.
       AccessLogSettings:
         DestinationArn: !GetAtt ApiAccessLogGroup.Arn
@@ -490,6 +506,8 @@ Resources:
           ROMAN_BUCKET: !Ref DataBucket
           JOBS_PER_DAY: !Ref JobsPerDay
           MAX_BUDGET_GB: !Ref MaxBudgetGb
+          PUBLIC_RENDERING: !Ref PublicRendering
+          SITE_DOMAIN: !Ref SiteDomain
       Policies:
         - !Ref ApiPolicy          # a managed policy: SAM attaches it by ARN, nothing inline
       Events:
@@ -498,6 +516,16 @@ Resources:
         Get: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/api/jobs/{id}"}}
         Cancel: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/api/jobs/{id}/cancel"}}
         Me: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /api/me}}
+        PublicSubmit:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /api/public/jobs, Auth: {Authorizer: NONE}}
+        PublicGet:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/api/public/jobs/{id}", Auth: {Authorizer: NONE}}
+        PublicCancel:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/api/public/jobs/{id}/cancel",
+                       Auth: {Authorizer: NONE}}
         Health:
           Type: HttpApi
           Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /api/health, Auth: {Authorizer: NONE}}
@@ -515,6 +543,9 @@ Resources:
           - Effect: Allow                                       # presigned URLs for member exports
             Action: s3:GetObject
             Resource: !Sub "${DataBucket.Arn}/members/*"
+          - Effect: Allow                                       # local coverage for public renders
+            Action: s3:GetObject
+            Resource: !Sub "${DataBucket.Arn}/data/catalog/local_cells.json"
 
   ApiLogGroup:
     Type: AWS::Logs::LogGroup
@@ -617,6 +648,9 @@ Resources:
           - Effect: Allow
             Action: [s3:PutObject, s3:GetObject]
             Resource: [!Sub "${DataBucket.Arn}/data/*", !Sub "${DataBucket.Arn}/members/*"]
+          - Effect: Allow                                       # tag class=public (30-day lifecycle)
+            Action: s3:PutObjectTagging
+            Resource: !Sub "${DataBucket.Arn}/data/skybox/*"
           - Effect: Allow                                       # HEAD of a missing object gives 404, not 403
             Action: s3:ListBucket
             Resource: !GetAtt DataBucket.Arn
