@@ -481,7 +481,11 @@ Resources:
       SupportedIdentityProviders: [COGNITO]
       CallbackURLs: !Ref CallbackUrls
       LogoutURLs: !Ref CallbackUrls
-      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+      # Security review A10 (2026-12-11): refresh token rotation. Each refresh at the token endpoint
+      # (the app's only refresh path) returns a new refresh token; the old one stays valid 60 s for
+      # parallel renewals. Cognito refuses ALLOW_REFRESH_TOKEN_AUTH with rotation, and with no
+      # ExplicitAuthFlows it adds none (checked on a probe client), so there is no direct API sign-in.
+      RefreshTokenRotation: {Feature: ENABLED, RetryGracePeriodSeconds: 60}
       PreventUserExistenceErrors: ENABLED
       AccessTokenValidity: 1
       IdTokenValidity: 1
