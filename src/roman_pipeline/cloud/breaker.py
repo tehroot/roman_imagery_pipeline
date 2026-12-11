@@ -12,16 +12,19 @@ import copy
 import json
 import os
 
-BREAKER = "rp-emergency-api"
+BREAKER = "rp-emergency-api"            # all of /api/*: the API-request alarm level 2 and the budget
+BREAKER_PUBLIC = "rp-emergency-public"   # /api/public/* only: the API-request alarm level 1
 BLOCK = {"Block": {"CustomResponse": {"ResponseCode": 503, "CustomResponseBodyKey": "rp-busy"}}}
 KEEP = ("DefaultAction", "VisibilityConfig", "Description", "CaptchaConfig", "ChallengeConfig", "TokenDomains",
         "AssociationConfig", "DataProtectionConfig", "OnSourceDDoSProtectionConfig", "ApplicationConfig",
         "CustomResponseBodies")
 
 
-def should_trip(event: dict) -> bool:
+def should_trip(event: dict) -> str | None:
+    """The rule to set to Block, or None. The public alarm blocks /api/public/ only; the other alarm,
+    the budget and a manual {"trip": true} block all of /api/ ({"trip": "public"}: the public rule)."""
     if event.get("trip"):
-        return True
+        return BREAKER_PUBLIC if event["trip"] == "public" else BREAKER
     for r in event.get("Records") or []:
         msg = (r.get("Sns") or {}).get("Message") or ""
         try:
@@ -29,18 +32,18 @@ def should_trip(event: dict) -> bool:
         except ValueError:
             d = None
         if isinstance(d, dict) and d.get("NewStateValue") == "ALARM":
-            return True
+            return BREAKER_PUBLIC if str(d.get("AlarmName", "")).endswith("public-breaker") else BREAKER
         if "AWS Budget Notification" in msg or "Budget Name" in msg:
-            return True
-    return False
+            return BREAKER
+    return None
 
 
-def blocked_rules(rules: list[dict]) -> tuple[list[dict], bool]:
-    """The rules with the breaker rule set to Block; False if there is no breaker rule."""
+def blocked_rules(rules: list[dict], name: str = BREAKER) -> tuple[list[dict], bool]:
+    """The rules with the named breaker rule set to Block; False if there is no such rule."""
     out, found = [], False
     for r in rules:
         r = copy.deepcopy(r)
-        if r["Name"] == BREAKER:
+        if r["Name"] == name:
             r.pop("Action", None)
             r["Action"] = copy.deepcopy(BLOCK)
             found = True
@@ -49,22 +52,22 @@ def blocked_rules(rules: list[dict]) -> tuple[list[dict], bool]:
 
 
 def handler(event: dict, context=None) -> dict:
-    if not should_trip(event):
+    name = should_trip(event)
+    if not name:
         return {"tripped": False, "reason": "not an alarm or budget message"}
     import boto3
 
     arn = os.environ["WEB_ACL_ARN"]
-    name, wid = arn.split("/")[-2], arn.split("/")[-1]
+    acl_name, wid = arn.split("/")[-2], arn.split("/")[-1]
     waf = boto3.client("wafv2", region_name="us-east-1")
-    got = waf.get_web_acl(Name=name, Scope="CLOUDFRONT", Id=wid)
+    got = waf.get_web_acl(Name=acl_name, Scope="CLOUDFRONT", Id=wid)
     acl = got["WebACL"]
-    rules, found = blocked_rules(acl["Rules"])
-    if not found:
-        print(f"ERROR breaker rule {BREAKER} missing in {name}")
-        return {"tripped": False, "reason": "breaker rule missing"}
+    rules, found = blocked_rules(acl["Rules"], name)
+    if not found:      # fail loudly: the Lambda error alarm mails the owner (security review A9)
+        raise RuntimeError(f"breaker rule {name} missing in the web ACL")
     if event.get("dryrun"):
         return {"tripped": False, "dryrun": True, "rules": len(rules)}
     upd = {k: acl[k] for k in KEEP if acl.get(k) not in (None, "")}
-    waf.update_web_acl(Name=name, Scope="CLOUDFRONT", Id=wid, LockToken=got["LockToken"], Rules=rules, **upd)
-    print(f"BREAKER TRIPPED: {BREAKER} set to Block in {name}")
-    return {"tripped": True}
+    waf.update_web_acl(Name=acl_name, Scope="CLOUDFRONT", Id=wid, LockToken=got["LockToken"], Rules=rules, **upd)
+    print(f"BREAKER TRIPPED: {name} set to Block in {acl_name}")
+    return {"tripped": True, "rule": name}

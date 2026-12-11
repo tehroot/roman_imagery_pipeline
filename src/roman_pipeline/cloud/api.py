@@ -77,6 +77,42 @@ def _public_state(c) -> str:
     return "open"
 
 
+def _origin_ok(event: dict) -> bool:
+    """CloudFront adds X-Origin-Verify (stack parameter OriginSecret) to every API request. Without it
+    a request came around CloudFront and the WAF (the API custom domain answers directly too).
+    ORIGIN_CHECK: off | log (count and log only) | enforce (refuse)."""
+    import hmac
+
+    secret = os.environ.get("ORIGIN_SECRET", "")
+    if not secret or os.environ.get("ORIGIN_CHECK", "off") == "off":
+        return True
+    got = (event.get("headers") or {}).get("x-origin-verify") or ""
+    ok = hmac.compare_digest(got.encode(), secret.encode())
+    if not ok:
+        print("ORIGIN_CHECK request without the CloudFront origin header")
+    return ok or os.environ.get("ORIGIN_CHECK") != "enforce"
+
+
+def _int(v, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(str(v)))) if v is not None else default
+    except ValueError:
+        raise jobs.JobError("limit must be an integer") from None
+
+
+def _ip_key(ip: str) -> str:
+    """The per-address limit key: an IPv6 address counts by its /64 network (one subscriber)."""
+    import ipaddress
+
+    try:
+        a = ipaddress.ip_address(ip)
+        if a.version == 6:
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    except ValueError:
+        pass
+    return ip
+
+
 def _client_ip(event: dict) -> str:
     """The viewer's address. Through the site (CloudFront): the last X-Forwarded-For entry that is
     not the connecting CloudFront address (CloudFront appends the viewer's address; entries the
@@ -146,7 +182,10 @@ def _public(event: dict, method: str, parts: list) -> dict:
             raise jobs.JobError("body must be an object with a spec object")
         if body.get("kind", "skybox") not in jobs.PUBLIC_KINDS:
             raise jobs.JobError("public rendering supports kind skybox only")
-        spec = {k: v for k, v in body["spec"].items() if k not in ("fetch", "budget_gb")}
+        if isinstance(body["spec"].get("profile"), dict):
+            raise jobs.JobError("public rendering supports preset profiles only")
+        # no band data files (large) for anonymous renders; local data only
+        spec = {k: v for k, v in body["spec"].items() if k not in ("fetch", "budget_gb", "bands")}
         if str(spec.get("telescope") or "roman").lower() != "roman":
             raise jobs.JobError("public rendering supports Roman data only")
         spec = jobs.check_spec("skybox", spec, jobs.PUBLIC)
@@ -156,7 +195,7 @@ def _public(event: dict, method: str, parts: list) -> dict:
             return _resp(400, {"error": NOT_LOCAL})
         item = jobs.new_job("skybox", spec, "public", "public", body.get("label", ""), now, jobs.PUBLIC)
         token, item["token_hash"] = jobs.new_token()
-        ip = hashlib.sha256(_client_ip(event).encode()).hexdigest()[:20]
+        ip = hashlib.sha256(_ip_key(_client_ip(event)).encode()).hexdigest()[:20]
         hour = int(now // 3600)
         extra = (f"q#ip#{ip}#{hour}", jobs.PUBLIC["per_ip_per_hour"], int(now + 7200))
         tier = _public_tier()
@@ -228,6 +267,8 @@ def handler(event: dict, context=None) -> dict:
 
 
 def _route(event: dict) -> dict:
+    if not _origin_ok(event):
+        return _resp(403, {"error": "forbidden"})
     method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
     path = (event.get("rawPath") or "/").rstrip("/")
     parts = path.split("/")[1:]  # ["api", "jobs", ...]
@@ -293,7 +334,7 @@ def _route(event: dict) -> dict:
     if len(parts) == 2 and method == "GET":
         q = event.get("queryStringParameters") or {}
         owner = q.get("owner") if who["admin"] and q.get("owner") else who["sub"]
-        return _resp(200, {"jobs": [jobs.view(i, admin=who["admin"]) for i in c.list_jobs(owner, int(q.get("limit", 50)))]})
+        return _resp(200, {"jobs": [jobs.view(i, admin=who["admin"]) for i in c.list_jobs(owner, _int(q.get("limit"), 50, 1, 200))]})
     item = c.get_job(parts[2]) if len(parts) >= 3 and parts[2].startswith("j") else None
     if item is None or (item["owner"] != who["sub"] and not who["admin"]):
         return _resp(404, {"error": "no such job"})

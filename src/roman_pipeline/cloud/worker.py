@@ -132,6 +132,11 @@ class Worker:
             item = self.cloud.claim(jid, self.name, time.time())
             if item is not None:
                 return self.run(item)
+            try:      # a cancelled job whose worker stopped would block the queue (security review A6)
+                if self.cloud.end_cancelled(jid, time.time()):
+                    log.info("cloud job %s: ended as cancelled (cancel flag, expired lease)", jid)
+            except Exception:  # noqa: BLE001
+                log.warning("end_cancelled failed for %s", jid, exc_info=True)
         return None
 
     # --- one job ------------------------------------------------------------------------
@@ -271,10 +276,14 @@ class Worker:
                  "h": req.get("height_arcmin"), "scale": req.get("scale_arcsec"), "created": time.time()}
         if info.get("mode"):  # a composite
             entry.update({"kind": "composite", "base": info.get("base"), "top": info.get("top")})
+        marker = d / f"{info['key']}.public"     # local copy of a public-only render: cleaned up like S3
         if getattr(self, "public", False) and new == len(names):    # files tagged class=public: they expire
             from .jobs import PUBLIC_RESULT_DAYS
 
             entry["expires"] = entry["created"] + PUBLIC_RESULT_DAYS * 86400
+            marker.touch()
+        elif not getattr(self, "public", False):
+            marker.unlink(missing_ok=True)         # a member uses it too: keep it
         return files, entry
 
     def fetch_render(self, key: str) -> None:
@@ -316,7 +325,11 @@ def run_skybox(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
     from ..skybox import render_box, snap_request
 
     if getattr(w, "public", False):   # again here (the API forces it too): no downloads, no MAST partial reads
-        spec = {**spec, "budget_gb": 0, "fetch": False}
+        spec = {**spec, "budget_gb": 0, "fetch": False, "bands": False}
+    from ..diskguard import check as disk_check
+
+    # Renders write to the data disk too (security review A2): the same stop as for downloads.
+    disk_check(w.cfg.root, 0, what="Renders")
     req = _box_request(spec)
     if spec.get("snap", True):        # as the local API: a grid-aligned box, for render-cache hits
         req = snap_request(req)

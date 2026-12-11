@@ -397,7 +397,9 @@ def cloud_publish_manifest(force: bool = typer.Option(False, help="Upload all fi
 
     cfg, man = _ctx()
     cloud = Cloud(client_config=worker_client_config())
-    _print({**publish(cloud, man, force=force), **publish_hips(cloud, cfg)})
+    from .cloud.publish import cleanup_public_renders
+
+    _print({**publish(cloud, man, force=force), **publish_hips(cloud, cfg), **cleanup_public_renders(cfg)})
 
 
 if __name__ == "__main__":

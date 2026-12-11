@@ -229,6 +229,31 @@ class Cloud:
                 return ids
         return []
 
+    def end_cancelled(self, jid: str, now: float) -> bool:
+        """A job with the cancel flag whose lease expired (its worker stopped): end it as cancelled,
+        out of the dispatch index, and release its active slot. claim() never takes such a job, and
+        a job left in the index would block the classes after it (poll returns the first class with
+        ids). True when this call ended it."""
+        it = self.get_job(jid)
+        if not it or not it.get("cancel") or it.get("status") != "running":
+            return False
+        upd = {"TableName": self.table_name, "Key": {"id": jid},
+               "UpdateExpression": "SET #s = :c, finished = :t, stage = :c, #ttl = :ttl REMOVE dispatch",
+               "ConditionExpression": "attribute_exists(cancel) AND #s = :r AND lease_until < :t",
+               "ExpressionAttributeNames": {"#s": "status", "#ttl": "ttl"},
+               "ExpressionAttributeValues": {":c": "cancelled", ":r": "running", ":t": _dec(now),
+                                             ":ttl": _ttl(now, it.get("owner"))}}
+        try:
+            if it.get("counted") and it.get("owner"):
+                self.ddb.transact_write_items(TransactItems=[{"Update": upd}, self._release(it["owner"])])
+            else:
+                self.table.update_item(**{k: v for k, v in upd.items() if k != "TableName"})
+            return True
+        except ClientError as e:
+            if _cond_failed(e) or _tx_cond_failed(e):
+                return False
+            raise
+
     def claim(self, jid: str, worker: str, now: float, lease_s: float = LEASE_S) -> dict | None:
         """Take a job: queued, or running with an expired lease; never one with a cancel flag.
         Adds 1 to attempts (the fencing token). Returns the new item, or None if another worker

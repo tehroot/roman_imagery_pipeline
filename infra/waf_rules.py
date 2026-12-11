@@ -6,13 +6,16 @@ it (docs/region-lock-design.md). This script keeps the rules named "rp-..." equa
 below and leaves every other rule (the plan's AWS managed groups) as it is.
 
     uv run python infra/waf_rules.py                       # show the differences, change nothing
+    uv run python infra/waf_rules.py --apply               # apply, keeping the current mode
     uv run python infra/waf_rules.py --apply --mode count  # rules count matches, block nothing
     uv run python infra/waf_rules.py --apply --mode block  # rules block
-    uv run python infra/waf_rules.py --breaker reset       # the API circuit breaker back to Count
+    uv run python infra/waf_rules.py --apply --breaker reset   # both breaker rules back to Count
 
 The web ACL comes from the stack parameter CloudFrontWebAclArn (stack roman-sky). AWS profile:
---profile (default roman). The circuit breaker rule (rp-emergency-api) keeps its current action:
-only the breaker Lambda sets Block, and only --breaker reset sets Count.
+--profile (default roman). Without --mode the blocking rules keep their current mode (security review
+A5: a reset must never weaken the region lock). The breaker rules (rp-emergency-public,
+rp-emergency-api) keep their current action: only the breaker Lambda sets Block, and only
+--breaker reset sets Count.
 """
 
 from __future__ import annotations
@@ -26,9 +29,12 @@ import sys
 COUNTRIES = ["CN", "HK", "MO", "CU", "IR", "KP", "RU", "VE", "BY"]
 UA_REGIONS = ["UA-43", "UA-40", "UA-14", "UA-09", "UA-23", "UA-65"]
 GUARDED = ["/api/", "/members/"]      # anonymizer list: compute and downloads only
-API_RATE_PER_5_MIN = 300               # per client IP
+API_RATE_PER_5_MIN = 300               # per client IP, /api/*
+SITE_RATE_PER_5_MIN = 6000             # per client IP, the whole site (about 20/s; map panning stays below)
+PUBLIC_SUBMIT_PER_5_MIN = 10           # per client IP, POST /api/public/jobs (WAF minimum; the API: 5/hour)
 PRIORITY_BASE = 10                     # after the plan's rules (0, 1, 2, ...)
 BREAKER = "rp-emergency-api"
+BREAKER_PUBLIC = "rp-emergency-public"
 
 BODIES = {
     "rp-region": {"ContentType": "TEXT_PLAIN", "Content": "This service is not available in your region."},
@@ -55,7 +61,13 @@ def _block(code: int, body: str) -> dict:
     return {"Block": {"CustomResponse": {"ResponseCode": code, "CustomResponseBodyKey": body}}}
 
 
-def desired(mode: str, breaker_action: dict | None) -> list[dict]:
+def _method(m: str) -> dict:
+    return {"ByteMatchStatement": {"SearchString": m.encode(), "FieldToMatch": {"Method": {}},
+                                   "TextTransformations": [{"Priority": 0, "Type": "NONE"}],
+                                   "PositionalConstraint": "EXACTLY"}}
+
+
+def desired(mode: str, breaker_action: dict | None, public_breaker_action: dict | None = None) -> list[dict]:
     """The rp- rules. mode: "count" or "block" for the blocking rules."""
     act = (lambda code, body: _block(code, body)) if mode == "block" else (lambda code, body: {"Count": {}})
     region_labels = [{"LabelMatchStatement": {"Scope": "LABEL", "Key": f"awswaf:clientip:geo:region:{r}"}}
@@ -69,11 +81,22 @@ def desired(mode: str, breaker_action: dict | None) -> list[dict]:
          "Action": {"Count": {}}},
         {"Name": "rp-block-regions", "Statement": {"OrStatement": {"Statements": region_labels}},
          "Action": act(403, "rp-region")},
+        {"Name": "rp-site-rate",
+         "Statement": {"RateBasedStatement": {"Limit": SITE_RATE_PER_5_MIN, "EvaluationWindowSec": 300,
+                                              "AggregateKeyType": "IP"}},
+         "Action": act(429, "rp-rate")},
+        {"Name": BREAKER_PUBLIC, "Statement": _starts("/api/public/"),
+         "Action": public_breaker_action or {"Count": {}}},
         {"Name": BREAKER, "Statement": _starts("/api/"),
          "Action": breaker_action or {"Count": {}}},
         {"Name": "rp-api-rate",
          "Statement": {"RateBasedStatement": {"Limit": API_RATE_PER_5_MIN, "EvaluationWindowSec": 300,
                                               "AggregateKeyType": "IP", "ScopeDownStatement": _starts("/api/")}},
+         "Action": act(429, "rp-rate")},
+        {"Name": "rp-public-rate",
+         "Statement": {"RateBasedStatement": {
+             "Limit": PUBLIC_SUBMIT_PER_5_MIN, "EvaluationWindowSec": 300, "AggregateKeyType": "IP",
+             "ScopeDownStatement": {"AndStatement": {"Statements": [_starts("/api/public/jobs"), _method("POST")]}}}},
          "Action": act(429, "rp-rate")},
         {"Name": "rp-anonymizers",
          "Statement": {"ManagedRuleGroupStatement": {"VendorName": "AWS", "Name": "AWSManagedRulesAnonymousIpList",
@@ -101,7 +124,7 @@ def main() -> int:
     ap.add_argument("--profile", default="roman")
     ap.add_argument("--stack", default="roman-sky")
     ap.add_argument("--apply", action="store_true", help="write the changes (default: show them only)")
-    ap.add_argument("--mode", choices=["count", "block"], default="count")
+    ap.add_argument("--mode", choices=["count", "block"], help="default: the current mode of the web ACL")
     ap.add_argument("--breaker", choices=["reset"], help="set rp-emergency-api back to Count")
     a = ap.parse_args()
 
@@ -121,9 +144,12 @@ def main() -> int:
     others = [r for r in acl["Rules"] if not r["Name"].startswith("rp-")]
     mine = {r["Name"]: r for r in acl["Rules"] if r["Name"].startswith("rp-")}
     br = mine.get(BREAKER, {}).get("Action")
+    brp = mine.get(BREAKER_PUBLIC, {}).get("Action")
     if a.breaker == "reset":
-        br = {"Count": {}}
-    want = desired(a.mode, br)
+        br = brp = {"Count": {}}
+    mode = a.mode or ("block" if "Block" in (mine.get("rp-block-countries", {}).get("Action") or {}) else "count")
+    print(f"mode: {mode}{'' if a.mode else ' (current)'}")
+    want = desired(mode, br, brp)
     if any(r["Priority"] >= PRIORITY_BASE for r in others):
         print("a rule of the plan uses priority >= %d; raise PRIORITY_BASE first" % PRIORITY_BASE)
         return 1

@@ -26,12 +26,13 @@ def free_gb(path: str | os.PathLike) -> float:
     return st.f_bavail * st.f_frsize / 1e9
 
 
-def check(path: str | os.PathLike, need_bytes: int = 0, min_free_gb: float | None = None) -> None:
+def check(path: str | os.PathLike, need_bytes: int = 0, min_free_gb: float | None = None,
+          what: str = "MAST downloads") -> None:
     """Raise DiskFull when the file system of `path` would have less than min_free_gb free
     after need_bytes more (default: MIN_FREE_GB, read at call time; tests set it to 0)."""
     if min_free_gb is None:
         min_free_gb = MIN_FREE_GB
     free = free_gb(path)
     if free - need_bytes / 1e9 < min_free_gb:
-        raise DiskFull(f"MAST downloads are paused: the data file system has {free:.0f} GB free "
+        raise DiskFull(f"{what} are paused: the data file system has {free:.0f} GB free "
                        f"(minimum {min_free_gb:.0f} GB)")

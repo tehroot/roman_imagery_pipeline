@@ -42,7 +42,7 @@ MEMBER = {"tier": "member", "jobs_per_day": 50, "active_jobs": 3, "max_budget_gb
 # Anonymous public renders (owner decisions 2026-12-11): skybox only, local data only (budget 0:
 # no downloads, no MAST partial reads), member box limits, 5 min, the lowest priority.
 PUBLIC = {"tier": "public", "jobs_per_day": 1000, "active_jobs": 20, "max_budget_gb": 0.0,
-          "max_export_side": 16384, "max_upload_bytes": 2 * 10**9, "per_ip_per_hour": 5,
+          "max_export_side": 16384, "max_upload_bytes": 300 * 10**6, "per_ip_per_hour": 5,
           "runtime_s": {"skybox": 300}}
 PUBLIC_KINDS = ("skybox",)
 PUBLIC_RESULT_DAYS = 30     # S3 lifecycle on the tag class=public (infra/template.yaml)

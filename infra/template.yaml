@@ -67,6 +67,20 @@ Parameters:
     Description: >
       The Cognito web ACL's region rules (sign-in and sign-up pages). count: match and log only (the
       first day); block: refuse. The CloudFront rules have their own switch (infra/waf_rules.py --mode).
+  OriginSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: >
+      Value of the X-Origin-Verify header that CloudFront adds to API requests (security review A1:
+      the API custom domain also answers directly, around CloudFront and the WAF). Random, 32+ chars.
+  OriginCheck:
+    Type: String
+    Default: "off"
+    AllowedValues: ["off", log, enforce]
+    Description: >
+      The API Lambda's check of X-Origin-Verify. log: count and log requests without it; enforce:
+      refuse them (403). Order: deploy with log, confirm CloudFront sends it, then enforce.
   PublicJobsPerDay:
     Type: Number
     Default: 1000
@@ -97,6 +111,7 @@ Conditions:
   HasWebAcl: !And [!Condition UseCloudFront, !Not [!Equals [!Ref CloudFrontWebAclArn, ""]]]
   RegionLockBlock: !Equals [!Ref RegionLockMode, block]
   HasBreaker: !And [!Condition HasWebAcl, !Condition HasBudgetEmail]
+  HasOriginSecret: !Not [!Equals [!Ref OriginSecret, ""]]
   HasAuthDomain: !And [!Not [!Equals [!Ref AuthDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
 
 Globals:
@@ -228,6 +243,10 @@ Resources:
             DomainName: !If [HasSiteDomain, !GetAtt ApiDomain.RegionalDomainName,
                              !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"]
             CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
+            OriginCustomHeaders: !If
+              - HasOriginSecret
+              - [{HeaderName: X-Origin-Verify, HeaderValue: !Ref OriginSecret}]
+              - !Ref AWS::NoValue
           # CDS HiPS sky surveys (DSS, 2MASS, Pan-STARRS, WISE, Mellinger), cached here: the tiles are
           # slow from Strasbourg. No Origin Shield (not in the CloudFront flat-rate Pro plan).
           - Id: cds
@@ -539,6 +558,8 @@ Resources:
           PUBLIC_RENDERING: !Ref PublicRendering
           PUBLIC_JOBS_PER_DAY: !Ref PublicJobsPerDay
           SITE_DOMAIN: !Ref SiteDomain
+          ORIGIN_SECRET: !Ref OriginSecret
+          ORIGIN_CHECK: !Ref OriginCheck
       Policies:
         - !Ref ApiPolicy          # a managed policy: SAM attaches it by ARN, nothing inline
       Events:
@@ -863,24 +884,63 @@ Resources:
           Subscribers: [{SubscriptionType: SNS, Address: !Ref BreakerTopic},
                         {SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
 
-  RequestsBreakerAlarm:
+  # Security review A3: the breaker counts API requests (API Gateway), not all site requests (a flood of
+  # static requests costs nothing on the flat-rate plan and must not shut the API). Level 1 blocks
+  # /api/public/ only, level 2 all of /api/ (cloud/breaker.py).
+  ApiPublicBreakerAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasBreaker
     Properties:
-      AlarmName: !Sub "${AWS::StackName}-requests-breaker"
+      AlarmName: !Sub "${AWS::StackName}-api-public-breaker"
       AlarmDescription: >
-        CloudFront requests above 200,000 in 15 minutes (owner, 2026-12-11): the breaker blocks /api/*;
-        reset with infra/waf_rules.py --breaker reset.
-      Namespace: AWS/CloudFront
-      MetricName: Requests
-      Dimensions: [{Name: DistributionId, Value: !Ref Distribution}, {Name: Region, Value: Global}]
+        API requests above 20,000 in 15 minutes: the breaker blocks /api/public/ (members keep the API).
+        Reset with infra/waf_rules.py --apply --breaker reset.
+      Namespace: AWS/ApiGateway
+      MetricName: Count
+      Dimensions: [{Name: ApiId, Value: !Ref HttpApi}]
       Statistic: Sum
       Period: 900
       EvaluationPeriods: 1
-      Threshold: 200000
+      Threshold: 20000
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref BreakerTopic, !Ref AlarmTopic]
+
+  ApiBreakerAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBreaker
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-api-breaker"
+      AlarmDescription: >
+        API requests above 60,000 in 15 minutes: the breaker blocks all of /api/ (503); the site stays up.
+        Reset with infra/waf_rules.py --apply --breaker reset.
+      Namespace: AWS/ApiGateway
+      MetricName: Count
+      Dimensions: [{Name: ApiId, Value: !Ref HttpApi}]
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 60000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref BreakerTopic, !Ref AlarmTopic]
+
+  BreakerErrorAlarm:              # security review A9: a breaker that fails must not fail silently
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBreaker
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-breaker-error"
+      AlarmDescription: The circuit-breaker Lambda failed; the API may not be protected.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref BreakerFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
 
   # --- alarms (F8): e-mail through one topic to the budget address ------------------------------
   AlarmTopic:

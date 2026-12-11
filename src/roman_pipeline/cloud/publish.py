@@ -189,3 +189,26 @@ def publish_hips(cloud, cfg, workers: int = 16) -> dict:
         tmp.replace(state_p)
     gone = sorted(set(state) - set(now_files))
     return {"hips_uploaded": done, "hips_files": len(now_files), "hips_removed_locally": len(gone)}
+
+
+# --- local copies of public renders (security review A2) ----------------------------------------
+
+def cleanup_public_renders(cfg, days: int = 30, now: float | None = None) -> dict:
+    """Delete the C240's local copy of renders that only public jobs made (marker <key>.public in
+    products/skybox, written by the worker), after `days`, as the S3 lifecycle does for their
+    uploaded files. A member job that uses the same render removes the marker, so it stays."""
+    import time as _t
+
+    now = now or _t.time()
+    d = Path(cfg.products_dir) / "skybox"
+    removed, freed = 0, 0
+    for m in sorted(d.glob("*.public")) if d.is_dir() else []:
+        if now - m.stat().st_mtime < days * 86400:
+            continue
+        key = m.name[: -len(".public")]
+        for f in d.glob(f"{key}*"):
+            if f.is_file() and f.name.split(".")[0].split("_")[0] == key:
+                freed += f.stat().st_size
+                f.unlink(missing_ok=True)
+        removed += 1
+    return {"public_renders_removed": removed, "public_bytes_freed": freed}

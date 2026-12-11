@@ -814,3 +814,62 @@ def test_monitor_sees_waiting_jobs_of_every_class(aws):
     now = time.time()
     aws.table.put_item(Item={"id": "jp", "dispatch": "p", "lease_until": int(now - 10)})
     assert monitor.check(aws.table, now)["waiting"] is True
+
+
+# --- security review 2026-12-11, batch 1 ------------------------------------------------------------
+
+def test_origin_check_off_log_enforce(public, monkeypatch):
+    monkeypatch.setenv("ORIGIN_SECRET", "s3cret-value")
+    monkeypatch.setenv("ORIGIN_CHECK", "log")
+    assert call("GET", "/api/health")[0] == 200                   # log: counted, not refused
+    monkeypatch.setenv("ORIGIN_CHECK", "enforce")
+    assert call("GET", "/api/health")[0] == 403
+    e = ev("GET", "/api/health")
+    e["headers"] = {"x-origin-verify": "s3cret-value"}
+    assert api.handler(e)["statusCode"] == 200
+    e["headers"] = {"x-origin-verify": "wrong"}
+    assert api.handler(e)["statusCode"] == 403
+
+
+def test_public_spec_filter_and_ipv6_key(public):
+    code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": {**PUB_SPEC, "profile": {"mode": "rgb"}}})
+    assert code == 400 and "preset" in v["error"]
+    code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": {**PUB_SPEC, "bands": True}})
+    assert code == 202 and not json.loads(raw(public, v["id"])["spec"]).get("bands")
+    assert api._ip_key("2001:db8:1:2:aaaa::1") == api._ip_key("2001:db8:1:2:bbbb::9") == "2001:db8:1:2::/64"
+    assert api._ip_key("203.0.113.7") == "203.0.113.7"
+    assert jobs.PUBLIC["max_upload_bytes"] == 300 * 10**6
+    assert call("GET", "/api/jobs", MEMBER, query={"limit": "abc"})[0] == 400
+
+
+def test_cancelled_job_of_a_dead_worker_is_ended_and_frees_the_queue(aws):
+    jid = submit()
+    now = time.time()
+    item = aws.claim(jid, "w1", now)
+    assert item is not None
+    aws.request_cancel(jid, now)                                     # running: the cancel flag only
+    later = now + 3600                                               # the lease expired, the worker is gone
+    assert aws.claim(jid, "w2", later) is None
+    assert aws.end_cancelled(jid, later)
+    it = raw(aws, jid)
+    assert it["status"] == "cancelled" and "dispatch" not in it
+    assert aws.counter(f"a#{MEMBER['sub']}") == 0
+    assert aws.poll(later) == []
+
+
+def test_cleanup_of_local_public_renders(tmp_path):
+    import os
+
+    from roman_pipeline.cloud import publish as pub
+
+    cfg = Config(root=tmp_path)
+    d = cfg.products_dir / "skybox"
+    d.mkdir(parents=True)
+    for k in ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"):
+        for ext in (".png", ".json", "_bands.bin"):
+            (d / f"{k}{ext}").write_bytes(b"x" * 10)
+    (d / "aaaaaaaaaaaaaaaa.public").touch()
+    os.utime(d / "aaaaaaaaaaaaaaaa.public", (1, 1))                  # old public-only render
+    r = pub.cleanup_public_renders(cfg, days=30)
+    assert r["public_renders_removed"] == 1 and r["public_bytes_freed"] == 30
+    assert not (d / "aaaaaaaaaaaaaaaa.png").exists() and (d / "bbbbbbbbbbbbbbbb.png").exists()
