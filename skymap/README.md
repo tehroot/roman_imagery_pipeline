@@ -609,9 +609,9 @@ From the post-deploy security review (no Critical or High in the app):
 - Not changed (Info): the console globals (`window.aladin`, `__skyPerf`,
   `__skyPick`, `__zipPartBytes`), `?outlines=all`, the Aladin context menu, no
   nonce (PKCE and state protect the code flow).
-- The proposed CDS path filter on `/hips-cds/*` (API session, CloudFront; not
-  live on 2026-12-11) must permit the five survey bases in `SURVEY_HIPS` (`src/SkyView.tsx`) and their
-  `properties`, `Moc.fits`, `Norder*/Allsky.*` and `Norder*/Dir*/Npix*.*`.
+- The CDS path filter on `/hips-cds/*` (API session, CloudFront; live since
+  `2919810`) permits the five survey bases in `SURVEY_HIPS` (`src/SkyView.tsx`) and their
+  `properties`, `Moc.fits`, `Norder*/Allsky.*` and `Norder*/Dir*/Npix*.*` only.
   A change of the survey list needs the filter change in the same release.
 - Test: path rules on good and bad values (other host, `//`, `javascript:`,
   `..`, query); 25 of 25 live entries pass; a crafted `?error_description`
@@ -619,6 +619,37 @@ From the post-deploy security review (no Critical or High in the app):
   the state is in `sessionStorage` only.
 - Test (2026-12-11): all 10 steps with the card inside the window and the
   ring on its part; Esc closes; the offer becomes "Tour"; no page errors.
+
+### FITS of a render (2026-12-11)
+
+A FITS button on each finished render (the own render rows, the stored
+renders list, the shared renders list and the shared render card) gives the
+science values of the render: float32 in MJy/sr on the render's own pixel
+grid and WCS (north up, TAN, row 0 = south), one image extension per filter
+(`EXTNAME` = filter), header `RENDKEY`; no stretch, no hole filling (NaN).
+Backend: commit `bbff188` (pipeline session).
+
+- Local API (`src/fits.ts`, `skybox.startRenderFits`): `POST
+  /renders/{key}/fits` starts a job; the app follows `GET /jobs/{id}` and
+  links `/files/<key>.fits` (`application/fits`). A second request answers at
+  once (`cached`). 404 "no such render on this host": the row says so.
+- Site, signed-in members: a cloud job `{"kind": "export", "spec":
+  {"render": key}}`; it counts toward `jobs_per_day` and `active_jobs`. The
+  result file URL is presigned (S3, 15 minutes; `application/fits`, so a
+  click downloads it as `<key>.fits`). It is
+  an `https` link that the browser opens; the app never loads it, so the CSP
+  needs no change. After 10 minutes the button asks the same job again
+  (`GET /api/jobs/{id}`) for a new link; it starts no second job. A failed
+  job starts a new job at the next click.
+- Anonymous visitors get no FITS button (public jobs are skybox only).
+- The state is per render key and outside React (`useSyncExternalStore`):
+  the row and the card of one render show one state, and a job continues when
+  its row leaves the page. A click while a job runs does nothing.
+- Test (dev server, local API): the shared row of `2716747e3c5ccceb` gave
+  `FITS (4 MB)` -> `/skybox-api/files/2716747e3c5ccceb.fits`; the card
+  showed the same link. Member path with mocked `/api/jobs` answers: queue
+  and progress text, done link, 404 text, failed job then a new job, new
+  link from the same job after 10 minutes; one POST per click.
 
 ### Member login (Phase 1c, first step: 2026-12-11)
 

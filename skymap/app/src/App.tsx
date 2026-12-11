@@ -6,6 +6,7 @@ import * as batchLib from './batch'
 import * as zipdl from './zipdl'
 import * as auth from './auth'
 import * as gallery from './gallery'
+import * as fits from './fits'
 import { Tour, type TourStep } from './Tour'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
@@ -321,6 +322,8 @@ export default function App() {
   // public job API (local data only, lower priority than members).
   const publicRender = publicMode && member == null && cloud != null && cloud.public !== 'closed'
   const renderMode: 'local' | 'member' | 'public' | null = !publicMode ? 'local' : cloudMode ? 'member' : publicRender ? 'public' : null
+  // FITS of a render: the local API, or a cloud job for a signed-in member (not for anonymous visitors)
+  const fitsMode: fits.FitsMode | null = renderMode === 'local' ? 'local' : member ? 'member' : null
   const renderModeRef = useRef(renderMode)
   useEffect(() => {
     renderModeRef.current = renderMode
@@ -1086,9 +1089,10 @@ export default function App() {
             removeExport={removeExport}
             openCompare={openCompare}
             goto={goto}
+            member={!!member}
           />
           )}
-          <SharedList shared={shared} ctl={sharedCtl} goto={goto} select={select} />
+          <SharedList shared={shared} ctl={sharedCtl} goto={goto} select={select} fitsMode={fitsMode} />
         </div>
         <div className="tab-body" hidden={tab !== 'coverage'}>
           <Now data={data} now={now} goto={goto} select={select} />
@@ -1226,7 +1230,7 @@ export default function App() {
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
         {touring && <Tour key={touring} steps={touring === 'render' ? renderTourSteps : tourSteps} onClose={() => setTouring(false)} openTab={tourTab} goto={tourGoto} />}
-        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} sharedCtl={sharedCtl} />}
+        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} sharedCtl={sharedCtl} fitsMode={fitsMode} />}
       </main>
     </div>
   )
@@ -2409,6 +2413,7 @@ function StoredList({ renders, setRenders, goto }: { renders: RenderJob[]; setRe
                         JSON
                       </a>
                     )}
+                    {s.kind === 'render' && <FitsButton k={s.key} mode="local" />}
                     {Object.entries(s.files ?? {}).map(([name, f]) => (
                       <a key={name} className="link-btn" href={skybox.fileUrl(f.url)} target="_blank" rel="noreferrer" title={skybox.fmtBytes(f.bytes)}>
                         {name}
@@ -2446,6 +2451,42 @@ interface SharedCtl {
   toggle: (s: gallery.SharedRender) => void
 }
 
+const FITS_HINT = 'Float32 science values in MJy/sr on the pixel grid of the render, one image extension per filter, no display stretch; NaN where there is no data.'
+
+/** FITS of one render: make it, then a link to the file. A cloud link is valid for 15 minutes; after 10 the button asks the job for a new one. */
+function FitsButton({ k, mode, card }: { k: string; mode: fits.FitsMode | null; card?: boolean }) {
+  const v = fits.useFits(k)
+  const [, redraw] = useState(0)
+  const cloudAt = v?.s === 'done' && v.job ? v.at : null
+  useEffect(() => {
+    if (cloudAt == null) return
+    const t = setTimeout(() => redraw((n) => n + 1), Math.max(0, cloudAt + fits.CLOUD_URL_TTL_MS - Date.now()) + 50)
+    return () => clearTimeout(t)
+  }, [cloudAt])
+  if (!mode) return null
+  const cls = card ? 'action' : 'link-btn'
+  if (v?.s === 'done' && fits.fresh(v))
+    return (
+      <a className={cls} href={v.url} target="_blank" rel="noreferrer" download={`${k}.fits`} title={FITS_HINT}>
+        {v.bytes ? `FITS (${skybox.fmtBytes(v.bytes)})` : 'FITS file'}
+      </a>
+    )
+  if (v?.s === 'working')
+    return (
+      <button className={cls} disabled>
+        FITS: {v.text}…
+      </button>
+    )
+  return (
+    <>
+      <button className={cls} onClick={() => fits.requestFits(k, mode)} title={FITS_HINT + (mode === 'member' && v?.s !== 'done' ? ' This is one cloud job: it counts toward your daily jobs.' : '')}>
+        {v?.s === 'done' ? 'FITS: new link' : card ? 'FITS (science values)' : 'FITS'}
+      </button>
+      {v?.s === 'error' && <span className="row-meta warn">FITS: {v.msg}</span>}
+    </>
+  )
+}
+
 function SharedImageButton({ s, ctl }: { s: gallery.SharedRender; ctl: SharedCtl }) {
   const on = !!ctl.on[s.key]
   return (
@@ -2456,7 +2497,7 @@ function SharedImageButton({ s, ctl }: { s: gallery.SharedRender; ctl: SharedCtl
 }
 
 /** The site catalogue of all finished renders (members, public and admin), newest first. */
-const SharedList = memo(function SharedList({ shared, ctl, goto, select }: { shared: gallery.SharedRender[]; ctl: SharedCtl; goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void }) {
+const SharedList = memo(function SharedList({ shared, ctl, goto, select, fitsMode }: { shared: gallery.SharedRender[]; ctl: SharedCtl; goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void; fitsMode: fits.FitsMode | null }) {
   const [n, setN] = useState(SHARED_PAGE)
   if (!shared.length) return null
   return (
@@ -2491,6 +2532,7 @@ const SharedList = memo(function SharedList({ shared, ctl, goto, select }: { sha
                 <a className="link-btn" href={gallery.sharedUrl(s.json)} target="_blank" rel="noreferrer">
                   JSON
                 </a>
+                <FitsButton k={s.key} mode={fitsMode} />
               </span>
             </div>
           </li>
@@ -2523,6 +2565,8 @@ const RenderPanel = memo(function RenderPanel(p: {
   removeExport: (id: string) => void
   openCompare: (pair: string) => void
   goto: (ra: number | null, dec: number | null, f?: number) => void
+  /** A member is signed in: FITS of the member's cloud renders. */
+  member: boolean
 }) {
   // pairs whose Roman and JWST renders are both done: the compare view can open
   const pairsDone = new Set<string>()
@@ -2623,6 +2667,9 @@ const RenderPanel = memo(function RenderPanel(p: {
                       <a className="link-btn" href={skybox.fileUrl(r.pngUrl.replace(/\.png$/, '.json'))} target="_blank" rel="noreferrer" title="Request, profile and WCS (provenance)">
                         JSON
                       </a>
+                    )}
+                    {r.status === 'done' && (r.key ?? r.result?.key) && (
+                      <FitsButton k={(r.key ?? r.result?.key)!} mode={r.publicToken ? null : r.cloud ? (p.member ? 'member' : null) : p.cloud ? null : 'local'} />
                     )}
                     {ended && (
                       <button className="link-btn" onClick={() => p.setRenders((rs) => rs.filter((x) => x.id !== r.id))}>
@@ -3446,7 +3493,7 @@ function GroupVisits({ ids, data, select }: { ids: string[]; data: SkyData; sele
   return <DepthVisits roman={[]} jwst={visits} select={select} />
 }
 
-function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender, sharedCtl }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean; sharedCtl: SharedCtl }) {
+function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender, sharedCtl, fitsMode }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean; sharedCtl: SharedCtl; fitsMode: fits.FitsMode | null }) {
   // the catalogued objects of a selected skycell
   const [cellObjects, setCellObjects] = useState<cat.CatObject[] | null>(null)
   const cellName = sel.kind === 'skycell' ? sel.item.skycell : null
@@ -3644,6 +3691,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
       {sel.kind === 'depth' && <DepthVisits roman={sel.item.roman} jwst={sel.item.jwst} select={select} />}
       {sel.kind === 'jwstGroup' && <GroupVisits ids={sel.item.visits} data={data} select={select} />}
       {sel.kind === 'shared' && sharedCtl.err?.key === sel.item.key && <p className="warn">{sharedCtl.err.msg}</p>}
+      {sel.kind === 'shared' && fitsMode && <p className="fine">FITS: science values in MJy/sr, without the display stretch of the PNG.</p>}
       {covering.length > 0 && (
         <div className="sel-imagery">
           <span className="fine">Pipeline imagery at this position:</span>
@@ -3698,6 +3746,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
             <a className="action" href={gallery.sharedUrl(sel.item.png)} target="_blank" rel="noreferrer">
               PNG
             </a>
+            <FitsButton k={sel.item.key} mode={fitsMode} card />
           </>
         )}
         {link && (
@@ -3953,6 +4002,17 @@ const Help = memo(function Help(p: {
           The finished renders of all visitors and members are shared: each has a violet outline on the map (layer &quot;Shared renders&quot;), and the
           Renders tab lists them, newest first. A click on an outline or a row shows the details; Show image puts the image on the map, and PNG and
           JSON download it. The list has no names or accounts. Public renders stay for 30 days; then they leave the list.{mode === 'local' ? ' Renders made here directly on the pipeline server are not shared.' : ''}
+        </p>
+      </details>
+      <details>
+        <summary>FITS files (science values)</summary>
+        <p>
+          The PNG of a render has a display stretch. For measurements, the FITS button of a finished render makes a FITS file on the same pixel grid
+          and WCS: float32 values in MJy/sr, one image extension per filter (EXTNAME is the filter), no stretch, NaN where there is no data. Row 0 is
+          south (FITS order); the PNG is flipped. The header RENDKEY gives the render key.
+          {mode === 'local'
+            ? ' The file stays on the pipeline server; a second request gives it at once.'
+            : ' Signed-in members get it as a cloud job, which counts toward the daily jobs; its download link works for 15 minutes, then the button gets a new link. Visitors who are not signed in cannot make FITS files.'}
         </p>
       </details>
       <details>

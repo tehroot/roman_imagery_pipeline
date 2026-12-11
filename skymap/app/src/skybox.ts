@@ -905,6 +905,9 @@ export interface CompositeView {
 /** POST /composite: `top` over `base` (both render keys on the same grid) at an opacity. */
 export const composite = (base: string, top: string, opacity: number) => send<CompositeView>('POST', '/composite', { base, top, opacity, mode: 'overlay' })
 
+/** FITS of a stored render (science values on its pixel grid): a job; follow it, the file is /files/<key>.fits (src/fits.ts). */
+export const startRenderFits = (key: string) => send<JobView>('POST', `/renders/${encodeURIComponent(key)}/fits`)
+
 export const fmtBytes = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(b / 1e3))} kB`)
 
 /**
