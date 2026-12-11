@@ -9,7 +9,11 @@ import '@fontsource/space-grotesk/600.css'
 import '@fontsource/jetbrains-mono/400.css'
 import '@fontsource/jetbrains-mono/500.css'
 import './index.css'
+import { completeCallback, isCallback } from './auth'
 import { loadSkyData } from './data'
 
 loadSkyData().catch(() => {}) // the app shows the error when it takes the same promise
-import('./boot.tsx')
+// A return from the member login pages (?code=…&state=…): finish it first, so the app reads the restored view
+// (#ra=…) and a clean address. Other loads start the app at once.
+if (isCallback()) void completeCallback().finally(() => import('./boot.tsx'))
+else import('./boot.tsx')

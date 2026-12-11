@@ -503,6 +503,45 @@ off (`log: false`: it sends the page URL and the referrer). The fonts (Inter, Sp
 JetBrains Mono; SIL Open Font License, `@fontsource`) are in the build, so the
 app calls no font service.
 
+### Member login (Phase 1c, first step: 2026-12-11)
+
+Members sign in with Cognito's hosted pages (password and TOTP; `docs/login-and-mfa.md`).
+The app (`src/auth.ts`, library `oidc-client-ts` 3.5.0, Apache-2.0):
+
+- "Member sign-in" under the title starts the OpenID Connect code flow with PKCE
+  (S256). The return (`?code=…&state=…`) is finished in `main.tsx` before the app
+  starts: the code is exchanged, the address bar is cleaned and the view
+  (`#ra=…&dec=…&fov=…`) that the sign-in carried comes back. A failed return
+  shows "Sign-in failed: …".
+- The token request goes to `./oauth2/token`, and the sign-out revokes the
+  refresh token at `./oauth2/revoke`: CloudFront (and the dev and preview
+  servers) pass both paths to the login domain. Thus the CSP needs no login host,
+  and the site domain stays out of the repo. The sign-in and `/logout` pages are
+  normal navigations to the login domain.
+- Tokens are in `sessionStorage` (the session ends with the tab); the refresh
+  token renews them (no iframe). An API call that gets 401 renews once and
+  repeats once; then the member must sign in again.
+- Signed in: the e-mail and the groups (`cognito:groups`, display only), "Sign
+  out", and in the Renders tab the tier and its limits as the API sees them
+  (`GET /api/me`; an account in no group sees "not in a member group yet") and
+  the member's cloud jobs (`GET /api/jobs`, read-only; the API no longer sends
+  the `worker` field to members). In public mode the Renders tab
+  shows only this list. Submitting cloud jobs is the next step.
+- The library loads only at a sign-in, at the return, or when the tab already
+  has a session: visitors who do not sign in load nothing more.
+- Config at build time: `VITE_AUTH_CLIENT_ID`, `VITE_AUTH_ISSUER` and
+  `VITE_AUTH_LOGIN_URL` (GitHub repository variables for the CI builds,
+  `.env.local` locally; see `.env.local.example`). Without them the app shows
+  no sign-in. The dev server proxies `/api` to `CLOUD_API_PROXY`.
+- Local login test: open `http://localhost:5174/` (the callback URL), not
+  `127.0.0.1`.
+- Tests (2026-12-11): through the dev proxy, a wrong code gives
+  `{"error":"invalid_grant"}` and `/api/jobs` without a token gives 401. With
+  simulated Cognito and API answers in the browser: the token request carries the
+  code and the PKCE verifier; the view comes back; the jobs call carries the
+  access token; sign-out revokes, deletes the tokens and goes to `/logout` with
+  `client_id` and `logout_uri`. A real sign-in needs a member account.
+
 ### No crawling, no indexing
 
 The public site asks all crawlers not to crawl or index it, and not to use its

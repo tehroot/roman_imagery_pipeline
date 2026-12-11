@@ -9,7 +9,7 @@ const DEV_PORT = 5174
 const PREVIEW_PORT = 4174
 /** The page origins of the dev and preview servers. The live tiles load under the other loopback name (src/skybox.ts). */
 const APP_ORIGINS = ['127.0.0.1', 'localhost'].flatMap((h) => [DEV_PORT, PREVIEW_PORT].map((p) => `http://${h}:${p}`))
-const PROXIED = /^\/(skybox-api|roman-hips|hips-cds)(\/|$)/
+const PROXIED = /^\/(skybox-api|roman-hips|hips-cds|api|oauth2)(\/|$)/
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 /**
@@ -77,7 +77,21 @@ export default defineConfig(({ mode }) => {
   // this Mac lose packets on the way to the LAB network (2026-12-09: connect stalls of 1 to 19 s, ETIMEDOUT); reused
   // connections do not. 16 per target, so the job long polls (?wait=20 and 60) leave room for file downloads.
   const agent = () => new http.Agent({ keepAlive: true, maxSockets: 16 })
+  // Member login and the cloud job API, at the same paths as on the public site (src/auth.ts): the token and revoke
+  // endpoints of the login domain, and the HTTP API. From .env.local; without them these routes are not set.
+  const loginTarget = env.VITE_AUTH_LOGIN_URL?.replace(/\/$/, '') || undefined
+  const cloudApiTarget = env.CLOUD_API_PROXY || undefined
+  const cloudRoutes = {
+    ...(loginTarget
+      ? {
+          '/oauth2/token': { target: loginTarget, changeOrigin: true, secure: true },
+          '/oauth2/revoke': { target: loginTarget, changeOrigin: true, secure: true },
+        }
+      : {}),
+    ...(cloudApiTarget ? { '/api': { target: cloudApiTarget, changeOrigin: true, secure: true } } : {}),
+  }
   const proxy = {
+    ...cloudRoutes,
     // CDS sky surveys (HiPS tiles) at the same path as on the public site, where CloudFront caches them (src/SkyView.tsx)
     '/hips-cds': { target: 'https://alasky.cds.unistra.fr', changeOrigin: true, secure: true, agent: new https.Agent({ keepAlive: true, maxSockets: 16 }), rewrite: (p: string) => p.replace(/^\/hips-cds/, '') },
     '/roman-hips': { target: hipsTarget, changeOrigin: true, agent: agent(), rewrite: (p: string) => p.replace(/^\/roman-hips/, '') },

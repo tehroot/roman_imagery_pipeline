@@ -291,3 +291,4 @@ a.action { text-decoration: none; }
 .credits li { margin: 2px 0; }
 .credits details { margin: 2px 0 4px; color: var(--muted); }
 .credits summary { cursor: pointer; }
+.brand .account { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }

@@ -39,6 +39,12 @@ jobs:
       - name: Lint
         run: npm run lint
       - name: Type check and build
+        # member login config (repository variables, not secrets: the values are public in the built app; an empty
+        # value builds an app with no sign-in)
+        env:
+          VITE_AUTH_CLIENT_ID: ${{ vars.VITE_AUTH_CLIENT_ID }}
+          VITE_AUTH_ISSUER: ${{ vars.VITE_AUTH_ISSUER }}
+          VITE_AUTH_LOGIN_URL: ${{ vars.VITE_AUTH_LOGIN_URL }}
         run: npm run build
       - name: No private network addresses in the build
         run: ../../.github/scripts/skymap-scan-dist.sh dist

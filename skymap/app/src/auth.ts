@@ -1,0 +1,235 @@
+// Member login (Cognito, OpenID Connect code flow with PKCE) and calls to the cloud job API (/api/*).
+// docs/login-and-mfa.md describes the flow and the rules. In short:
+// - The hosted login pages (password, TOTP) are Cognito's; the app never shows a password field.
+// - The token request goes to ./oauth2/token on the app's own address: CloudFront (and the dev and preview
+//   servers) pass it to the login domain, so the CSP needs no login host and the site domain stays out of the repo.
+//   The sign-in and sign-out pages are normal navigations to the login domain.
+// - Tokens live in sessionStorage (closing the tab ends the session); the refresh token renews them, never an iframe.
+// - The app shows the groups for display only; the API decides what a member may do.
+// The library (oidc-client-ts, Apache-2.0) loads only when needed: a sign-in, the return from the login pages,
+// or a session that already exists in this tab.
+
+import type { User, UserManager } from 'oidc-client-ts'
+
+const CLIENT_ID = import.meta.env.VITE_AUTH_CLIENT_ID as string | undefined
+const ISSUER = import.meta.env.VITE_AUTH_ISSUER as string | undefined
+const LOGIN_URL = (import.meta.env.VITE_AUTH_LOGIN_URL as string | undefined)?.replace(/\/$/, '')
+
+/** The build has a login configuration (VITE_AUTH_* at build time). Without one, the app shows no sign-in. */
+export const authConfigured = !!(CLIENT_ID && ISSUER && LOGIN_URL)
+
+/** The app's root URL: the callback and sign-out URL. It must equal one of the app client's URLs exactly. */
+const APP_URL = new URL(import.meta.env.BASE_URL, window.location.href).toString()
+/** The cloud job API, on the app's own address (CloudFront /api/*; the dev and preview servers proxy it). */
+export const CLOUD_API = new URL('api/', APP_URL).toString()
+
+export interface Member {
+  email: string
+  /** cognito:groups of the ID token: for display only. */
+  groups: string[]
+  /** Seconds since the epoch when the access token expires. */
+  expiresAt: number | null
+}
+
+let manager: Promise<UserManager> | null = null
+function getManager(): Promise<UserManager> {
+  manager ??= import('oidc-client-ts').then(
+    ({ UserManager, WebStorageStateStore }) =>
+      new UserManager({
+        authority: ISSUER!,
+        // the metadata in full: no discovery request (the CSP has no Cognito host), and the token endpoint on the
+        // app's own address
+        metadata: {
+          issuer: ISSUER!,
+          authorization_endpoint: `${LOGIN_URL}/oauth2/authorize`,
+          token_endpoint: new URL('oauth2/token', APP_URL).toString(),
+          revocation_endpoint: new URL('oauth2/revoke', APP_URL).toString(),
+          end_session_endpoint: `${LOGIN_URL}/logout`,
+        },
+        client_id: CLIENT_ID!,
+        redirect_uri: APP_URL,
+        post_logout_redirect_uri: APP_URL,
+        response_type: 'code',
+        scope: 'openid email',
+        userStore: new WebStorageStateStore({ store: window.sessionStorage }),
+        // renew with the refresh token shortly before the access token expires (no hidden iframe)
+        automaticSilentRenew: true,
+        loadUserInfo: false,
+        monitorSession: false,
+      }),
+  )
+  return manager
+}
+
+const memberOf = (u: User | null): Member | null =>
+  u && !u.expired
+    ? {
+        email: String(u.profile.email ?? u.profile.sub),
+        groups: ((u.profile['cognito:groups'] as string[] | undefined) ?? []).slice().sort(),
+        expiresAt: u.expires_at ?? null,
+      }
+    : null
+
+/** A session of this tab may exist: then the library loads at start-up to read and renew it. */
+const sessionKey = () => `oidc.user:${ISSUER}:${CLIENT_ID}`
+export const mayHaveSession = () => authConfigured && sessionStorage.getItem(sessionKey()) != null
+
+/** The URL is the return from the login pages (?code=…&state=…, or ?error=…). */
+export const isCallback = () => {
+  const q = new URLSearchParams(window.location.search)
+  return authConfigured && q.has('state') && (q.has('code') || q.has('error'))
+}
+
+const ERROR_KEY = 'skymap.auth.error'
+
+/**
+ * Finish a return from the login pages: exchange the code (with the PKCE verifier), then remove ?code and ?state
+ * from the address bar (a reload must not send a used code again) and restore the view (#ra=…&dec=…&fov=…) that
+ * the sign-in carried. Call it before the app reads the URL.
+ */
+export async function completeCallback(): Promise<void> {
+  const q = new URLSearchParams(window.location.search)
+  let hash = ''
+  try {
+    if (q.has('error')) throw new Error(q.get('error_description') || q.get('error') || 'sign-in failed')
+    const u = await (await getManager()).signinRedirectCallback()
+    hash = (u.state as { hash?: string } | undefined)?.hash ?? ''
+  } catch (e) {
+    sessionStorage.setItem(ERROR_KEY, e instanceof Error ? e.message : String(e))
+  }
+  window.history.replaceState(null, '', new URL(APP_URL).pathname + hash)
+}
+
+/** The message of a failed sign-in, once (then it is gone). */
+export function takeSignInError(): string | null {
+  const m = sessionStorage.getItem(ERROR_KEY)
+  sessionStorage.removeItem(ERROR_KEY)
+  return m
+}
+
+/** The signed-in member of this tab, or null. */
+export async function currentMember(): Promise<Member | null> {
+  if (!authConfigured) return null
+  return memberOf(await (await getManager()).getUser())
+}
+
+/** Changes of the member (sign-in, renewal, expiry, sign-out). Returns the unsubscribe function. */
+export function onMemberChange(f: (m: Member | null) => void): () => void {
+  if (!authConfigured) return () => {}
+  let off = () => {}
+  let gone = false
+  void getManager().then((mgr) => {
+    if (gone) return
+    const loaded = (u: User) => f(memberOf(u))
+    const unloaded = () => f(null)
+    mgr.events.addUserLoaded(loaded)
+    mgr.events.addUserUnloaded(unloaded)
+    mgr.events.addAccessTokenExpired(unloaded)
+    mgr.events.addSilentRenewError(unloaded)
+    off = () => {
+      mgr.events.removeUserLoaded(loaded)
+      mgr.events.removeUserUnloaded(unloaded)
+      mgr.events.removeAccessTokenExpired(unloaded)
+      mgr.events.removeSilentRenewError(unloaded)
+    }
+  })
+  return () => {
+    gone = true
+    off()
+  }
+}
+
+/** Go to the login pages; the current view (URL hash) comes back with the member. */
+export async function signIn(): Promise<void> {
+  await (await getManager()).signinRedirect({ state: { hash: window.location.hash } })
+}
+
+/**
+ * Sign out: revoke the refresh token (./oauth2/revoke, so it cannot renew the tokens again), delete the tokens of
+ * this tab, then end Cognito's own session cookie on its /logout page, which comes back to the app. Cognito's
+ * logout takes client_id and logout_uri (it must equal one of the client's URLs).
+ */
+export async function signOut(): Promise<void> {
+  const mgr = await getManager()
+  await mgr.revokeTokens(['refresh_token']).catch(() => {}) // the sign-out goes on if the revoke fails
+  await mgr.removeUser()
+  const u = new URL(`${LOGIN_URL}/logout`)
+  u.searchParams.set('client_id', CLIENT_ID!)
+  u.searchParams.set('logout_uri', APP_URL)
+  window.location.assign(u.toString())
+}
+
+export class AuthError extends Error {
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+/**
+ * A cloud API call with the member's access token (never the ID token). On HTTP 401 it renews the tokens once and
+ * repeats the call once; a second 401 means the member must sign in again (AuthError 401).
+ */
+export async function cloudFetch(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<Response> {
+  const mgr = await getManager()
+  const call = async (u: User | null) => {
+    if (!u || u.expired) throw new AuthError('sign in to use the cloud job API', 401)
+    const headers = new Headers(init.headers)
+    headers.set('Authorization', `Bearer ${u.access_token}`)
+    return fetch(new URL(path.replace(/^\//, ''), CLOUD_API).toString(), { ...init, headers, signal })
+  }
+  let user = await mgr.getUser()
+  if (user?.expired && user.refresh_token) user = await mgr.signinSilent().catch(() => null)
+  let r = await call(user)
+  if (r.status === 401 && user?.refresh_token) {
+    user = await mgr.signinSilent().catch(() => null)
+    r = await call(user)
+  }
+  if (r.status === 401) throw new AuthError('the sign-in has expired: sign in again', 401)
+  return r
+}
+
+/** One cloud job, as GET /api/jobs lists it (src/roman_pipeline/cloud/jobs.py view()). */
+export interface CloudJob {
+  id: string
+  kind: string
+  status: string
+  label?: string
+  created: number
+  started?: number
+  finished?: number
+  stage?: string
+  detail?: string
+  error?: string
+  elapsed_s?: number
+  cancel_requested?: boolean
+  spec?: Record<string, unknown>
+  result?: { files?: { name?: string; s3_key?: string; url?: string; bytes?: number }[] } & Record<string, unknown>
+}
+
+/** The member's cloud jobs, newest first as the API gives them. */
+export async function myCloudJobs(signal?: AbortSignal): Promise<CloudJob[]> {
+  const r = await cloudFetch('jobs', {}, signal)
+  const body = (await r.json().catch(() => ({}))) as { jobs?: CloudJob[]; error?: string }
+  if (!r.ok) throw new AuthError(body.error ?? `/api/jobs: HTTP ${r.status}`, r.status)
+  return body.jobs ?? []
+}
+
+/** The member as the API sees it (GET /api/me): the groups, the tier and its limits. */
+export interface CloudMe {
+  sub: string
+  email?: string
+  groups: string[]
+  /** In a member group: can submit jobs. */
+  member: boolean
+  tier: 'member' | 'trusted' | null
+  limits: { jobs_per_day?: number; active_jobs?: number; max_budget_gb?: number; max_export_side?: number; max_upload_bytes?: number; runtime_s?: Record<string, number> } | null
+}
+
+export async function cloudMe(signal?: AbortSignal): Promise<CloudMe> {
+  const r = await cloudFetch('me', {}, signal)
+  const body = (await r.json().catch(() => ({}))) as CloudMe & { error?: string }
+  if (!r.ok) throw new AuthError(body.error ?? `/api/me: HTTP ${r.status}`, r.status)
+  return body
+}

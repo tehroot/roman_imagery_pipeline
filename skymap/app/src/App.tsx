@@ -4,6 +4,7 @@ import * as cat from './objects'
 import * as skybox from './skybox'
 import * as batchLib from './batch'
 import * as zipdl from './zipdl'
+import * as auth from './auth'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
 import type { RenderJob } from './skybox'
@@ -252,6 +253,14 @@ export default function App() {
   // Public mode: no render API here (the public site, or a local API that is down). The map, the search and the
   // skycell list read the published catalogue; the render controls and the Renders tab hide.
   const publicMode = api?.missing === true
+  // The signed-in member of this tab (cloud job API). The login library loads only when a session may exist.
+  const [member, setMember] = useState<auth.Member | null>(null)
+  const [signInError] = useState(() => auth.takeSignInError())
+  useEffect(() => {
+    if (!auth.mayHaveSession()) return
+    void auth.currentMember().then(setMember)
+    return auth.onMemberChange(setMember)
+  }, [])
   const [presets, setPresets] = useState<skybox.ProfilePreset[]>([])
   useEffect(() => {
     // The live tiles start after /health and /profiles: else these small calls wait 6-11 s behind the tile
@@ -700,16 +709,17 @@ export default function App() {
           <p className="sub">
             Data built {fmtUtc(data.meta.generated)} ({fmtAge(data.meta.generated, now)})
           </p>
+          <AccountLine member={member} error={signInError} />
         </header>
         <nav className="tabs" role="tablist" aria-label="Panel sections">
-          {TABS.filter(([k]) => !(publicMode && k === 'renders')).map(([k, label]) => (
+          {TABS.filter(([k]) => !(publicMode && !member && k === 'renders')).map(([k, label]) => (
             <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
               {label}
               {k === 'renders' && busy > 0 && <span className="tab-count">{busy}</span>}
             </button>
           ))}
         </nav>
-        <div className="tab-body" hidden={tab !== 'find' && !(publicMode && tab === 'renders')}>
+        <div className="tab-body" hidden={tab !== 'find' && !(publicMode && !member && tab === 'renders')}>
           <ObjectSearch goto={goto} select={select} />
           <DatasetsPanel goto={goto} />
           <DataPanel fields={fields} index={cellIndex} filters={renderFilters} titles={programTitle} goto={goto} publicMode={publicMode} />
@@ -734,7 +744,9 @@ export default function App() {
             select={select}
           />
         </div>
-        <div className="tab-body" hidden={tab !== 'renders' || publicMode}>
+        <div className="tab-body" hidden={tab !== 'renders' || (publicMode && !member)}>
+          {member && <CloudJobs member={member} />}
+          {!publicMode && (
           <RenderPanel
             api={api}
             renders={renders}
@@ -750,6 +762,7 @@ export default function App() {
             openCompare={openCompare}
             goto={goto}
           />
+          )}
         </div>
         <div className="tab-body" hidden={tab !== 'coverage'}>
           <Now data={data} now={now} goto={goto} select={select} />
@@ -874,6 +887,105 @@ export default function App() {
         {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={!publicMode} />}
       </main>
     </div>
+  )
+}
+
+// ------------------------------------------------------------------ Member login and cloud jobs
+
+/** The member line under the title: sign-in, or the member's e-mail and groups and sign-out. */
+function AccountLine({ member, error }: { member: auth.Member | null; error: string | null }) {
+  const [busy, setBusy] = useState(false)
+  if (!auth.authConfigured) return null
+  const go = (f: () => Promise<void>) => {
+    setBusy(true)
+    f().catch(() => setBusy(false)) // a redirect follows on success
+  }
+  return (
+    <p className="sub account">
+      {member ? (
+        <>
+          {member.email}
+          {member.groups.length ? ` · ${member.groups.join(', ')}` : ' · no member group'}{' '}
+          <button className="link-btn" onClick={() => go(auth.signOut)} disabled={busy}>
+            Sign out
+          </button>
+        </>
+      ) : (
+        <button className="link-btn" onClick={() => go(auth.signIn)} disabled={busy}>
+          Member sign-in
+        </button>
+      )}
+      {error && <span className="warn"> Sign-in failed: {error}</span>}
+    </p>
+  )
+}
+
+const CLOUD_STATUS_TEXT: Record<string, string> = {
+  queued: 'waiting in the queue',
+  running: 'running',
+  done: 'done',
+  error: 'failed',
+  cancelled: 'cancelled',
+}
+
+/** The member's tier and limits (GET /api/me) and cloud jobs (GET /api/jobs), read-only: the first member step. */
+function CloudJobs({ member }: { member: auth.Member }) {
+  const [jobs, setJobs] = useState<auth.CloudJob[] | null>(null)
+  const [me, setMe] = useState<auth.CloudMe | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const [seq, setSeq] = useState(0)
+  useEffect(() => {
+    const ac = new AbortController()
+    auth.cloudMe(ac.signal).then(setMe, () => {})
+    auth.myCloudJobs(ac.signal).then(
+      (j) => {
+        setJobs(j)
+        setErr(null)
+      },
+      (e) => {
+        if (ac.signal.aborted) return
+        setErr(e instanceof auth.AuthError && e.status === 403 ? 'Your account is not in a member group yet: ask the administrator.' : e instanceof Error ? e.message : String(e))
+      },
+    )
+    return () => ac.abort()
+  }, [seq, member.email])
+  return (
+    <section className="block">
+      <h2>Cloud jobs</h2>
+      {me && (
+        <p className="fine">
+          {me.member && me.limits
+            ? `Tier ${me.tier}: ${me.limits.jobs_per_day ?? '?'} jobs per day, ${me.limits.active_jobs ?? '?'} queued or running at a time, MAST downloads up to ${me.limits.max_budget_gb ?? '?'} GB per job${me.limits.max_export_side ? `, exports up to ${me.limits.max_export_side.toLocaleString()} px a side` : ''}.`
+            : 'Your account is not in a member group yet: ask the administrator.'}
+        </p>
+      )}
+      {err ? <p className="warn">{err}</p> : !jobs ? <p className="fine">Loading…</p> : !jobs.length ? <p className="fine">No cloud jobs yet.</p> : null}
+      {jobs && jobs.length > 0 && (
+        <ul className="list">
+          {jobs.map((j) => (
+            <li key={j.id} className="render-row">
+              <div className="render-body">
+                <span className="row-title">
+                  {j.label || j.kind}{' '}
+                  <span className={`count ${j.status === 'error' ? 'bad' : ''}`}>{CLOUD_STATUS_TEXT[j.status] ?? j.status}</span>
+                </span>
+                <span className="row-meta">
+                  {j.kind} · {fmtUtc(new Date(j.created * 1000).toISOString())}
+                  {j.elapsed_s != null ? ` · ${Math.round(j.elapsed_s)} s` : ''}
+                  {j.result?.files?.length ? ` · ${j.result.files.length} files` : ''}
+                  {j.cancel_requested ? ' · cancel requested' : ''}
+                </span>
+                {j.status === 'running' && (j.stage || j.detail) && <span className="row-meta">{[j.stage, j.detail].filter(Boolean).join(': ')}</span>}
+                {j.error && <span className="row-meta warn">{j.error}</span>}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <button className="link-btn" onClick={() => setSeq((n) => n + 1)}>
+        Refresh
+      </button>
+    </section>
   )
 }
 
