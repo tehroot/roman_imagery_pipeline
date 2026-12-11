@@ -19,8 +19,13 @@ Metadata:
 Parameters:
   GitHubRepo:
     Type: String
-    Default: tehroot/roman_imagery_pipeline
-    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    Default: tehroot@1651982/roman_imagery_pipeline@1489673502
+    AllowedPattern: "^[A-Za-z0-9_.-]+(@[0-9]+)?/[A-Za-z0-9_.-]+(@[0-9]+)?$"
+    Description: >
+      Repository part of the OIDC sub claim, as the repository issues it. The repository uses
+      immutable subject claims (owner@ID/repo@ID; see GET /repos/OWNER/REPO/actions/oidc/customization/sub,
+      field sub_claim_prefix). The IDs are public GitHub IDs; they stop a re-created repository of the same
+      name from assuming the roles.
   DeployEnvironment:
     Type: String
     Default: aws-production
@@ -92,8 +97,18 @@ Resources:
                 s3:prefix: ["site/*", "site"]
           - Sid: WriteSite
             Effect: Allow
-            Action: [s3:PutObject, s3:DeleteObject, s3:GetObject]
+            Action: [s3:PutObject, s3:DeleteObject]
             Resource: !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}/site/*"
+          - Sid: KeepSiteDataFiles                                # footprint data, uploaded from the Mac, not in the build
+            Effect: Deny                                          # data/sky/* is in the build and stays writable
+            Action: [s3:PutObject, s3:DeleteObject]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}/site/data/meta.json"
+              - !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}/site/data/schedule.json"
+              - !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}/site/data/depth_moc.json"
+              - !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}/site/data/jwst_*.json"
+              - !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}/site/data/overlap*.json"
+              - !Sub "arn:${AWS::Partition}:s3:::${DataBucketName}/site/data/roman_*.json"
           - Sid: Invalidate
             Effect: Allow
             Action: [cloudfront:CreateInvalidation, cloudfront:GetInvalidation]
@@ -139,20 +154,17 @@ Resources:
               - cloudformation:CreateChangeSet
               - cloudformation:DescribeChangeSet
               - cloudformation:DeleteChangeSet
-              - cloudformation:ListChangeSets
               - cloudformation:DescribeStacks
               - cloudformation:DescribeEvents
-              - cloudformation:GetTemplate
-              - cloudformation:GetTemplateSummary
             Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
+          - Sid: ChangeSetEvents                                  # DescribeEvents lists the changeSet and stack resource
+            Effect: Allow                                         # types; workflow change sets are named backend-*
+            Action: cloudformation:DescribeEvents
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/backend-*/*"
           - Sid: SamTransform
             Effect: Allow
             Action: cloudformation:CreateChangeSet
             Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31"
-          - Sid: ValidateTemplate                                 # no resource-level permissions for this action
-            Effect: Allow
-            Action: cloudformation:ValidateTemplate
-            Resource: "*"
           - Sid: UploadArtifacts
             Effect: Allow
             Action: [s3:PutObject, s3:GetObject]

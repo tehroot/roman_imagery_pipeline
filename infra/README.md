@@ -66,9 +66,18 @@ Cognito sends the invitation with a temporary password. Remove a member with
 
 ## 4. Site
 
-The sky-map build goes to `site/` (`aws s3 sync skymap/app/dist s3://<bucket>/site/
---delete`), then `aws cloudfront create-invalidation --distribution-id <id> --paths
-"/index.html"`. The app needs the Cognito values (pool, client id, login domain)
+The sky-map build goes to `site/` with exactly the two syncs of
+`.github/workflows/skymap-release.yml`; never a plain `s3 sync --delete` over `site/`:
+`site/data/*.json` holds the footprint data, which is not in the build.
+
+```bash
+aws s3 sync dist/assets s3://<bucket>/site/assets --cache-control "public,max-age=31536000,immutable"
+aws s3 sync dist s3://<bucket>/site --delete --exclude "assets/*" --exclude "data/*.json" \
+    --include "data/sky/*" --cache-control no-cache
+aws cloudfront create-invalidation --distribution-id <id> --paths "/*"
+```
+
+The deploy role of section 5 also denies writes and deletes of the footprint files. The app needs the Cognito values (pool, client id, login domain)
 for its login (Phase 1c).
 
 ## 4a. Custom domain (DNS at Cloudflare)
@@ -93,6 +102,13 @@ records are DNS only (grey cloud): CloudFront is the CDN.
 
 `infra/cicd.yaml`: GitHub OIDC provider and two roles. Only jobs of the repository
 that run in the GitHub environment `aws-production` can assume them.
+
+The repository uses GitHub's immutable subject claims, so the token's `sub` is
+`repo:<owner>@<owner id>/<repo>@<repo id>:environment:aws-production`. The parameter
+`GitHubRepo` holds the `<owner>@<id>/<repo>@<id>` part (read it from
+`gh api repos/<owner>/<repo>/actions/oidc/customization/sub`, field `sub_claim_prefix`).
+A name-only `sub` does not match, and every assume fails. If the account already has an
+OIDC provider for `token.actions.githubusercontent.com`, pass `CreateOidcProvider=false`.
 
 | Role (output) | What a workflow may do |
 |---|---|

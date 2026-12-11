@@ -139,7 +139,7 @@ jobs:
     if: github.event_name == 'push' && vars.SKYMAP_DEPLOY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The AWS role trusts only this environment (sub repo:<owner>/<repo>:environment:aws-production).
+    # The AWS role trusts only this environment (immutable sub repo:<owner>@<id>/<repo>@<id>:environment:aws-production).
     # Its branch and tag rules and reviewers are set in the repository settings.
     environment: aws-production
     permissions:
