@@ -280,21 +280,21 @@ Resources:
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
             FunctionAssociations:
-              - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
+              - {EventType: viewer-response, FunctionARN: !GetAtt SandboxHeadersFunction.FunctionMetadata.FunctionARN}
           - PathPattern: /data/skybox/*                             # worker output (S3 data/skybox/)
             TargetOriginId: data
             ViewerProtocolPolicy: redirect-to-https
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
             FunctionAssociations:
-              - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
+              - {EventType: viewer-response, FunctionARN: !GetAtt SandboxHeadersFunction.FunctionMetadata.FunctionARN}
           - PathPattern: /data/hips/*                             # worker output (S3 data/hips/)
             TargetOriginId: data
             ViewerProtocolPolicy: redirect-to-https
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
             FunctionAssociations:
-              - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
+              - {EventType: viewer-response, FunctionARN: !GetAtt SandboxHeadersFunction.FunctionMetadata.FunctionARN}
           - PathPattern: /hips-cds/*                                # CDS sky tiles, same origin for the app
             TargetOriginId: cds
             ViewerProtocolPolicy: redirect-to-https
@@ -304,7 +304,7 @@ Resources:
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6      # Managed-CachingOptimized (CDS: 1 day)
             FunctionAssociations:
               - {EventType: viewer-request, FunctionARN: !GetAtt CdsPathFunction.FunctionMetadata.FunctionARN}
-              - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
+              - {EventType: viewer-response, FunctionARN: !GetAtt SandboxHeadersFunction.FunctionMetadata.FunctionARN}
           - !If
             - HasAuthDomain
             - PathPattern: /oauth2/token                            # token exchange and refresh (POST, form body)
@@ -363,17 +363,56 @@ Resources:
           return event.response;
         }
 
+  SandboxHeadersFunction:
+    Type: AWS::CloudFront::Function
+    Condition: UseCloudFront
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >
+          Security review A4/A7 (2026-12-11): files under /hips-cds/* and /data/* are data (tiles, JSON,
+          PNG), never pages. A sandbox CSP keeps any HTML or script there (CDS, or a stolen worker key)
+          from running on the site's origin.
+    Properties:
+      Name: !Sub "${AWS::StackName}-sandbox-headers"
+      AutoPublish: true
+      FunctionConfig: {Comment: "Data routes: CSP default-src none + sandbox, nosniff, HSTS, noindex", Runtime: cloudfront-js-2.0}
+      FunctionCode: |
+        function handler(event) {
+          var h = event.response.headers;
+          h['strict-transport-security'] = {value: 'max-age=31536000; includeSubDomains'};
+          h['x-content-type-options'] = {value: 'nosniff'};
+          h['x-frame-options'] = {value: 'DENY'};
+          h['referrer-policy'] = {value: 'strict-origin-when-cross-origin'};
+          h['content-security-policy'] = {value: "default-src 'none'; sandbox"};
+          h['x-robots-tag'] = {value: 'noindex, nofollow'};
+          return event.response;
+        }
+
   CdsPathFunction:
     Type: AWS::CloudFront::Function
     Condition: UseCloudFront
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >
+          Security review A4 (2026-12-11): only the survey tiles the sky map uses pass to CDS; any other
+          CDS path (HTML, services) would be served on the site's origin.
+        must: >
+          The survey list equals skymap/app/src/SkyView.tsx (the five bases). A change of that list
+          changes this filter in the same release (sky-map README says the same).
     Properties:
       Name: !Sub "${AWS::StackName}-hips-cds-prefix"
       AutoPublish: true
-      FunctionConfig: {Comment: "Strip /hips-cds from the path before the CDS origin", Runtime: cloudfront-js-2.0}
+      FunctionConfig: {Comment: "Strip /hips-cds; only survey tiles, properties, MOC, Allsky; no query", Runtime: cloudfront-js-2.0}
       FunctionCode: |
+        var OK = /^\/(MellingerRGB|DSS\/DSSColor|2MASS\/Color|Pan-STARRS\/DR1\/color-z-zg-g|AllWISE\/RGB-W4-W2-W1)\/(properties|Moc\.fits|Norder\d+\/Allsky\.(jpg|png)|Norder\d+\/Dir\d+\/Npix\d+\.(jpg|png))$/;
         function handler(event) {
           var r = event.request;
-          if (r.uri.indexOf('/hips-cds/') === 0) { r.uri = r.uri.substring(9); }
+          if (r.uri.indexOf('/hips-cds/') !== 0) { return r; }
+          var rest = r.uri.substring(9);
+          if (Object.keys(r.querystring || {}).length > 0 || !OK.test(rest)) {
+            return {statusCode: 404, statusDescription: 'Not Found'};
+          }
+          r.uri = rest;
           return r;
         }
 
