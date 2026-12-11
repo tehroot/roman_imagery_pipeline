@@ -316,6 +316,16 @@ def objects(catalog_dir: str = typer.Option("", help="Catalog folder (default <r
         _print(build(man, Path(catalog_dir) if catalog_dir else cfg.root / "catalogs"))
 
 
+@app.command("tiles-cache")
+def tiles_cache_cmd(binnings: str = typer.Option("1,2,4,8", help="Binnings to build (orders 13, 12, 11, 10)"),
+                    workers: int = typer.Option(4, help="Worker processes")):
+    """Build the missing binned caches of all local cells, so new tiles need no ASDF read."""
+    from . import tiles as T
+
+    cfg, man = _ctx()
+    _print(T.ensure_caches(cfg, man, tuple(int(b) for b in binnings.split(",")), workers))
+
+
 @app.command("tiles")
 def tiles_cmd(layer: str = typer.Option("core__F213-F158-F062", help="Dynamic HiPS layer"),
               render_to: int = typer.Option(0, help="Also pre-render all tiles up to this order (0 = none)")):

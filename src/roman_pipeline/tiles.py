@@ -295,6 +295,56 @@ def field_values(cfg: Config, man: Manifest, layer: str, region: str, cells: lis
         return val
 
 
+# --- binned caches -------------------------------------------------------------------
+
+CACHE_BINNINGS = (1, 2, 4, 8)   # orders 13, 12, 11, 10; coarser ones derive from binned8 in ms
+
+
+def _cache_one(root: str, local_path: str, binnings: tuple[int, ...]) -> list[int]:
+    """Build the missing binned caches of one cell, finest first (the coarser ones derive from it).
+    Returns the binnings that were built. Runs in a worker process."""
+    import os
+    import tempfile as tf
+
+    from .gpu_imaging import _load_bin, cached_bin_meta
+
+    st = os.stat(local_path)
+    stem = Path(local_path).name.rsplit(".", 1)[0]
+    built = []
+    for b in sorted(binnings):
+        cdir = Path(root) / "cache" / f"binned{b}"
+        if cached_bin_meta(cdir / f"{stem}.npy", st) is not None:
+            continue
+        with tf.TemporaryDirectory(dir=Path(root) / "tmp") as t:
+            _load_bin(local_path, b, str(Path(t) / "x.npy"), str(cdir))
+        built.append(b)
+    return built
+
+
+def ensure_caches(cfg: Config, man: Manifest, binnings: tuple[int, ...] = CACHE_BINNINGS,
+                  workers: int = 4) -> dict:
+    """Build every missing binned cache of all local cells (all filters), so that a first view
+    does not wait for an ASDF read (measured 2026-12-11: 1.1 s per cell and binning, 75 % of
+    the time of new tiles). Several processes; the API keeps working meanwhile."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    paths = sorted({c["local_path"] for c in _all_local_cells(man)})
+    (cfg.root / "tmp").mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    counts = {b: 0 for b in binnings}
+    errors = 0
+    with ProcessPoolExecutor(max(1, workers)) as ex:
+        futs = [ex.submit(_cache_one, str(cfg.root), p, tuple(binnings)) for p in paths]
+        for f in futs:
+            try:
+                for b in f.result():
+                    counts[b] += 1
+            except Exception as e:  # noqa: BLE001 - one damaged file must not stop the rest
+                errors += 1
+                log.warning("binned cache: %s", e)
+    return {"cells": len(paths), "built": counts, "errors": errors, "seconds": round(time.time() - t0, 1)}
+
+
 # --- one tile -------------------------------------------------------------------------
 
 def _crop(cfg: Config, c: dict, b: int, lon: np.ndarray, lat: np.ndarray, margin: int = 3):

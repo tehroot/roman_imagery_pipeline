@@ -10,7 +10,11 @@ Group=roman-gpu
 UMask=0077
 Environment=HOME=/var/lib/roman-gpu
 WorkingDirectory=/srv_big/roman-gpu
-ExecStart=/srv_big/roman-gpu/.venv/bin/python /srv_big/roman-gpu/gpu_render_daemon.py --port 8771 --device 0
+# The GPU by UUID, not by number (CUDA and nvidia-smi count differently; a new card shifts the numbers):
+# /etc/roman/gpu-daemon.env holds CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=GPU-<uuid>; then
+# device 0 is that card. The file is host-local (not in the repo).
+EnvironmentFile=-/etc/roman/gpu-daemon.env
+ExecStart=/srv_big/roman-gpu/.venv/bin/python /srv_big/roman-gpu/gpu_render_daemon.py --port 8771 --device 0 --tile-workers 4
 Restart=always
 RestartSec=5
 # Writable: only its home (CuPy kernel cache, CUDA compute cache).

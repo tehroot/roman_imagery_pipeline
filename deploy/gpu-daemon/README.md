@@ -53,6 +53,24 @@ On big-dumb: `cp -p /var/backups/roman-gpu-pre-svc/roman-render-daemon.service /
 On the C240 (root): copy `/etc/roman/units-pre-svc/roman-worker-ssh/{config,roman_pipeline}` back
 to `/var/lib/roman-worker/.ssh/` (owner `roman-worker`), restart `roman-gpu-tunnel`.
 
+## GPU selection and tile workers (2026-12-11)
+
+The unit reads `/etc/roman/gpu-daemon.env` (root, 0644, host-local, not in the repo):
+
+```
+CUDA_DEVICE_ORDER=PCI_BUS_ID
+CUDA_VISIBLE_DEVICES=GPU-<uuid of the card>
+```
+
+Then `--device 0` is that card. CUDA and `nvidia-smi` number the cards differently, and a new
+card shifts the numbers; the UUID does not change (`nvidia-smi -L`). For a new card: add its
+`/dev/nvidia<N>` to the `DeviceAllow` lines, put its UUID in the file, restart.
+
+`--tile-workers 4`: tiles on the GPU at the same time, each on its own CUDA stream; the WebP
+encode runs after the GPU slot is free. Measured 2026-12-11 with 150 recorded tiles: 41 -> 69
+tiles/s, answers byte-identical to the one-at-a-time daemon. `/health` shows `tiles`,
+`tile_gpu_s` (includes the wait for a slot) and `tile_encode_s`.
+
 ## Deploy the daemon code
 
 Unchanged: the main user copies `gpu_render_daemon.py` and `profile_core.py` to

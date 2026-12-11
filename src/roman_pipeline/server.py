@@ -416,12 +416,26 @@ def _warm_fields() -> None:
 
     rp = str(Path(sys.executable).with_name("rp"))
     time.sleep(10)
+    cache_epoch = None
     while True:
         try:  # /renderable for the default filter set and for no filter, before the app asks
             _renderable_bytes(["F213", "F158", "F062"], None, True)
             _renderable_bytes(None, None, True)
         except Exception as e:  # noqa: BLE001
             log.warning("renderable warm-up: %s", e)
+        try:  # binned caches of all local cells: at start and when the local data change
+            man = _man()
+            ep_all = tiles.epoch(tiles._all_local_cells(man))
+            if ep_all != cache_epoch:
+                r = subprocess.run(["nice", "-n", "10", "ionice", "-c", "3", rp, "tiles-cache"],
+                                   capture_output=True, text=True, timeout=6 * 3600)
+                log.info("binned caches for epoch %s: rc=%s %s", ep_all, r.returncode,
+                         (r.stdout.strip().replace("\n", " ")[-300:] if r.returncode == 0
+                          else (r.stderr.strip().splitlines() or [""])[-1][:300]))
+                if r.returncode == 0:
+                    cache_epoch = ep_all
+        except Exception as e:  # noqa: BLE001 - keep the warm-up alive
+            log.warning("binned cache warm-up: %s", e)
         try:
             man = _man()
             for d in _layers_available():

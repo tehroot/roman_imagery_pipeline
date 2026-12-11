@@ -56,9 +56,18 @@ try:  # in the package (tests, C240)
 except ImportError:  # on big-dumb: profile_core.py is copied next to this file
     import profile_core
 
-LOCK = threading.Lock()
+LOCK = threading.Lock()          # /render: one large render at a time
+TILE_SEM = threading.BoundedSemaphore(4)   # /tile: GPU workers at the same time (--tile-workers)
 DEVICE = 0
-STATS = {"requests": 0, "started": time.time()}
+STATS = {"requests": 0, "started": time.time(), "tiles": 0, "tiles_empty": 0, "tile_gpu_s": 0.0,
+         "tile_encode_s": 0.0}
+_STATS_LOCK = threading.Lock()
+
+
+def _count(**kw) -> None:
+    with _STATS_LOCK:
+        for k, v in kw.items():
+            STATS[k] = STATS.get(k, 0) + v
 
 
 # --- projections -----------------------------------------------------------
@@ -421,8 +430,22 @@ MIN_ALPHA = 1  # Aladin Lite 3.9.5 does not composite alpha-0 tile pixels over t
 
 
 def render_tile(npz) -> bytes | None:
-    """One HiPS tile (512 x 512, [row, col], row 0 = top). Fixed field values from the C240:
-    per-cell sky offset, band stats, rgb normalisation (ip) or gray/chi limits (prm)."""
+    """One HiPS tile as WebP bytes (None: no data). See render_tile_rgba."""
+    rgba = render_tile_rgba(npz)
+    return None if rgba is None else encode_webp(rgba)
+
+
+def encode_webp(rgba: np.ndarray) -> bytes:
+    """WebP of an RGBA tile, on the CPU (outside the GPU slot)."""
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buf, "WEBP", quality=85, method=4, exact=True)
+    return buf.getvalue()
+
+
+def render_tile_rgba(npz) -> np.ndarray | None:
+    """One HiPS tile (512 x 512, [row, col], row 0 = top) as RGBA uint8 on the host. Fixed field
+    values from the C240: per-cell sky offset, band stats, rgb normalisation (ip) or gray/chi
+    limits (prm). Several threads may run this at once, each on its own CUDA stream."""
     spec = json.loads(bytes(npz["spec"]).decode())
     t = spec["tile"]
     ra, dec = tan_inverse(cp.asarray(npz["xi"], cp.float64), cp.asarray(npz["eta"], cp.float64),
@@ -463,9 +486,7 @@ def render_tile(npz) -> bytes | None:
         y = cp.stack([x, x, x], axis=-1)
     rgba = cp.concatenate([profile_core.to_u8(cp, y),
                            cp.maximum(valid.astype(cp.uint8) * 255, MIN_ALPHA).astype(cp.uint8)[..., None]], axis=-1)
-    buf = io.BytesIO()
-    Image.fromarray(cp.asnumpy(rgba), mode="RGBA").save(buf, "WEBP", quality=85, method=4, exact=True)
-    return buf.getvalue()
+    return cp.asnumpy(rgba)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -483,8 +504,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             with cp.cuda.Device(DEVICE):
                 free, total = cp.cuda.runtime.memGetInfo()
+            with _STATS_LOCK:
+                st = dict(STATS)
             body = json.dumps({"ok": True, "device": DEVICE, "gpu_free_mib": free // 2**20,
-                               "gpu_total_mib": total // 2**20, **STATS}).encode()
+                               "gpu_total_mib": total // 2**20, **st}).encode()
             self._send(200, body, "application/json")
         else:
             self._send(404, b"{}", "application/json")
@@ -496,10 +519,18 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(n)
         if self.path == "/tile":
+            # Several tiles at once (TILE_SEM), each on its own blocking CUDA stream: host reads
+            # (bool(), asnumpy) on the legacy stream wait for that work, so results are the same as
+            # one at a time. The WebP encode runs after the GPU slot is free.
             try:
-                with LOCK, cp.cuda.Device(DEVICE):
-                    webp = render_tile(np.load(io.BytesIO(raw)))
-                STATS["tiles"] = STATS.get("tiles", 0) + 1
+                npz = np.load(io.BytesIO(raw))
+                t0 = time.time()
+                with TILE_SEM, cp.cuda.Device(DEVICE), cp.cuda.Stream(non_blocking=False) as stream:
+                    rgba = render_tile_rgba(npz)
+                    stream.synchronize()
+                t1 = time.time()
+                webp = None if rgba is None else encode_webp(rgba)
+                _count(tiles=1, tiles_empty=int(webp is None), tile_gpu_s=t1 - t0, tile_encode_s=time.time() - t1)
                 if webp is None:
                     self.send_response(204)
                     self.end_headers()
@@ -516,7 +547,7 @@ class Handler(BaseHTTPRequestHandler):
                 npz = np.load(io.BytesIO(raw))
                 png, info, data = render(npz)
                 cp.get_default_memory_pool().free_all_blocks()
-            STATS["requests"] += 1
+            _count(requests=1)
             buf = io.BytesIO()
             np.savez(buf, png=np.frombuffer(png, np.uint8), info=np.frombuffer(json.dumps(info).encode(), np.uint8),
                      **data)
@@ -529,18 +560,25 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    global DEVICE
+    global DEVICE, TILE_SEM
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8771)
-    ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--device", type=int, default=0,
+                    help="CUDA device number; pin the card with CUDA_VISIBLE_DEVICES=<GPU UUID> (numbers differ "
+                         "between CUDA and nvidia-smi and change when a card is added)")
+    ap.add_argument("--tile-workers", type=int, default=4, help="tiles on the GPU at the same time")
     a = ap.parse_args()
     DEVICE = a.device
+    TILE_SEM = threading.BoundedSemaphore(max(1, a.tile_workers))
     with cp.cuda.Device(DEVICE):  # warm-up: initialise CUDA and compile the common kernels
         z = cp.random.random((512, 512), dtype=cp.float32)
         ndi.map_coordinates(z, cp.stack([z * 511, z * 511]), order=1)
         cp.median(z)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
-    print(f"skybox render daemon on 127.0.0.1:{a.port}, GPU {DEVICE}", flush=True)
+    with cp.cuda.Device(DEVICE):
+        name = cp.cuda.runtime.getDeviceProperties(DEVICE)["name"].decode()
+    print(f"skybox render daemon on 127.0.0.1:{a.port}, GPU {DEVICE} ({name}), tile workers {a.tile_workers}",
+          flush=True)
     srv.serve_forever()
 
 
