@@ -67,6 +67,11 @@ Parameters:
     Description: >
       The Cognito web ACL's region rules (sign-in and sign-up pages). count: match and log only (the
       first day); block: refuse. The CloudFront rules have their own switch (infra/waf_rules.py --mode).
+  PublicJobsPerDay:
+    Type: Number
+    Default: 1000
+    MinValue: 0
+    Description: Public (anonymous) renders per UTC day, all visitors together (owner, 2026-12-11).
   PublicRendering:
     Type: String
     Default: closed
@@ -532,6 +537,7 @@ Resources:
           JOBS_PER_DAY: !Ref JobsPerDay
           MAX_BUDGET_GB: !Ref MaxBudgetGb
           PUBLIC_RENDERING: !Ref PublicRendering
+          PUBLIC_JOBS_PER_DAY: !Ref PublicJobsPerDay
           SITE_DOMAIN: !Ref SiteDomain
       Policies:
         - !Ref ApiPolicy          # a managed policy: SAM attaches it by ARN, nothing inline

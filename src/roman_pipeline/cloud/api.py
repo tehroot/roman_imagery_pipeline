@@ -58,6 +58,11 @@ _LOCAL = {"t": 0.0, "cells": None}
 LOCAL_CELLS_KEY = "data/catalog/local_cells.json"
 
 
+def _public_tier() -> dict:
+    """jobs.PUBLIC with the stack's daily cap (parameter PublicJobsPerDay, all visitors together)."""
+    return {**jobs.PUBLIC, "jobs_per_day": int(os.environ.get("PUBLIC_JOBS_PER_DAY", jobs.PUBLIC["jobs_per_day"]))}
+
+
 def _public_open() -> bool:
     return os.environ.get("PUBLIC_RENDERING", "closed") == "open"
 
@@ -66,7 +71,7 @@ def _public_state(c) -> str:
     if not _public_open():
         return "closed"
     day = time.strftime("%Y-%m-%d", time.gmtime())
-    if (c.counter(f"q#public#{day}") >= jobs.PUBLIC["jobs_per_day"]
+    if (c.counter(f"q#public#{day}") >= _public_tier()["jobs_per_day"]
             or c.counter("a#public") >= jobs.PUBLIC["active_jobs"]):
         return "busy"
     return "open"
@@ -154,12 +159,13 @@ def _public(event: dict, method: str, parts: list) -> dict:
         ip = hashlib.sha256(_client_ip(event).encode()).hexdigest()[:20]
         hour = int(now // 3600)
         extra = (f"q#ip#{ip}#{hour}", jobs.PUBLIC["per_ip_per_hour"], int(now + 7200))
-        res = c.submit(item, "public", jobs.PUBLIC["jobs_per_day"], now, jobs.PUBLIC["active_jobs"], extra)
+        tier = _public_tier()
+        res = c.submit(item, "public", tier["jobs_per_day"], now, tier["active_jobs"], extra)
         if res == "active":       # the counter can drift: recount once
             n = c.count_active("public")
-            if n < jobs.PUBLIC["active_jobs"]:
+            if n < tier["active_jobs"]:
                 c.set_active("public", n)
-                res = c.submit(item, "public", jobs.PUBLIC["jobs_per_day"], now, jobs.PUBLIC["active_jobs"], extra)
+                res = c.submit(item, "public", tier["jobs_per_day"], now, tier["active_jobs"], extra)
         if res == "daily":
             return _busy("daily_cap", int(86400 - now % 86400))
         if res == "active":

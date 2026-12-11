@@ -745,3 +745,11 @@ def test_public_job_runs_local_only_and_tags_results(public, tmp_path, monkeypat
     keys = {r["key"] for r in cat["renders"]}
     assert "old" not in keys and res["key"] in keys                              # expired entries drop out
     assert next(r for r in cat["renders"] if r["key"] == res["key"])["expires"] > time.time() + 29 * 86400
+
+
+def test_public_daily_cap_from_stack_parameter(public, monkeypatch):
+    monkeypatch.setenv("PUBLIC_JOBS_PER_DAY", "1")
+    assert pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC})[0] == 202
+    code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC}, ip="203.0.113.9")
+    assert code == 429 and v["reason"] == "daily_cap"
+    assert call("GET", "/api/health")[1]["public"] == "busy"
