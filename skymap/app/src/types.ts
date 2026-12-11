@@ -16,7 +16,10 @@ export interface RomanVisit {
   area_deg2: number
   ra: number
   dec: number
-  rings: Ring[]
+  /** Convex hull of all detector outlines (data builds since 2026-12-11). */
+  hull?: Ring
+  /** Detector outlines: in older data builds, or after loadRomanRings (roman_rings.json). */
+  rings?: Ring[]
 }
 
 export interface JwstVisit {

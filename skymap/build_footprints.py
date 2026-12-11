@@ -5,7 +5,8 @@ Run from the project root:
     uv run --with mocpy --with shapely python -I skymap/build_footprints.py
 
 Outputs (skymap/app/public/data/):
-    roman_visits.json   one footprint (union of all detectors) per Roman visit
+    roman_visits.json   one entry per Roman visit, with its hull outline (convex hull of all detectors)
+    roman_rings.json    the detector outlines of each Roman visit, by visit id (the app loads it on a deep zoom)
     jwst_visits.json    JWST visit footprints: all since 2026-09-01, plus all-time
                         visits near Roman fields
     overlaps.json       Roman x JWST visit pairs that intersect, with area
@@ -532,6 +533,39 @@ def jwst_groups(visits: list[dict]) -> list[dict]:
     return out
 
 
+def visit_hull(v: dict) -> list[list[float]]:
+    """Convex hull of all detector outlines of a visit, in the tangent plane at the visit centre."""
+    from shapely.geometry import MultiPoint
+
+    tan = Tan(v["ra"], v["dec"])
+    pts = tan.fwd([p for r in v["rings"] for p in r])
+    h = MultiPoint([tuple(p) for p in pts]).convex_hull
+    if h.geom_type != "Polygon":
+        return v["rings"][0]
+    sky = tan.inv(np.array(h.exterior.coords)[:-1])
+    return [[round(float(a), 5), round(float(b), 5)] for a, b in sky]
+
+
+def write_roman(rv: list[dict]) -> None:
+    """roman_visits.json without the detector outlines (a hull each), and roman_rings.json with them. The first file
+    is about 0.5 MB gzip instead of 2.9 MB; the app needs the detector outlines only below 1.5 degrees."""
+    light = [{**{k: x for k, x in v.items() if k != "rings"}, "hull": visit_hull(v)} for v in strip(rv)]
+    (OUT / "roman_visits.json").write_text(json.dumps(light, separators=(",", ":")))
+    (OUT / "roman_rings.json").write_text(json.dumps({v["id"]: v["rings"] for v in rv}, separators=(",", ":")))
+    log(f"roman: {len(light)} visits; roman_visits.json {(OUT / 'roman_visits.json').stat().st_size / 1e6:.1f} MB, "
+        f"roman_rings.json {(OUT / 'roman_rings.json').stat().st_size / 1e6:.1f} MB")
+
+
+def read_roman() -> list[dict]:
+    """The Roman visits with their detector outlines, from the output files (the split or the older single file)."""
+    rv = json.loads((OUT / "roman_visits.json").read_text())
+    rings_file = OUT / "roman_rings.json"
+    if rv and "rings" not in rv[0] and rings_file.exists():
+        rings = json.loads(rings_file.read_text())
+        rv = [{**v, "rings": rings[v["id"]]} for v in rv if v["id"] in rings]
+    return rv
+
+
 def write_jwst_groups(jv: list[dict]) -> dict:
     t = time.time()
     out = {"generated": datetime.now(UTC).isoformat()[:19] + "Z", "link_deg": GROUP_LINK_DEG,
@@ -555,10 +589,15 @@ def main():
     ap.add_argument("--reuse-jwst", action="store_true", help="reuse the cached all-time JWST rows near Roman fields")
     ap.add_argument("--depth-only", action="store_true", help="only depth_moc.json, from the visit files already in the output")
     ap.add_argument("--groups-only", action="store_true", help="only jwst_groups.json, from the visit file already in the output")
+    ap.add_argument("--roman-split-only", action="store_true",
+                    help="only roman_visits.json (hulls) and roman_rings.json, from the Roman files already in the output")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     if args.depth_only:
-        write_depth(json.loads((OUT / "roman_visits.json").read_text()), json.loads((OUT / "jwst_visits.json").read_text()))
+        write_depth(read_roman(), json.loads((OUT / "jwst_visits.json").read_text()))
+        return
+    if args.roman_split_only:
+        write_roman(read_roman())
         return
     if args.groups_only:
         write_jwst_groups(json.loads((OUT / "jwst_visits.json").read_text()))
@@ -611,7 +650,7 @@ def main():
     write_depth(rv, jv)
     write_jwst_groups(jv)
 
-    (OUT / "roman_visits.json").write_text(json.dumps(strip(rv)))
+    write_roman(rv)
     (OUT / "jwst_visits.json").write_text(json.dumps(strip(jv)))
     (OUT / "overlaps.json").write_text(json.dumps(ov))
 

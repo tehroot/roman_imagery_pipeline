@@ -1,6 +1,7 @@
 import A from 'aladin-lite'
 import { useEffect, useRef, useState, type MutableRefObject, type PointerEvent as RPointerEvent } from 'react'
-import { buildOutlines, hullRing, needRefresh, selectOutlines, sepDeg, type CoverState, type Outline } from './footprints'
+import { loadRomanRings, romanHull as romanHullRing, romanRings } from './data'
+import { buildOutlines, needRefresh, selectOutlines, sepDeg, type CoverState, type Outline } from './footprints'
 import { DEPTH_COLORS, groupYearColor } from './depth'
 import { packRings, ringContains } from './healpix'
 import { ellipseRing, objectsNear, typeText, type CatObject } from './objects'
@@ -255,6 +256,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
   const pickCell = useRef<(ra: number, dec: number) => Pick | null>(() => null)
   const pickDense = useRef<(ra: number, dec: number) => Pick | null>(() => null)
   const pickGroup = useRef<(ra: number, dec: number) => Pick | null>(() => null)
+  const onRomanRings = useRef<() => void>(() => {})
   const cellsActive = useRef(false) // skycell outlines or state maps are shown
   // The pointer is inside a shown skycell and Alt is not held: the visit and overlap outlines take no hover or click,
   // so the cell gets them (Alt + click selects the outline under the pointer). Set before Aladin's own handlers run.
@@ -365,10 +367,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       aladin.setBaseImageLayer(baseLayer)
       objs.current.base = baseLayer
       objs.current.baseKind = 'sky'
-      const detailLayer = surveyLayer(survey)
-      aladin.setOverlayImageLayer(detailLayer, 'detail')
-      detailLayer.setOpacity(blend ? detailOpacity(initial.fov) : 1)
-      objs.current.detail = detailLayer
+      // The detail survey is added at the first view that shows it (see showDetail): Aladin loads the tiles of
+      // a layer at opacity 0 too, so at a wide start view it cost about 20 tile requests (3 MB) for nothing.
 
       // Constellation lines and names (d3-celestial data, BSD-3-Clause): orientation at wide fields.
       const cl = A.graphicOverlay({ name: 'Constellation lines', color: 'rgba(175, 195, 240, 0.55)', lineWidth: 1 })
@@ -421,8 +421,20 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       }
       const romanSel = (v: (typeof data.roman)[number]): Sel => ({ kind: 'roman', item: v })
       const jwstSel = (v: (typeof data.jwst)[number]): Sel => ({ kind: 'jwst', item: v })
-      const romanHull = lazy(() => buildOutlines(data.roman, (v) => [hullRing(v.rings, v.ra, v.dec)], romanSel, (v) => v.t1), 'roman_hull')
-      const romanDetail = lazy(() => buildOutlines(data.roman, (v) => v.rings, romanSel, (v) => v.t1), 'roman_detail')
+      const romanHull = lazy(() => buildOutlines(data.roman, (v) => [romanHullRing(v)], romanSel, (v) => v.t1), 'roman_hull')
+      // Detector outlines: roman_rings.json loads at the first need (a zoom below DETAIL_FOV); until then the
+      // hulls stand in, and the outlines refresh when the file is in.
+      const romanDetailBuilt = lazy(() => buildOutlines(data.roman, (v) => romanRings(v), romanSel, (v) => v.t1), 'roman_detail')
+      let ringsIn = data.roman.every((v) => v.rings)
+      const romanDetail = () => {
+        if (ringsIn) return romanDetailBuilt()
+        loadRomanRings(data.roman).then((ok) => {
+          if (!ok || ringsIn) return
+          ringsIn = true
+          onRomanRings.current()
+        })
+        return romanHull()
+      }
       const jr = lazy(() => buildOutlines(data.jwst.filter((v) => v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_recent')
       const ja = lazy(() => buildOutlines(data.jwst.filter((v) => !v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_all')
       const ov = lazy(() => buildOutlines(data.overlaps, (o) => o.rings, (o): Sel => ({ kind: 'overlap', item: o }), (o) => o.jwst_t0), 'overlap')
@@ -432,7 +444,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       const jgRecent = lazy(() => buildOutlines(data.jwstGroups?.recent ?? [], (g) => g.rings, groupSel, (g) => g.t1), 'jwst_groups_recent')
       const idle = (f: () => void) =>
         typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(f, { timeout: 4000 }) : window.setTimeout(f, 200)
-      const prewarm = [romanHull, jr, ja, ov, romanDetail, ...(data.jwstGroups ? [jgAll, jgRecent] : [])]
+      // the detector outlines are not prewarmed: they need a second file (roman_rings.json), loaded on a deep zoom
+      const prewarm = [romanHull, jr, ja, ov, ...(ringsIn ? [romanDetailBuilt] : []), ...(data.jwstGroups ? [jgAll, jgRecent] : [])]
       const next = () => {
         const f = prewarm.shift()
         if (!f) return
@@ -487,6 +500,11 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         groups.jwstGroupsRecent = { overlay: overlay('JWST programs since 2026-09-01', COLORS.jwst), make: groupMake, coarse: jgRecent, detail: jgRecent }
         groups.jwstGroupsAll = { overlay: overlay('JWST programs, all time', COLORS.jwst), make: groupMake, coarse: jgAll, detail: jgAll }
         groups.overlap = { overlay: overlay('Roman x JWST overlap', COLORS.overlap, 2), make: poly(COLORS.overlap, true), coarse: ov, detail: ov }
+        // the detector outlines are in: the Roman group draws them at its next refresh
+        onRomanRings.current = () => {
+          groups.roman.cover = null
+          refreshPolys.current?.()
+        }
         mark('poly_prepare')
         refreshPolys.current = (force = false) => {
           const [ra, dec] = aladin.getRaDec()
@@ -637,19 +655,22 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       // The visits whose outlines contain (ra, dec), newest first: the click list of the revisit depth layer.
       // About 10,000 visits: a distance test, then the rings of the near ones (each visit's radius is made once).
       let visitRadius: { roman: number[]; jwst: number[] } | null = null
-      const radiusOf = (v: { ra: number; dec: number; rings: Ring[] }) => {
+      const radiusOf = (v: { ra: number; dec: number }, rings: Ring[]) => {
         let r = 0
-        for (const ring of v.rings) for (const [a, d] of ring) r = Math.max(r, sepDeg(v.ra, v.dec, a, d))
+        for (const ring of rings) for (const [a, d] of ring) r = Math.max(r, sepDeg(v.ra, v.dec, a, d))
         return r
       }
       const pickDepth = (ra: number, dec: number): Pick | null => {
-        visitRadius ??= { roman: data.roman.map(radiusOf), jwst: data.jwst.map(radiusOf) }
-        const hits = <V extends { ra: number; dec: number; rings: Ring[]; t0: string }>(vs: V[], rad: number[]) =>
+        // the hull and the detector outlines have the same outermost corners, so one radius serves both
+        visitRadius ??= { roman: data.roman.map((v) => radiusOf(v, [romanHullRing(v)])), jwst: data.jwst.map((v) => radiusOf(v, v.rings)) }
+        // Roman: the detector outlines when loaded (the first click starts the load), else the hull
+        void loadRomanRings(data.roman)
+        const hits = <V extends { ra: number; dec: number; t0: string }>(vs: V[], rad: number[], ringsOf: (v: V) => Ring[]) =>
           vs
-            .filter((v, i) => sepDeg(ra, dec, v.ra, v.dec) <= rad[i] && v.rings.some((r) => ringContains(r, ra, dec)))
+            .filter((v, i) => sepDeg(ra, dec, v.ra, v.dec) <= rad[i] && ringsOf(v).some((r) => ringContains(r, ra, dec)))
             .sort((x, y) => y.t0.localeCompare(x.t0))
-        const roman = hits(data.roman, visitRadius.roman)
-        const jwst = hits(data.jwst, visitRadius.jwst)
+        const roman = hits(data.roman, visitRadius.roman, romanRings)
+        const jwst = hits(data.jwst, visitRadius.jwst, (v) => v.rings)
         return roman.length || jwst.length ? { sel: { kind: 'depth', item: { ra, dec, roman, jwst } }, ring: null } : null
       }
       // - with the revisit depth layer on and a click (not hover: it tests every visit): above DENSE_FOV the visits
@@ -1260,28 +1281,23 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     return { x: e.clientX - r.left, y: e.clientY - r.top }
   }
 
-  // detail survey: replace the layer when the choice changes
+  // Detail survey: added when a view first shows it (sky on, and below 40° with the blend), and replaced when the
+  // choice changes. Once added it stays (at opacity 0 above 40°): Aladin draws holes when a removed survey URL is
+  // added again (README).
   useEffect(() => {
     if (!ready) return
-    if (objs.current.detailId === survey || (!objs.current.detailId && objs.current.detail)) {
-      objs.current.detailId = survey
-      return
+    const opacity = sky ? (blend ? detailOpacity(fov) : 1) : 0
+    const o = objs.current
+    if (opacity > 0 && (!o.detail || o.detailId !== survey)) {
+      const l = surveyLayer(survey)
+      al.current.setOverlayImageLayer(l, 'detail')
+      o.detail = l
+      o.detailId = survey
     }
-    const l = surveyLayer(survey)
-    al.current.setOverlayImageLayer(l, 'detail')
-    objs.current.detail = l
-    objs.current.detailId = survey
-    l.setOpacity(sky ? (blend ? detailOpacity(fov) : 1) : 0)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, survey])
-
-  // wide-field blend follows the zoom
-  useEffect(() => {
-    if (!ready) return
     // Sky off: the base layer becomes a uniform black survey (public/data/sky/black-hips), and the detail
     // survey hides. Setting the survey opacities to 0 instead left Aladin with no opaque layer under the Roman
     // images: the canvas then showed transparent and grey tile-shaped bands around them (checked 2026-12-09).
-    objs.current.detail?.setOpacity(sky ? (blend ? detailOpacity(fov) : 1) : 0)
+    o.detail?.setOpacity(opacity)
     // Aladin fills sky without survey tiles with its background colour (default grey): black when the sky is off
     al.current.setBackgroundColor(sky ? 'rgb(60, 60, 60)' : 'rgb(0, 0, 0)')
     if (objs.current.baseKind !== (sky ? 'sky' : 'black')) {
@@ -1297,7 +1313,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       objs.current.base = layer
       objs.current.baseKind = sky ? 'sky' : 'black'
     }
-  }, [ready, fov, blend, sky])
+  }, [ready, fov, blend, sky, survey])
 
   useEffect(() => {
     if (ready) al.current.setProjection(projection)

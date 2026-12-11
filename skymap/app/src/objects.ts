@@ -3,7 +3,7 @@
 // to the Roman skycells by the pipeline. The extent is the catalogue ellipse, not the real outline.
 
 import { sepDeg } from './footprints'
-import { apiError, SKYBOX_URL } from './skybox'
+import { apiError, apiOrCatalog, SKYBOX_URL } from './skybox'
 
 export interface CatObject {
   id: string
@@ -158,7 +158,7 @@ export const skycellObjects = (skycell: string, limit = 12, signal?: AbortSignal
     signal,
   )
 
-export const datasets = (signal?: AbortSignal) => get<DatasetIndex>('/datasets', signal)
+export const datasets = (signal?: AbortSignal) => apiOrCatalog<DatasetIndex>('/datasets', 'datasets.json', signal)
 
 /** Readable type: "globular_cluster" -> "globular cluster". */
 export const typeText = (t: string) => t.replace(/_/g, ' ')

@@ -1,4 +1,5 @@
-import type { ProductIndex, SkyData } from './types'
+import { hullRing } from './footprints'
+import type { ProductIndex, Ring, RomanVisit, SkyData } from './types'
 
 const base = import.meta.env.BASE_URL
 
@@ -31,7 +32,14 @@ async function get<T>(name: string): Promise<T> {
 /** An optional data file: null when it is missing or does not load (the app then works without that layer). */
 const getOptional = <T,>(name: string): Promise<T | null> => get<T>(name).catch(() => null)
 
-export async function loadSkyData(): Promise<SkyData> {
+/**
+ * The footprint data, loaded once per page. main.tsx starts it before the app code loads (the app code is a
+ * separate chunk of about 3 MB), so the data and the code download in parallel; the app takes the same promise.
+ */
+let skyData: Promise<SkyData> | null = null
+export const loadSkyData = (): Promise<SkyData> => (skyData ??= fetchSkyData())
+
+async function fetchSkyData(): Promise<SkyData> {
   const [meta, roman, jwst, overlaps, groups, schedule, rm, jm, om, cLines, cNames, imagery, depth, jwstGroups] = await Promise.all([
     get<SkyData['meta']>('meta.json'),
     get<SkyData['roman']>('roman_visits.json'),
@@ -89,4 +97,35 @@ export function fmtRaDec(ra: number | null, dec: number | null): string {
   const ds = ((ad - dd) * 60 - dm) * 60
   const p = (n: number, w = 2) => String(n).padStart(w, '0')
   return `${p(hh)}ʰ${p(mm)}ᵐ${ss.toFixed(0).padStart(2, '0')}ˢ  ${sg}${p(dd)}°${p(dm)}′${ds.toFixed(0).padStart(2, '0')}″`
+}
+
+// ---------- Roman detector outlines (roman_rings.json)
+
+/** The hull outline of a Roman visit (from the data, or computed from the detector outlines of an older build). */
+export const romanHull = (v: RomanVisit): Ring => (v.hull ??= hullRing(v.rings ?? [], v.ra, v.dec))
+/** The detector outlines of a visit when they are loaded, else its hull. */
+export const romanRings = (v: RomanVisit): Ring[] => v.rings ?? [romanHull(v)]
+
+let romanRingsLoad: Promise<boolean> | null = null
+/**
+ * Load the detector outlines (roman_rings.json, about 2.6 MB gzip) into the visits, once. The map needs them only
+ * below 1.5 degrees and for the revisit depth list; the first file has one hull per visit. Resolves true when the
+ * visits have their outlines (also with an older data build, where they came in roman_visits.json).
+ */
+export function loadRomanRings(roman: RomanVisit[]): Promise<boolean> {
+  if (roman.every((v) => v.rings)) return Promise.resolve(true)
+  romanRingsLoad ??= fetch(`${base}data/roman_rings.json`, { cache: 'no-cache' })
+    .then((r) => {
+      if (!r.ok) throw new Error(`roman_rings.json: HTTP ${r.status}`)
+      return r.json() as Promise<Record<string, Ring[]>>
+    })
+    .then((rings) => {
+      for (const v of roman) v.rings = rings[v.id] ?? [romanHull(v)]
+      return true
+    })
+    .catch(() => {
+      romanRingsLoad = null // try again at the next need
+      return false
+    })
+  return romanRingsLoad
 }

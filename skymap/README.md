@@ -481,6 +481,9 @@ uv run --with mocpy --with shapely python -I skymap/build_footprints.py
   visit files already in the output, with no MAST query (about 20 s).
 - Use `--groups-only` to make only `jwst_groups.json` (JWST visits grouped by
   program) from `jwst_visits.json`, with no MAST query (about 1 s).
+- Use `--roman-split-only` to write `roman_visits.json` (one hull outline per
+  visit) and `roman_rings.json` (the detector outlines by visit id) from the
+  Roman files already in the output (either format), with no MAST query.
 
 ## Run the app
 
@@ -601,18 +604,25 @@ Upload the footprint data from the Mac with your own AWS login, after each run
 of `build_footprints.py`:
 
 ```bash
-aws s3 sync skymap/app/public/data/ "s3://$BUCKET/site/data/" --exclude "sky/*" --exclude "roman_visits.json" --cache-control no-cache
-gzip -9 -n -c skymap/app/public/data/roman_visits.json > /tmp/roman_visits.json.gz
-aws s3 cp /tmp/roman_visits.json.gz "s3://$BUCKET/site/data/roman_visits.json" --content-encoding gzip --content-type application/json --cache-control no-cache
+aws s3 sync skymap/app/public/data/ "s3://$BUCKET/site/data/" --exclude "sky/*" --exclude "roman_visits.json" --exclude "roman_rings.json" --cache-control no-cache
+for f in roman_visits roman_rings; do
+  gzip -9 -n -c "skymap/app/public/data/$f.json" > "/tmp/$f.json.gz"
+  aws s3 cp "/tmp/$f.json.gz" "s3://$BUCKET/site/data/$f.json" --content-encoding gzip --content-type application/json --cache-control no-cache
+done
 aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/data/*"
 ```
 
-`roman_visits.json` (12.5 MB) is larger than the CloudFront compression limit
-(10,000,000 bytes), so CloudFront would send it without gzip. Thus the sync
-leaves it out, and the next command uploads a gzip copy (about 3.0 MB) with
-`Content-Encoding: gzip`. A later sync cannot overwrite it, because the sync
-excludes it. `-n` leaves the name and time out of the gzip header, so the same
+CloudFront compresses only files up to 10,000,000 bytes. `roman_rings.json`
+(9.9 MB on 2026-12-11) passes that limit as Roman visits come in, and the
+single `roman_visits.json` of older builds was 12.5 MB. Thus the sync leaves
+both Roman files out, and the loop uploads gzip copies with
+`Content-Encoding: gzip`. A later sync cannot overwrite them, because the sync
+excludes them. `-n` leaves the name and time out of the gzip header, so the same
 input gives the same bytes. All browsers accept gzip.
+
+Order: deploy an app that reads the split Roman files (since 2026-12-11) before
+the first data upload with `roman_rings.json`; an older app cannot read the
+hull-only `roman_visits.json`. The new app reads both formats.
 
 CloudFront accepts `*` only at the end of an invalidation path, so the path is
 `/data/*`.
@@ -739,6 +749,36 @@ costs are in memory, data size and start-up:
 Open, not changed: `/renderable` is 17 MB of JSON (144 ms parse on the main
 thread); the bundle is 2.96 MB (940 kB gzip), of which Aladin Lite is 2.6 MB;
 the Roman hull build is one task of about 124 ms in the idle prewarm.
+
+### Start-up and public mode (2026-12-11)
+
+- **Roman visit file split.** `roman_visits.json` has one hull outline per
+  visit: 0.48 MB gzip instead of 2.94 MB on the first load. `roman_rings.json`
+  (2.6 MB gzip) has the detector outlines and loads at the first zoom below
+  1.5° or the first revisit-depth click; until then the hulls stand in. The
+  browser no longer computes the hulls (about 124 ms at start-up). Test: the
+  same 2,410 detector outlines at 1° in the LMC and the same depth list (1,437
+  visits) with the split and with the older single file.
+- **Detail survey only when visible.** Aladin loads the tiles of a layer at
+  opacity 0 too, so the DSS layer is added at the first view below 40° (or with
+  the blend off). At a wide start view: 22 tile requests (4.95 MB) instead of
+  44 (6.48 MB).
+- **Skycell list once.** `/renderable` loads without a filter choice; the app
+  computes "ready" and "needs a download" per choice (`withFlags`, 6.8 ms for
+  53,089 rows). Before, each new choice loaded the list again (4 MB, and 4.95 s
+  on the server for a choice it had not cached). Test: the same flags as the API
+  for all rows and three filter sets.
+- **Data before code.** `main.tsx` starts the data download and then loads the
+  app code (React, Aladin, the panels) as a separate chunk; the entry is 4.5 kB.
+  On a throttled test link the total time did not change (both downloads share
+  the link), so the gain is small; the live measurement decides if it stays.
+- **Public mode.** With no render API (`/health` answers 404 or a proxy error,
+  or does not answer), the app hides the render bar, the Renders tab and the
+  render actions of the cards, and reads the published catalogue
+  (`/data/catalog/`: `renderable.json`, `datasets.json`, `profiles.json`,
+  `objects.json`) through `apiOrCatalog` in `src/skybox.ts`. The field list is
+  "Roman data in MAST" and the skycell card gives the filters in MAST. A local
+  app whose API is down shows the same view.
 
 ### Revisit depth (2026-12-10)
 

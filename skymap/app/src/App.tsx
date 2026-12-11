@@ -7,7 +7,7 @@ import * as zipdl from './zipdl'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
 import type { RenderJob } from './skybox'
-import { fmtAge, fmtDuration, fmtRaDec, fmtUtc, loadSkyData } from './data'
+import { fmtAge, fmtDuration, fmtRaDec, fmtUtc, loadSkyData, romanHull } from './data'
 import type { JwstVisit, Layers, OverlapGroup, RomanProduct, RomanVisit, ScheduleVisit, Selection, SkyData } from './types'
 
 const SURVEYS: [string, string][] = [
@@ -88,7 +88,7 @@ function programFields(data: SkyData, program: number): ProgramField[] {
       const dec = Math.atan2(z, Math.hypot(x, y)) / r
       // field of view: all visit corners plus a margin; one WFI visit is about 0.8 deg across
       let rad = 0
-      for (const v of vs) for (const ring of v.rings) for (const [a, d] of ring) rad = Math.max(rad, sepDeg(ra, dec, a, d))
+      for (const v of vs) for (const [a, d] of romanHull(v)) rad = Math.max(rad, sepDeg(ra, dec, a, d))
       const newest = vs.reduce((a, b) => (b.t1 > a.t1 ? b : a))
       return { ra, dec, fov: Math.min(60, Math.max(0.6, rad * 2.4)), visits: vs, newest }
     })
@@ -248,13 +248,19 @@ export default function App() {
   )
 
   // ---- render API: state, settings and presets
-  const [api, setApi] = useState<{ ok: boolean; detail: string } | null>(null)
+  const [api, setApi] = useState<skybox.ApiState | null>(null)
+  // Public mode: no render API here (the public site, or a local API that is down). The map, the search and the
+  // skycell list read the published catalogue; the render controls and the Renders tab hide.
+  const publicMode = api?.missing === true
   const [presets, setPresets] = useState<skybox.ProfilePreset[]>([])
   useEffect(() => {
     // The live tiles start after /health and /profiles: else these small calls wait 6-11 s behind the tile
     // requests at the API (measured 2026-12-10), and the render buttons wait for /health.
-    Promise.allSettled([skybox.health().then(setApi), skybox.profiles(['F213', 'F158', 'F062']).then(setPresets, () => setPresets([]))]).then(() =>
-      skybox.dynamicLayers().then(setDynList),
+    Promise.allSettled([skybox.health().then((h) => (setApi(h), h)), skybox.profiles(['F213', 'F158', 'F062']).then(setPresets, () => setPresets([]))]).then(
+      ([h]) => {
+        // no live tiles without the API
+        if (h.status === 'fulfilled' && !h.value.missing) skybox.dynamicLayers().then(setDynList)
+      },
     )
   }, [])
   const viewRef = useRef<(() => ViewState) | null>(null)
@@ -277,23 +283,27 @@ export default function App() {
   )
   /** A Roman and a JWST render of the same box, shown in the compare view. */
   const [compare, setCompare] = useState<[RenderJob, RenderJob] | null>(null)
-  // Roman L3 skycells the render API knows, with their state for the chosen filters
+  // Roman L3 skycells the render API knows (or the published copy), with their state per filter. Loaded once and
+  // after downloads; a new filter choice only computes the flags again (withFlags).
   const [cellIndex, setCellIndex] = useState<skybox.RenderableIndex | null>(null)
   const [cellsSeq, setCellsSeq] = useState(0)
   useEffect(() => {
     const ac = new AbortController()
-    skybox.renderable(renderFilters, ac.signal).then((r) => {
-      if (!ac.signal.aborted) setCellIndex(r)
-    })
+    skybox.renderable(ac.signal).then(
+      (r) => {
+        if (!ac.signal.aborted) setCellIndex(r)
+      },
+      () => {},
+    )
     return () => ac.abort()
-  }, [renderFilters, cellsSeq])
+  }, [cellsSeq])
   // After a MAST download the skycell states change. The list is 4 MB: reload it at most once per 5 s.
   const cellsTimer = useRef<number | undefined>(undefined)
   const reloadCellsSoon = useCallback(() => {
     window.clearTimeout(cellsTimer.current)
     cellsTimer.current = window.setTimeout(() => setCellsSeq((n) => n + 1), 5000)
   }, [])
-  const cells = useMemo(() => cellIndex?.cells ?? [], [cellIndex])
+  const cells = useMemo(() => skybox.withFlags(cellIndex?.cells ?? [], renderFilters), [cellIndex, renderFilters])
   const fields = useMemo(() => skybox.dataFields(cells), [cells])
   const patchRender = useCallback((id: string, f: (r: RenderJob) => RenderJob) => setRenders((rs) => rs.map((r) => (r.id === id ? f(r) : r))), [])
 
@@ -684,17 +694,17 @@ export default function App() {
           </p>
         </header>
         <nav className="tabs" role="tablist" aria-label="Panel sections">
-          {TABS.map(([k, label]) => (
+          {TABS.filter(([k]) => !(publicMode && k === 'renders')).map(([k, label]) => (
             <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
               {label}
               {k === 'renders' && busy > 0 && <span className="tab-count">{busy}</span>}
             </button>
           ))}
         </nav>
-        <div className="tab-body" hidden={tab !== 'find'}>
+        <div className="tab-body" hidden={tab !== 'find' && !(publicMode && tab === 'renders')}>
           <ObjectSearch goto={goto} select={select} />
           <DatasetsPanel goto={goto} />
-          <DataPanel fields={fields} index={cellIndex} filters={renderFilters} titles={programTitle} goto={goto} />
+          <DataPanel fields={fields} index={cellIndex} filters={renderFilters} titles={programTitle} goto={goto} publicMode={publicMode} />
         </div>
         <div className="tab-body" hidden={tab !== 'imagery'}>
           <Imagery
@@ -716,7 +726,7 @@ export default function App() {
             select={select}
           />
         </div>
-        <div className="tab-body" hidden={tab !== 'renders'}>
+        <div className="tab-body" hidden={tab !== 'renders' || publicMode}>
           <RenderPanel
             api={api}
             renders={renders}
@@ -806,6 +816,7 @@ export default function App() {
             {sky ? 'Hide background sky' : 'Show background sky'}
           </button>
         </nav>
+        {!publicMode && (
         <RenderBar
           api={api}
           presets={presets}
@@ -830,6 +841,7 @@ export default function App() {
           waiting={active.waiting}
           openRenders={openRenders}
         />
+        )}
         {(region || regionMsg) && (
           <PlanCard
             region={region}
@@ -851,7 +863,7 @@ export default function App() {
           />
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
-        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} />}
+        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={!publicMode} />}
       </main>
     </div>
   )
@@ -1493,11 +1505,12 @@ const DataPanel = memo(function DataPanel(p: {
   filters: string[]
   titles: Map<number, string>
   goto: (ra: number | null, dec: number | null, f?: number) => void
+  publicMode: boolean
 }) {
   const ix = p.index
   return (
     <section className="block">
-      <h2>Roman data you can render</h2>
+      <h2>{p.publicMode ? 'Roman data in MAST' : 'Roman data you can render'}</h2>
       {!ix ? (
         <p className="fine">Loading the skycell list…</p>
       ) : ix.error ? (
@@ -1509,11 +1522,13 @@ const DataPanel = memo(function DataPanel(p: {
               const others = f.cells.filter((c) => !c.renderable)
               // the filters those skycells do have (not the whole field's)
               const otherFilters = [...new Set(others.flatMap((c) => Object.keys(c.filters)))].sort()
-              const state = [
-                f.ready ? `${f.ready} ready` : '',
-                f.download ? `${f.download} need a download` : '',
-                others.length ? `${others.length} with ${otherFilters.join(', ')} only` : '',
-              ].filter(Boolean)
+              const state = p.publicMode
+                ? [`filters ${[...new Set(f.cells.flatMap((c) => Object.keys(c.filters)))].sort().join(', ')}`]
+                : [
+                    f.ready ? `${f.ready} ready` : '',
+                    f.download ? `${f.download} need a download` : '',
+                    others.length ? `${others.length} with ${otherFilters.join(', ')} only` : '',
+                  ].filter(Boolean)
               return (
                 <li key={f.key}>
                   <button className="row-btn" onClick={() => p.goto(f.ra, f.dec, f.size)}>
@@ -1529,11 +1544,18 @@ const DataPanel = memo(function DataPanel(p: {
               )
             })}
           </ul>
-          <p className="fine">
-            Ready: all of {p.filters.join(', ')} are on the pipeline server; a render takes seconds. Need a download: some are only in MAST; a
-            render first downloads them. The map shows these skycells in green (solid: ready, dashed: download) below 15°.
-            {ix.inventory_refreshed?.[1] ? ` MAST inventory from ${fmtUtc(ix.inventory_refreshed[1])}.` : ' Skycells that are only in MAST are not listed yet.'}
-          </p>
+          {p.publicMode ? (
+            <p className="fine">
+              Roman L3 skycells in MAST, by program and field. The map shows them below 15°.
+              {ix.inventory_refreshed?.[1] ? ` MAST inventory from ${fmtUtc(ix.inventory_refreshed[1])}.` : ''}
+            </p>
+          ) : (
+            <p className="fine">
+              Ready: all of {p.filters.join(', ')} are on the pipeline server; a render takes seconds. Need a download: some are only in MAST; a
+              render first downloads them. The map shows these skycells in green (solid: ready, dashed: download) below 15°.
+              {ix.inventory_refreshed?.[1] ? ` MAST inventory from ${fmtUtc(ix.inventory_refreshed[1])}.` : ' Skycells that are only in MAST are not listed yet.'}
+            </p>
+          )}
         </>
       )}
     </section>
@@ -1542,8 +1564,6 @@ const DataPanel = memo(function DataPanel(p: {
 
 // ------------------------------------------------------------------ Skybox renders
 
-/** Saves finished renders as a zip (PNG, JSON and a manifest); shows the progress and a cancel button while it runs. */
-/** A zip of this browser's finished renders (`renders`), or of a list that loads after the click (`source`). */
 /** Downloads shown in the Renders view: the newest transfers first, at most this many. */
 const SERVER_DL_MAX = 5
 
@@ -1618,6 +1638,10 @@ function JobState({ r }: { r: RenderJob }) {
   return r.detail ? <span className="row-meta">{r.detail}</span> : null
 }
 
+/**
+ * Saves finished renders as a zip (PNG, JSON and a manifest): this browser's finished renders (`renders`), or a
+ * list that loads after the click (`source`). Shows the progress and a cancel button while it runs.
+ */
 function ZipButton({ label, renders, source, text }: { label: string; renders?: RenderJob[]; source?: () => Promise<zipdl.ZipItem[]>; text: string }) {
   const [st, setSt] = useState<{ ac?: AbortController; p?: zipdl.ZipProgress; err?: string; done?: string } | null>(null)
   const n = renders ? zipdl.zipRenders(renders).length : 1
@@ -2722,7 +2746,7 @@ function GroupVisits({ ids, jwst, select }: { ids: string[]; jwst: JwstVisit[]; 
   return <DepthVisits roman={[]} jwst={visits} select={select} />
 }
 
-function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean }) {
+function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean }) {
   // the catalogued objects of a selected skycell
   const [cellObjects, setCellObjects] = useState<cat.CatObject[] | null>(null)
   const cellName = sel.kind === 'skycell' ? sel.item.skycell : null
@@ -2778,7 +2802,9 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
     ]
   } else if (sel.kind === 'skycell') {
     const c = sel.item
-    const where: Record<string, string> = { local: 'on the pipeline server', registered: 'in MAST (download)', mast: 'in MAST (download)' }
+    const where: Record<string, string> = canRender
+      ? { local: 'on the pipeline server', registered: 'in MAST (download)', mast: 'in MAST (download)' }
+      : { local: 'in MAST, also on the pipeline server', registered: 'in MAST', mast: 'in MAST' }
     title = `Roman skycell ${c.skycell}`
     pos = [c.ra, c.dec]
     fovGo = 0.12
@@ -2787,15 +2813,19 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
       ...Object.keys(c.filters)
         .sort()
         .map((f): [string, string] => [f, `${where[c.filters[f]] ?? c.filters[f]}${c.exptime?.[f] ? `, ${Math.round(c.exptime[f])} s` : ''}`]),
-      // from the cell's filter list, not its ready flags: those follow the filter choice only after the list reloads
-      [
-        'Render',
-        skybox.cellHasLocal(c, filters)
-          ? `ready with ${filters.join(', ')}`
-          : skybox.cellHas(c, filters)
-            ? `${filters.join(', ')} after a download${fetchData ? '' : ': turn on MAST download'}`
-            : `not with ${filters.join(', ')}; works with ${skybox.choiceFits([c]).map(skybox.choiceName).join(', ')}`,
-      ],
+      // from the cell's filter list; no render row where this page cannot render (public mode)
+      ...(canRender
+        ? [
+            [
+              'Render',
+              skybox.cellHasLocal(c, filters)
+                ? `ready with ${filters.join(', ')}`
+                : skybox.cellHas(c, filters)
+                  ? `${filters.join(', ')} after a download${fetchData ? '' : ': turn on MAST download'}`
+                  : `not with ${filters.join(', ')}; works with ${skybox.choiceFits([c]).map(skybox.choiceName).join(', ')}`,
+            ] as [string, string],
+          ]
+        : []),
       [
         'Objects',
         cellObjects == null
@@ -2917,7 +2947,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
             Go to position
           </button>
         )}
-        {sel.kind === 'object' && sel.item.skycells?.length !== 0 && (
+        {canRender && sel.kind === 'object' && sel.item.skycells?.length !== 0 && (
           <button
             className="action"
             onClick={() => {
@@ -2929,12 +2959,13 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
             Render this object
           </button>
         )}
-        {sel.kind === 'skycell' && skybox.cellHas(sel.item, filters) && (
+        {canRender && sel.kind === 'skycell' && skybox.cellHas(sel.item, filters) && (
           <button className="action" onClick={() => renderCell(sel.item)}>
             Render this skycell
           </button>
         )}
-        {sel.kind === 'skycell' &&
+        {canRender &&
+          sel.kind === 'skycell' &&
           !skybox.cellHas(sel.item, filters) &&
           skybox
             .choiceFits([sel.item])

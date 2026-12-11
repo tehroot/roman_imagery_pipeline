@@ -156,22 +156,66 @@ export interface ProfilePreset {
   doc?: string
 }
 
-export async function health(signal?: AbortSignal): Promise<{ ok: boolean; detail: string }> {
+/** The API state. `missing`: no render API at this address (the public site, or a local API that is down). */
+export interface ApiState {
+  ok: boolean
+  detail: string
+  missing?: boolean
+}
+
+export async function health(signal?: AbortSignal): Promise<ApiState> {
   try {
     const r = await fetch(`${SKYBOX_URL}/health`, { signal })
-    if (!r.ok) return { ok: false, detail: apiError('/health', r.status) }
+    // 404 (no API path: the public site), or 502/503/504 from a proxy whose API does not answer
+    if (!r.ok) return { ok: false, detail: apiError('/health', r.status), missing: r.status === 404 || r.status >= 502 }
     const j = (await r.json()) as { ok?: boolean; gpu_daemon?: { ok?: boolean } }
     const gpu = j.gpu_daemon?.ok
     return { ok: !!j.ok, detail: j.ok ? (gpu ? 'API and GPU daemon ready' : 'API ready; GPU daemon not ready') : 'API reports not ready' }
   } catch (e) {
-    return { ok: false, detail: `${SKYBOX_URL} does not answer (${e instanceof Error ? e.message : String(e)})` }
+    if (signal?.aborted) throw e
+    return { ok: false, detail: `${SKYBOX_URL} does not answer (${e instanceof Error ? e.message : String(e)})`, missing: true }
   }
 }
 
+/**
+ * The published catalogue: copies of some API answers that the C240 writes to /data/catalog/ every 15 min
+ * (renderable, datasets, profiles, objects; manifest.json says what is there). The public site has no render
+ * API and reads these.
+ */
+export const CATALOG_BASE = new URL(`${import.meta.env.BASE_URL}data/catalog/`, window.location.href).toString()
+/** null: not known yet; true: the API answered; false: it did not, so the next calls go to the catalogue. */
+let apiAnswers: boolean | null = null
+
+/**
+ * GET an API path as JSON; when the API does not answer (and has not answered before in this page), read the
+ * catalogue file instead. After a first answer the API stays the source: a later failure is an error.
+ */
+export async function apiOrCatalog<T>(path: string, file: string, signal?: AbortSignal): Promise<T> {
+  if (apiAnswers !== false) {
+    try {
+      const r = await fetch(`${SKYBOX_URL}${path}`, { signal })
+      if (r.ok && (r.headers.get('content-type') ?? '').includes('json')) {
+        const v = (await r.json()) as T
+        apiAnswers = true
+        return v
+      }
+      if (apiAnswers === true) throw new Error(apiError(path.split('?')[0], r.status))
+    } catch (e) {
+      if (signal?.aborted || apiAnswers === true) throw e
+    }
+    apiAnswers = false
+  }
+  const r = await fetch(CATALOG_BASE + file, { signal })
+  if (!r.ok) throw new Error(apiError(`/data/catalog/${file}`, r.status))
+  return (await r.json()) as T
+}
+
+/** The profile presets; the catalogue copy is for the default colour set F213, F158, F062. */
 export async function profiles(filters: string[]): Promise<ProfilePreset[]> {
-  const r = await fetch(`${SKYBOX_URL}/profiles?filters=${encodeURIComponent(filters.join(','))}`)
-  if (!r.ok) throw new Error(`/profiles: HTTP ${r.status}`)
-  const j = (await r.json()) as { presets?: Record<string, ProfilePreset> } & Record<string, ProfilePreset>
+  const j = await apiOrCatalog<{ presets?: Record<string, ProfilePreset> } & Record<string, ProfilePreset>>(
+    `/profiles?filters=${encodeURIComponent(filters.join(','))}`,
+    'profiles.json',
+  )
   const p = j.presets ?? j
   return Object.entries(p).map(([name, v]) => ({ ...v, name: v?.name ?? name }))
 }
@@ -497,16 +541,25 @@ export function mergeFootprints(cells: RenderableCell[], filters: string[]): Ren
   return out
 }
 
-export async function renderable(filters: string[], signal?: AbortSignal): Promise<RenderableIndex> {
+/**
+ * The skycell list, without a filter choice: the per-filter states are in each row, and withFlags computes
+ * ready/renderable for a choice in the app. A new filter choice then needs no download (with filters, the API
+ * computed the list per choice: 4.95 s for an uncached choice, and 4 MB again). The no-filter list is the one
+ * the API keeps ready, and the one the catalogue publishes.
+ */
+export async function renderable(signal?: AbortSignal): Promise<RenderableIndex> {
   try {
-    const r = await fetch(`${SKYBOX_URL}/renderable?filters=${encodeURIComponent(filters.join(','))}`, { signal })
-    if (!r.ok) throw new Error(apiError('/renderable', r.status))
-    const j = (await r.json()) as { generated: string; inventory_refreshed?: [string | null, string | null]; skycells: RenderableCell[] }
+    const j = await apiOrCatalog<{ generated: string; inventory_refreshed?: [string | null, string | null]; skycells: RenderableCell[] }>('/renderable', 'renderable.json', signal)
     return { generated: j.generated, inventory_refreshed: j.inventory_refreshed ?? null, cells: j.skycells ?? [], error: null }
   } catch (e) {
+    if (signal?.aborted) throw e
     return { generated: '', inventory_refreshed: null, cells: [], error: e instanceof Error ? e.message : String(e) }
   }
 }
+
+/** The cells with ready (every filter on the C240) and renderable (every filter known) for a filter choice. */
+export const withFlags = (cells: RenderableCell[], filters: string[]): RenderableCell[] =>
+  cells.map((c) => ({ ...c, ready: cellHasLocal(c, filters), renderable: cellHas(c, filters) }))
 
 /** One observed field of one program: its skycells within FIELD_DEG of each other's first member. */
 export interface DataField {
