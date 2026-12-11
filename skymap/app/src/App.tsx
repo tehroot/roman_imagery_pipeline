@@ -286,6 +286,11 @@ export default function App() {
   useEffect(() => {
     renderModeRef.current = renderMode
   }, [renderMode])
+  // public renders: the local Roman cells (the API refuses a box outside them), loaded when public mode is on
+  const [localCells, setLocalCells] = useState<auth.LocalCell[] | null>(null)
+  useEffect(() => {
+    if (renderMode === 'public') void auth.loadLocalCells().then(setLocalCells)
+  }, [renderMode])
   const [presets, setPresets] = useState<skybox.ProfilePreset[]>([])
   useEffect(() => {
     // The live tiles start after /health and /profiles: else these small calls wait 6-11 s behind the tile
@@ -304,7 +309,9 @@ export default function App() {
   const [renderFetch, setRenderFetch] = useState(true)
   const [renderFilterId, setRenderFilterId] = useState('rgb')
   const renderFilters = useMemo(() => (skybox.FILTER_CHOICES.find((c) => c.id === renderFilterId) ?? skybox.FILTER_CHOICES[0]).filters, [renderFilterId])
-  const [renderTel, setRenderTel] = useState<batchLib.TelescopeSet>('roman')
+  const [renderTelChoice, setRenderTel] = useState<batchLib.TelescopeSet>('roman')
+  // public renders are Roman only (the API refuses other data): the choice stays, but does not apply there
+  const renderTel: batchLib.TelescopeSet = renderMode === 'public' ? 'roman' : renderTelChoice
   const [jwstFilterId, setJwstFilterId] = useState('auto')
   // mix: one image from filters of both telescopes, each filter from its own telescope
   const [mixText, setMixText] = useState('F444W, F158, F062')
@@ -952,6 +959,7 @@ export default function App() {
           api={api}
           mode={renderMode}
           cloudHealth={cloud}
+          covers={renderMode === 'public' && localCells ? (b) => auth.publicCovered(localCells, b, renderFilters) : null}
           presets={presets}
           filterId={renderFilterId}
           setFilterId={setRenderFilterId}
@@ -1144,6 +1152,8 @@ const RenderBar = memo(function RenderBar(p: {
    */
   mode: 'local' | 'member' | 'public'
   cloudHealth: auth.CloudHealth | null
+  /** Public mode: does local data cover a box (w, h in arcmin)? null: not known (the API still decides). */
+  covers: ((b: { ra: number; dec: number; w: number; h: number }) => boolean) | null
   presets: skybox.ProfilePreset[]
   filterId: string
   setFilterId: (s: string) => void
@@ -1170,7 +1180,23 @@ const RenderBar = memo(function RenderBar(p: {
   const isCloud = p.mode !== 'local'
   // public rendering full (queue or daily total): the button waits
   const busy = p.mode === 'public' && p.cloudHealth?.public === 'busy'
-  const down = (p.mode === 'local' && p.api != null && !p.api.ok) || busy
+  // public mode: the view has no local data (checked every second; a pan does not re-render the bar)
+  const [outsideSeen, setOutside] = useState(false)
+  const covers = p.covers
+  const getView = p.getView
+  // without a coverage check (local, member, or the file not loaded) nothing is outside
+  const outside = covers != null && outsideSeen
+  useEffect(() => {
+    if (!covers) return
+    const check = () => {
+      const v = getView()
+      if (v) setOutside(!covers({ ra: v.ra, dec: v.dec, w: Math.min(v.fovX * 60, skybox.MAX_BOX_ARCMIN), h: Math.min(v.fovY * 60, skybox.MAX_BOX_ARCMIN) }))
+    }
+    check()
+    const t = setInterval(check, 1000)
+    return () => clearInterval(t)
+  }, [covers, getView])
+  const down = (p.mode === 'local' && p.api != null && !p.api.ok) || busy || outside
   const worker = isCloud ? (p.cloudHealth?.worker ?? null) : null
   const names = p.presets.length ? p.presets.map((x) => x.name) : ['core', 'lens', 'ratio', 'lsb', 'detection']
   const doc = p.presets.find((x) => x.name === p.profile)?.doc
@@ -1208,15 +1234,17 @@ const RenderBar = memo(function RenderBar(p: {
           }}
         />
       )}
-      <label>
-        <span>Data</span>
-        <select value={p.tel} onChange={(e) => p.setTel(e.target.value as batchLib.TelescopeSet)}>
-          <option value="roman">Roman</option>
-          <option value="jwst">JWST</option>
-          <option value="both">Roman + JWST (pairs)</option>
-          <option value="mix">Mixed filters</option>
-        </select>
-      </label>
+      {p.mode !== 'public' && (
+        <label>
+          <span>Data</span>
+          <select value={p.tel} onChange={(e) => p.setTel(e.target.value as batchLib.TelescopeSet)}>
+            <option value="roman">Roman</option>
+            <option value="jwst">JWST</option>
+            <option value="both">Roman + JWST (pairs)</option>
+            <option value="mix">Mixed filters</option>
+          </select>
+        </label>
+      )}
       {p.tel === 'mix' && (
         <label title="Red, green, blue: each filter comes from its own telescope (by name)">
           <span>Filters</span>
@@ -1271,7 +1299,9 @@ const RenderBar = memo(function RenderBar(p: {
         title={
           busy
             ? 'Public rendering is full now (queue or daily total): try again later'
-            : down
+            : outside
+              ? 'No Roman data on the pipeline server in this view: move to a field with data (the Roman skycell layer shows them)'
+              : down
               ? p.api!.detail
               : tooWide
                 ? `Zoom in below ${skybox.MAX_BOX_ARCMIN / 60}° to render the view`
@@ -1294,12 +1324,13 @@ const RenderBar = memo(function RenderBar(p: {
       )}
       {isCloud && worker === 'offline' && <span className="bar-warn">The render server is offline: jobs wait in the queue.</span>}
       {busy && <span className="bar-warn">Public rendering is full now: try again later.</span>}
+      {!busy && outside && <span className="bar-warn">No public data in this view.</span>}
       {(p.running > 0 || p.waiting > 0) && (
         <button className="bar-status" onClick={p.openRenders}>
           {p.running} running{p.waiting ? `, ${p.waiting} waiting` : ''}
         </button>
       )}
-      {down && !busy && <span className="bar-warn">{p.api!.detail}</span>}
+      {down && !busy && !outside && <span className="bar-warn">{p.api!.detail}</span>}
     </div>
   )
 })

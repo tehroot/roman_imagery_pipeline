@@ -594,6 +594,14 @@ The API (pipeline session) decides; the app follows `GET /api/health`
   time (members first) and stay available for 30 days.
 - Busy (public queue full or daily total reached): the button waits, and the
   bar says so.
+- Roman only: in public mode the bar has no data choice (the API refuses
+  JWST and mixed jobs from visitors); the member and local choice stays.
+- Local coverage: the app loads `/data/catalog/local_cells.json` (1,611
+  cells, 97 kB, published by the C240) once in public mode and checks the view
+  every second with the API's rule (a local cell of a chosen filter overlaps the
+  box: centre distance at most the half-diagonal plus the cell radius). Outside,
+  "Render view" is disabled and the bar says "No public data in this view."
+  Test: Fornax field enabled, an empty area disabled, back enabled.
 - A 429 shows its reason and the wait time ("the limit of public renders from
   your address is reached; try again in 20 min"); a box without local data
   shows the API's 400 text.

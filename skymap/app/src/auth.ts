@@ -354,3 +354,35 @@ export const cancelPublicJob = (id: string, token: string) => publicCall(`jobs/$
 
 /** A file of a finished cloud render (result.files[].s3_key under data/): CloudFront serves data/skybox/ on the site. */
 export const cloudFileUrl = (s3Key: string) => new URL(s3Key.replace(/^\//, ''), APP_URL).toString()
+
+// ---- local coverage for public renders (data/catalog/local_cells.json, published by the C240): the same rule as
+// the API's check (cloud/api.py _covered), so the app can disable "Render view" where a public render would fail.
+
+export interface LocalCell {
+  f: string
+  ra: number
+  dec: number
+  /** Radius in arcmin. */
+  r: number
+}
+
+let localCells: Promise<LocalCell[] | null> | null = null
+/** The published local Roman cells, once per page; null when the file does not load (the API still decides). */
+export function loadLocalCells(): Promise<LocalCell[] | null> {
+  localCells ??= fetch(new URL('data/catalog/local_cells.json', APP_URL).toString())
+    .then((r) => (r.ok ? (r.json() as Promise<{ cells?: LocalCell[] }>) : null))
+    .then((j) => j?.cells ?? null)
+    .catch(() => null)
+  return localCells
+}
+
+const D2R = Math.PI / 180
+const sepArcmin = (ra1: number, dec1: number, ra2: number, dec2: number) =>
+  (Math.acos(Math.min(1, Math.max(-1, Math.sin(dec1 * D2R) * Math.sin(dec2 * D2R) + Math.cos(dec1 * D2R) * Math.cos(dec2 * D2R) * Math.cos((ra1 - ra2) * D2R)))) / D2R) * 60
+
+/** A local cell of a requested filter (any, with none) overlaps the box: w, h in arcmin. Partial coverage is enough. */
+export function publicCovered(cells: LocalCell[], box: { ra: number; dec: number; w: number; h: number }, filters: string[]): boolean {
+  const half = 0.5 * Math.hypot(box.w, box.h)
+  const want = new Set(filters.map((f) => f.toUpperCase()))
+  return cells.some((c) => (!want.size || want.has(c.f)) && sepArcmin(box.ra, box.dec, c.ra, c.dec) <= half + c.r)
+}
