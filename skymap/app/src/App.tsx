@@ -162,6 +162,22 @@ const TABS: [Tab, string][] = [
 ]
 /** localStorage: the first-visit tour offer was answered (taken or declined). */
 const TOUR_KEY = 'skymap.tour.offered'
+
+/** The overlay layers (outlines, coverage maps, markers): everything but the imagery and the JWST display modifiers. */
+const OVERLAY_KEYS: (keyof Layers)[] = ['romanMoc', 'jwstMoc', 'overlapMoc', 'romanFoot', 'jwstFoot', 'overlapFoot', 'schedule', 'constellations', 'renderable', 'objects', 'depth']
+const none = Object.fromEntries(OVERLAY_KEYS.map((k) => [k, false])) as Partial<Layers>
+/** Quick views of the Layers tab: a set of overlay layers for one use. The imagery layer is not changed. */
+const QUICK_VIEWS: { id: string; label: string; hint: string; set: Partial<Layers> }[] = [
+  { id: 'all', label: 'Everything', hint: 'All outlines, coverage maps and markers', set: { ...none, romanMoc: true, jwstMoc: true, overlapMoc: true, romanFoot: true, jwstFoot: true, overlapFoot: true, schedule: true, constellations: true, renderable: true, objects: true } },
+  { id: 'imagery', label: 'Imagery only', hint: 'No outlines, maps or markers: only the sky and the Roman imagery', set: { ...none } },
+  { id: 'roman', label: 'Roman', hint: 'Roman coverage, visits and the skycells with data', set: { ...none, romanMoc: true, romanFoot: true, renderable: true, constellations: true, objects: true } },
+  { id: 'jwst', label: 'JWST', hint: 'JWST coverage, programs and the schedule', set: { ...none, jwstMoc: true, jwstFoot: true, schedule: true, constellations: true, objects: true } },
+  { id: 'overlap', label: 'Overlap', hint: 'Where both have looked, with both outlines', set: { ...none, overlapMoc: true, overlapFoot: true, romanFoot: true, jwstFoot: true, constellations: true, objects: true } },
+  { id: 'depth', label: 'Revisit depth', hint: 'How often each place was observed', set: { ...none, depth: true, romanMoc: true, jwstMoc: true, constellations: true } },
+]
+/** localStorage: the quick views that the user saved ({name, set}). */
+const VIEWS_KEY = 'skymap.layerViews'
+const sameOverlays = (a: Layers, set: Partial<Layers>) => OVERLAY_KEYS.every((k) => (set[k] ?? false) === a[k])
 const TAB_KEY = 'skymap.tab'
 
 /** JWST opacity over Roman in a Roman + JWST export. */
@@ -229,6 +245,23 @@ export default function App() {
     objects: true,
     depth: false,
   })
+  // "Hide layers": the layers before (to restore them); while set, the map also hides the grid, the legend and the
+  // render boxes. A change of a layer in the Layers tab ends it.
+  const [hiddenLayers, setHiddenLayers] = useState<Layers | null>(null)
+  const clean = hiddenLayers != null
+  const toggleHide = useCallback(() => {
+    if (hiddenLayers) {
+      setLayers(hiddenLayers)
+      setHiddenLayers(null)
+    } else {
+      setHiddenLayers(layers)
+      setLayers({ ...layers, ...none })
+    }
+  }, [hiddenLayers, layers])
+  const setLayersByUser = useCallback((l: Layers) => {
+    setHiddenLayers(null)
+    setLayers(l)
+  }, [])
   // Pipeline imagery: null = not yet initialised from the index (then all products show).
   const [imageryShown, setImageryShown] = useState<string[] | null>(null)
   const [imageryOpacity, setImageryOpacity] = useState(1)
@@ -758,14 +791,17 @@ export default function App() {
   }, [])
 
   // ---- guided tour: offered once at the first visit (remembered in this browser), then "Tour" under the title
-  const [touring, setTouring] = useState(false)
+  // which tour runs: the general one, the rendering one, or none
+  const [touring, setTouringState] = useState<'main' | 'render' | null>(null)
+  const setTouring = useCallback((on: boolean) => setTouringState(on ? 'main' : null), [])
   const [tourOffered, setTourOffered] = useState(() => localStorage.getItem(TOUR_KEY) != null)
   const answerTour = useCallback((take: boolean) => {
     localStorage.setItem(TOUR_KEY, take ? 'taken' : 'declined')
     setTourOffered(true)
     if (take) setTouring(true)
-  }, [])
+  }, [setTouring])
   const tourTab = useCallback((t: string) => setTab(t as Tab), [setTab])
+  const startRenderTour = useCallback(() => setTouringState('render'), [])
   const tourGoto = useCallback((ra: number, dec: number, fov: number) => goto(ra, dec, fov), [goto])
   const tourSteps = useMemo((): TourStep[] => {
     const publicRender = renderMode === 'public'
@@ -807,6 +843,49 @@ export default function App() {
         text: 'Members sign in for priority on the render server, downloads of missing data from MAST, and a list of their cloud jobs.',
       },
       { target: '.tabs [data-tab="help"]', title: 'Help', text: 'The Help tab explains each part again. "Tour" under the title starts this tour again.' },
+    ]
+  }, [renderMode])
+  // the rendering tour: the render bar, a skycell's data, and the Renders tab (only where a render bar shows)
+  const renderTourSteps = useMemo((): TourStep[] => {
+    const pub = renderMode === 'public'
+    return [
+      {
+        target: '[data-tour="filters"]',
+        view: { ra: 50.67, dec: -37.21, fov: 0.5 },
+        title: 'Filters',
+        text: 'The colour set F213, F158, F062 makes red, green and blue from the longest to the shortest wavelength. One filter makes a gray image. The Help tab lists the filters.',
+      },
+      {
+        target: '[data-tour="profile"]',
+        title: 'Profile',
+        text: 'The profile sets the colour and the stretch: core for bright cores and dust lanes, lsb for faint structure, ratio for physical colour, and others. Help lists them all. The data do not change.',
+      },
+      {
+        target: '[data-tour="mast"]',
+        when: !pub,
+        title: 'MAST download',
+        text: 'On: the server first downloads coadds that are only in MAST (slower; within your limit). Off: only the data already on the pipeline server.',
+      },
+      {
+        target: '[data-tour="render"]',
+        title: 'Render view',
+        text: pub
+          ? "Zoom in below 1° to a field with Roman data and click. The button is off where the pipeline server has no data for this view. The image covers the view, a little larger, on the server's grid."
+          : "Zoom in below 1° and click. The image covers the view (at most 60′ a side and 8,192 px), a little larger, on the server's grid, so that nearby renders reuse one image.",
+      },
+      {
+        target: '.sky',
+        view: { ra: 50.67, dec: -37.21, fov: 0.3 },
+        title: 'Data in a skycell',
+        text: 'Green squares are Roman skycells (4.6′ each). Click one: the card lists each filter, where its data are (on the pipeline server, or in MAST) and the exposure time, and it can render the skycell.',
+      },
+      {
+        target: '.tabs [data-tab="renders"]',
+        title: 'Your renders',
+        text: pub
+          ? 'Each render has a row in the Renders tab: its place in the queue, its progress, then the image on the map with its PNG and JSON (the sky position of each pixel). Public images stay for 30 days.'
+          : 'Each render has a row in the Renders tab: the stage and progress, then the image on the map with its PNG and JSON (the sky position of each pixel). Members also see their cloud jobs and limits there.',
+      },
     ]
   }, [renderMode])
 
@@ -963,7 +1042,7 @@ export default function App() {
         <div className="tab-body" hidden={tab !== 'layers'}>
           <LayerControls
             layers={layers}
-            setLayers={setLayers}
+            setLayers={setLayersByUser}
             survey={survey}
             setSurvey={setSurvey}
             blend={blend}
@@ -979,7 +1058,7 @@ export default function App() {
           <Sources data={data} />
         </div>
         <div className="tab-body" hidden={tab !== 'help'}>
-          <Help startTour={() => setTouring(true)} renderMode={renderMode} />
+          <Help startTour={() => setTouring(true)} startRenderTour={startRenderTour} renderMode={renderMode} presets={presets} />
         </div>
       </aside>
       <main className="main">
@@ -996,6 +1075,7 @@ export default function App() {
           imageryShown={shownIds}
           imageryOpacity={imageryOpacity}
           imageryClean={imageryClean}
+          clean={clean}
           renders={renders}
           dynUrl={dynUrl}
           selectedObject={sel?.kind === 'object' ? sel.item : null}
@@ -1011,7 +1091,7 @@ export default function App() {
           onSelect={select}
           onFov={setFov}
         />
-        <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} />
+        {!clean && <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} />}
         <nav className="sky-nav" aria-label="Move the view">
           <button onClick={nav.jwst}>
             <i style={{ background: COLORS.jwst }} />
@@ -1028,6 +1108,9 @@ export default function App() {
             </button>
           )}
           <button onClick={nav.sky}>Whole sky</button>
+          <button onClick={toggleHide} aria-pressed={clean} title={clean ? 'Show the layers that were on before' : 'Hide all outlines, coverage maps, markers, the grid and the legend; the imagery stays'}>
+            {clean ? 'Show layers' : 'Hide layers'}
+          </button>
           <button onClick={() => setSky(!sky)} aria-pressed={!sky}>
             {sky ? 'Hide background sky' : 'Show background sky'}
           </button>
@@ -1038,6 +1121,7 @@ export default function App() {
           mode={renderMode}
           cloudHealth={cloud}
           covers={renderMode === 'public' && localCells ? (b) => auth.publicCovered(localCells, b, renderFilters) : null}
+          onHelp={startRenderTour}
           presets={presets}
           filterId={renderFilterId}
           setFilterId={setRenderFilterId}
@@ -1082,7 +1166,7 @@ export default function App() {
           />
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
-        {touring && <Tour steps={tourSteps} onClose={() => setTouring(false)} openTab={tourTab} goto={tourGoto} />}
+        {touring && <Tour key={touring} steps={touring === 'render' ? renderTourSteps : tourSteps} onClose={() => setTouring(false)} openTab={tourTab} goto={tourGoto} />}
         {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} />}
       </main>
     </div>
@@ -1231,6 +1315,8 @@ const RenderBar = memo(function RenderBar(p: {
    */
   mode: 'local' | 'member' | 'public'
   cloudHealth: auth.CloudHealth | null
+  /** Starts the rendering tour. */
+  onHelp?: () => void
   /** Public mode: does local data cover a box (w, h in arcmin)? null: not known (the API still decides). */
   covers: ((b: { ra: number; dec: number; w: number; h: number }) => boolean) | null
   presets: skybox.ProfilePreset[]
@@ -1331,7 +1417,7 @@ const RenderBar = memo(function RenderBar(p: {
         </label>
       )}
       {(p.tel === 'roman' || p.tel === 'both') && (
-        <label>
+        <label data-tour="filters">
           <span>{jwst ? 'Roman' : 'Filters'}</span>
           <select value={p.filterId} onChange={(e) => p.setFilterId(e.target.value)}>
             {skybox.FILTER_CHOICES.map((c) => (
@@ -1355,7 +1441,7 @@ const RenderBar = memo(function RenderBar(p: {
           </select>
         </label>
       )}
-      <label title={doc}>
+      <label title={doc} data-tour="profile">
         <span>Profile</span>
         <select value={p.profile} onChange={(e) => p.setProfile(e.target.value)}>
           {names.map((n) => (
@@ -1366,13 +1452,14 @@ const RenderBar = memo(function RenderBar(p: {
         </select>
       </label>
       {p.mode !== 'public' && (
-        <label className="check" title={p.mode === 'member' ? 'Download coadds that are only in MAST (slower; within the MAST budget of your member tier, see the Renders tab)' : 'Download coadds that are only in MAST (slower; at most 60 coadds or 25 GB per render)'}>
+        <label className="check" data-tour="mast" title={p.mode === 'member' ? 'Download coadds that are only in MAST (slower; within the MAST budget of your member tier, see the Renders tab)' : 'Download coadds that are only in MAST (slower; at most 60 coadds or 25 GB per render)'}>
           <input type="checkbox" checked={p.fetchData} onChange={() => p.setFetchData(!p.fetchData)} />
           MAST download
         </label>
       )}
       <span className="bar-sep" />
       <button
+        data-tour="render"
         onClick={p.startView}
         disabled={tooWide || down}
         title={
@@ -1399,6 +1486,11 @@ const RenderBar = memo(function RenderBar(p: {
       {!isCloud && (
         <button onClick={checkJwst} disabled={tooWide || down} title={tooWide ? `Zoom in below ${skybox.MAX_BOX_ARCMIN / 60}°` : 'List the public JWST images in this view (a new area takes 16 to 30 s)'}>
           JWST in view
+        </button>
+      )}
+      {p.onHelp && (
+        <button className="link-btn bar-help" onClick={p.onHelp} aria-label="How rendering works (tour)" title="How rendering works (tour)">
+          ?
         </button>
       )}
       {isCloud && worker === 'offline' && <span className="bar-warn">The render server is offline: jobs wait in the queue.</span>}
@@ -3026,6 +3118,27 @@ function LayerControls(p: {
   fov: number
 }) {
   const t = (k: keyof Layers) => p.setLayers({ ...p.layers, [k]: !p.layers[k] })
+  // quick views: built-in sets, and the user's saved ones (this browser)
+  const [saved, setSaved] = useState<{ name: string; set: Partial<Layers> }[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(VIEWS_KEY) ?? '[]') as { name: string; set: Partial<Layers> }[]
+    } catch {
+      return []
+    }
+  })
+  const [naming, setNaming] = useState<string | null>(null)
+  const keepSaved = (v: { name: string; set: Partial<Layers> }[]) => {
+    setSaved(v)
+    localStorage.setItem(VIEWS_KEY, JSON.stringify(v))
+  }
+  const apply = (set: Partial<Layers>) => p.setLayers({ ...p.layers, ...set })
+  const saveView = () => {
+    const name = (naming ?? '').trim().slice(0, 40)
+    if (!name) return
+    const set = Object.fromEntries(OVERLAY_KEYS.map((k) => [k, p.layers[k]])) as Partial<Layers>
+    keepSaved([...saved.filter((x) => x.name !== name), { name, set }])
+    setNaming(null)
+  }
   const rows: [keyof Layers, string, string, string?][] = [
     ['romanMoc', 'Roman coverage map', COLORS.roman],
     [
@@ -3058,6 +3171,44 @@ function LayerControls(p: {
   return (
     <section className="block">
       <h2>Layers</h2>
+      <div className="quick-views" role="group" aria-label="Quick views">
+        {QUICK_VIEWS.map((v) => (
+          <button key={v.id} className="chip" aria-pressed={sameOverlays(p.layers, v.set)} title={v.hint} onClick={() => apply(v.set)}>
+            {v.label}
+          </button>
+        ))}
+        {saved.map((v) => (
+          <span key={v.name} className="chip-pair">
+            <button className="chip" aria-pressed={sameOverlays(p.layers, v.set)} title="Your saved view" onClick={() => apply(v.set)}>
+              {v.name}
+            </button>
+            <button className="chip-x" aria-label={`Delete the view ${v.name}`} title="Delete this view" onClick={() => keepSaved(saved.filter((x) => x.name !== v.name))}>
+              ×
+            </button>
+          </span>
+        ))}
+        {naming == null ? (
+          <button className="link-btn" onClick={() => setNaming('')}>
+            Save this view
+          </button>
+        ) : (
+          <form
+            className="save-view"
+            onSubmit={(e) => {
+              e.preventDefault()
+              saveView()
+            }}
+          >
+            <input autoFocus value={naming} maxLength={40} placeholder="Name" aria-label="Name of the view" onChange={(e) => setNaming(e.target.value)} />
+            <button className="link-btn" type="submit" disabled={!naming.trim()}>
+              Save
+            </button>
+            <button className="link-btn" type="button" onClick={() => setNaming(null)}>
+              Cancel
+            </button>
+          </form>
+        )}
+      </div>
       <div className="toggles">
         {rows.map(([k, label, c, hint]) => (
           <label key={k} className="toggle" htmlFor={`layer-${k}`} title={hint}>
@@ -3493,14 +3644,40 @@ const SURVEY_CREDITS: { name: string; copyright: string; terms: string; ref: str
   },
 ]
 
-/** The Help tab: short topics, open one at a time; the tour starts here too. */
-const Help = memo(function Help({ startTour, renderMode }: { startTour: () => void; renderMode: 'local' | 'member' | 'public' | null }) {
+/** Roman WFI filters: the name is the centre wavelength in hundredths of a micrometre (F146 is a wide band). */
+const ROMAN_FILTERS: [string, string][] = [
+  ['F062', '0.62 µm (red visible light)'],
+  ['F087', '0.87 µm'],
+  ['F106', '1.06 µm'],
+  ['F129', '1.29 µm'],
+  ['F146', 'wide band, about 0.93 to 2.0 µm'],
+  ['F158', '1.58 µm'],
+  ['F184', '1.84 µm'],
+  ['F213', '2.13 µm (the longest)'],
+]
+
+/** The Help tab: topics that open one at a time; both tours start here. */
+const Help = memo(function Help(p: {
+  startTour: () => void
+  startRenderTour: () => void
+  renderMode: 'local' | 'member' | 'public' | null
+  presets: skybox.ProfilePreset[]
+}) {
+  const mode = p.renderMode
+  const canRender = mode != null
   return (
     <section className="block help">
       <h2>Help</h2>
-      <button className="action" onClick={startTour}>
-        Start the tour
-      </button>
+      <span className="sel-actions">
+        <button className="action" onClick={p.startTour}>
+          Start the tour
+        </button>
+        {canRender && (
+          <button className="action" onClick={p.startRenderTour}>
+            Rendering tour
+          </button>
+        )}
+      </span>
       <details>
         <summary>What the map shows</summary>
         <p>
@@ -3525,8 +3702,20 @@ const Help = memo(function Help({ startTour, renderMode }: { startTour: () => vo
       <details>
         <summary>Click for details</summary>
         <p>
-          Click an outline or a coloured area: the card shows the Roman visit, the JWST program and its visits, the shared region, or the Roman skycell
-          (green squares below 15°: skycells with data). With revisit depth on, a click lists all visits at that place.
+          Click an outline or a coloured area: the card shows the Roman visit, the JWST program and its visits, the shared region, or the Roman skycell.
+          With revisit depth on, a click lists all visits at that place.
+        </p>
+      </details>
+      <details>
+        <summary>Data in a skycell</summary>
+        <p>
+          A skycell is one square of the Roman L3 grid, 4.6′ on a side (5,000 × 5,000 pixels of 0.055″). Below 15° the map shows the skycells with
+          data as green squares (solid: all chosen filters on the pipeline server; dashed: some only in MAST). Click a square: the card lists each
+          filter, where its data are and the exposure time, the catalogued objects in it, and the filter choices that can render it.
+        </p>
+        <p>
+          &quot;On the pipeline server&quot;: the data are here, and a render takes seconds.{' '}
+          {mode === 'public' ? '"In MAST": the data exist, but public renders cannot use them (members can).' : '"In MAST (download)": a render first downloads them, which takes longer.'}
         </p>
       </details>
       <details>
@@ -3537,20 +3726,75 @@ const Help = memo(function Help({ startTour, renderMode }: { startTour: () => vo
         </p>
       </details>
       <details>
-        <summary>Render a view</summary>
-        <p>
-          {renderMode === 'public'
-            ? 'Zoom in to a field with Roman data and click Render view. The pipeline server makes a colour image of the view from the Roman data that it has; the image shows on the map and in the Renders tab, and its PNG and JSON (with the sky position) can be downloaded. Public renders wait for free time on the server; there is a limit per hour, and images stay for 30 days.'
-            : renderMode == null
-              ? 'Rendering is not open now. Members can sign in to render views.'
-              : 'Zoom in and click Render view: the pipeline makes a colour image of the view from Roman data. It shows on the map and in the Renders tab, with its PNG and JSON (the sky position) to download. Choose the filters and the profile in the bar.'}
-        </p>
+        <summary>Render a view: step by step</summary>
+        {!canRender ? (
+          <p>Rendering is not open now. Members can sign in to render views.</p>
+        ) : (
+          <ol>
+            <li>Choose the filters and the profile in the bar at the bottom{mode === 'public' ? '' : ', and if missing data may be downloaded from MAST'}.</li>
+            <li>Zoom in below 1°. The image covers the view: at most 60′ a side, one image pixel per screen pixel, never finer than 0.055″, at most 8,192 pixels a side.</li>
+            <li>
+              Click Render view.{mode === 'public' ? ' The button is off where the pipeline server has no data for the view.' : ''} A row in the Renders
+              tab shows the stage: waiting in the queue, selecting skycells,{mode === 'public' ? '' : ' downloading from MAST,'} binning, and the GPU stretch.
+            </li>
+            <li>When it is done, the image shows on the map. The checkbox shows or hides it; Go to moves the map to it; PNG and JSON download it.</li>
+          </ol>
+        )}
+        {canRender && (
+          <p>
+            The server renders on a fixed grid, so the image can be a little larger than the view, and nearby renders reuse one image. The JSON has the
+            sky position of each pixel (WCS), the filters, the profile and where the data came from. A skycell or object card can render that skycell or
+            object directly.{mode === 'local' ? ' Select region splits a box into one render per skycell (a batch).' : ''}
+          </p>
+        )}
       </details>
       <details>
-        <summary>Members</summary>
+        <summary>Filters</summary>
         <p>
-          Members sign in (password and an authenticator app). They get priority on the render server, downloads of data that are only in MAST, and a
-          list of their cloud jobs in the Renders tab. Membership is by invitation.
+          Roman&apos;s Wide Field Instrument has these imaging filters; the name gives the centre wavelength. The colour set F213, F158, F062 makes red,
+          green and blue from the longest to the shortest wavelength. One filter makes a gray image.
+        </p>
+        <dl className="help-list">
+          {ROMAN_FILTERS.map(([f, t]) => (
+            <div key={f}>
+              <dt>{f}</dt>
+              <dd>{t}</dd>
+            </div>
+          ))}
+        </dl>
+      </details>
+      <details>
+        <summary>Colour profiles</summary>
+        <p>A profile sets the colour and the stretch of an image. It does not change the data, and it is part of the image&apos;s JSON.</p>
+        <dl className="help-list">
+          {(p.presets.length ? p.presets : [{ name: 'core', mode: 'rgb', doc: 'High dynamic range for bright cores, dust lanes, bars, nuclei.' }]).map((x) => (
+            <div key={x.name}>
+              <dt>{x.name}</dt>
+              <dd>
+                {x.doc ?? ''}
+                {x.mode === 'gray' ? ' (gray image)' : x.mode === 'chi' ? ' (gray detection image)' : ''}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </details>
+      {mode === 'public' && (
+        <details>
+          <summary>Public renders: limits</summary>
+          <p>
+            Public renders use only the Roman data that are on the pipeline server, Roman data only, and run when the server has free time: members go
+            first. Each address can start 5 renders per hour; the site allows 100 per day and 20 waiting at a time; a render may take at most 5 minutes.
+            Images stay for 30 days. When the queue is full, the bar says so.
+          </p>
+        </details>
+      )}
+      <details>
+        <summary>Members and cloud jobs</summary>
+        <p>
+          Members sign in (password and an authenticator app; membership is by invitation). Their renders are cloud jobs: they go before public
+          renders, can download data that are only in MAST, and show their progress in the row. The Renders tab lists the member&apos;s cloud jobs with
+          their state; a finished image can go on the map again (Show on map), and a waiting or running job can be cancelled. The tier and its limits
+          (jobs per day, jobs at a time, MAST download size) show at the top of the list.
         </p>
       </details>
       <details>

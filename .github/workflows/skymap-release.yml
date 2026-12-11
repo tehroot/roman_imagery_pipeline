@@ -75,6 +75,8 @@ jobs:
           VITE_AUTH_LOGIN_URL: ${{ vars.VITE_AUTH_LOGIN_URL }}
           # the site address for the link-preview tags (og:image must be absolute); empty: a relative URL
           SITE_URL: ${{ vars.SITE_URL }}
+          # the pipeline HiPS mosaics on the public site (the C240 publishes them to data/hips/); the dev server uses roman-hips/
+          VITE_ROMAN_HIPS_URL: ./data/hips/
         run: npm run build
       - name: No footprint data and no private network addresses in the build
         working-directory: skymap/app

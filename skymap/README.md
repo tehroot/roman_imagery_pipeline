@@ -79,6 +79,11 @@ The largest shared fields:
 
 ## Pipeline imagery on the map
 
+On the public site the mosaics come from `/data/hips/` (the C240 publishes
+`products/hips` there every 15 min, since 2026-12-11): the release build sets
+`VITE_ROMAN_HIPS_URL=./data/hips/` in both workflows. The dev and preview
+servers keep the `roman-hips/` proxy to the C240.
+
 The app shows the images of the local pipeline (`src/roman_pipeline`) as HiPS
 layers. Aladin draws them at the true sky position, at all zoom levels, above
 the detail survey. The panel section "Roman imagery from the pipeline" lists
@@ -521,6 +526,29 @@ app calls no font service.
   topic follows the mode (public, member or local, or closed).
 - Six tabs fit a 400 px panel; on a narrower panel the tab row scrolls
   sideways (`flex-shrink: 0` keeps its height in the panel column).
+- Rendering tour (6 steps: filters, profile, MAST download (not in public
+  mode), Render view, the data in a skycell at Fornax A, the Renders tab): from
+  Help ("Rendering tour") or the "?" at the end of the render bar. The Help tab
+  also explains rendering step by step for the current mode, the Roman filters
+  (centre wavelengths), the colour profiles (each preset's own description from
+  `/profiles` or `profiles.json`), the data in a skycell, the public limits and
+  members' cloud jobs.
+
+### Hide layers and quick views (2026-12-11)
+
+- "Hide layers" (with the map buttons at the top right) turns off all
+  outlines, coverage maps and markers, the coordinate grid, the legend and the
+  render boxes; the background sky and all imagery stay. "Show layers" brings
+  back exactly the layers that were on before. A change in the Layers tab ends
+  the hidden state.
+- Quick views at the top of the Layers tab: Everything, Imagery only, Roman,
+  JWST, Overlap, Revisit depth. Each sets the overlay layers only (the imagery
+  layer and the JWST display choices stay); the active one is marked. "Save
+  this view" keeps the current overlay layers under a name in this browser
+  (`localStorage` `skymap.layerViews`); × deletes it.
+- Test: hide and show restored the exact layer set; each quick view set its
+  layers and was marked; a saved view was stored, applied and deleted; a layer
+  change while hidden ended the hidden state; no page errors.
 - Test (2026-12-11): all 10 steps with the card inside the window and the
   ring on its part; Esc closes; the offer becomes "Tour"; no page errors.
 

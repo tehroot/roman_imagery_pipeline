@@ -161,6 +161,8 @@ interface Props {
   imageryOpacity: number
   /** Hide the coverage fills and Roman outlines when zoomed in on shown imagery. */
   imageryClean: boolean
+  /** "Hide layers": no coordinate grid and no render boxes (the overlay layers are off in `layers`). */
+  clean?: boolean
   /** Dynamic HiPS layer of the render API to show (null: off); it replaces the static mosaics. */
   dynUrl: string | null
   /** The object chosen in the search or on the map: its catalogue ellipse is drawn. */
@@ -238,7 +240,7 @@ function dropImageLayer(aladin: Any, name: string) {
   aladin.removeImageLayer(name)
 }
 
-export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, renders, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
+export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
   const divRef = useRef<HTMLDivElement>(null)
   const al = useRef<Any>(null)
   const objs = useRef<Record<string, Any>>({})
@@ -1266,6 +1268,17 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       }
     }
   }, [ready, exportImages])
+
+  // ---- "Hide layers": the coordinate grid and the render boxes go too; they come back with the layers
+  useEffect(() => {
+    if (!ready) return
+    const a = al.current
+    if (clean) a.hideCooGrid?.()
+    else a.showCooGrid?.()
+    const rb = objs.current.renderBoxes
+    if (rb && clean) rb.hide()
+    else if (rb) rb.show()
+  }, [ready, clean])
 
   // ---- the selected region and its planned tiles
   useEffect(() => {
