@@ -54,6 +54,12 @@ Parameters:
   MaxBudgetGb:
     Type: Number
     Default: 20
+  CloudFrontWebAclArn:
+    Type: String
+    Default: ""
+    Description: >
+      The WAF web ACL that the CloudFront flat-rate plan attached (CreatedByCloudFront-...). Keep it
+      here: without it a stack update would detach the plan's web ACL. Empty: no web ACL.
   PublicRendering:
     Type: String
     Default: closed
@@ -76,6 +82,7 @@ Conditions:
   HasSiteDomain: !And [!Condition UseCloudFront, !Not [!Equals [!Ref SiteDomain, ""]],
                        !Not [!Equals [!Ref CertificateArn, ""]]]
   CloudFrontNoDomain: !And [!Condition UseCloudFront, !Not [!Condition HasSiteDomain]]
+  HasWebAcl: !And [!Condition UseCloudFront, !Not [!Equals [!Ref CloudFrontWebAclArn, ""]]]
   HasAuthDomain: !And [!Not [!Equals [!Ref AuthDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
 
 Globals:
@@ -180,7 +187,10 @@ Resources:
       DistributionConfig:
         Enabled: true
         Comment: Roman imagery pipeline
-        PriceClass: PriceClass_100
+        # Flat-rate Pro plan (owner, 2026-12-11): all edge locations are included; the plan attached its
+        # web ACL (parameter CloudFrontWebAclArn). Both must stay here, or an update would undo them.
+        PriceClass: PriceClass_All
+        WebACLId: !If [HasWebAcl, !Ref CloudFrontWebAclArn, !Ref AWS::NoValue]
         HttpVersion: http2and3
         DefaultRootObject: index.html
         Aliases: !If [HasSiteDomain, [!Ref SiteDomain], !Ref AWS::NoValue]
