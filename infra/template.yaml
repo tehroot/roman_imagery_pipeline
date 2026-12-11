@@ -68,6 +68,7 @@ Conditions:
   UseCloudFront: !Equals [!Ref EnableCloudFront, "true"]
   HasSiteDomain: !And [!Condition UseCloudFront, !Not [!Equals [!Ref SiteDomain, ""]],
                        !Not [!Equals [!Ref CertificateArn, ""]]]
+  CloudFrontNoDomain: !And [!Condition UseCloudFront, !Not [!Condition HasSiteDomain]]
   HasAuthDomain: !And [!Not [!Equals [!Ref AuthDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
 
 Globals:
@@ -188,14 +189,14 @@ Resources:
             OriginAccessControlId: !GetAtt OriginAccessControl.Id
             S3OriginConfig: {OriginAccessIdentity: ""}
           - Id: api
-            DomainName: !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+            DomainName: !If [HasSiteDomain, !GetAtt ApiDomain.RegionalDomainName,
+                             !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"]
             CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
           # CDS HiPS sky surveys (DSS, 2MASS, Pan-STARRS, WISE, Mellinger), cached here: the tiles are
-          # slow from Strasbourg; Origin Shield (Paris) asks CDS once per tile, not once per edge.
+          # slow from Strasbourg. No Origin Shield (not in the CloudFront flat-rate Pro plan).
           - Id: cds
             DomainName: alasky.cds.unistra.fr
             CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
-            OriginShield: {Enabled: true, OriginShieldRegion: eu-west-3}
           # Cognito login domain: only the token and revoke endpoints, so the app exchanges and
           # revokes tokens on its own origin (CSP connect-src 'self'; the domain stays out of the
           # repo). The sign-in pages stay a normal navigation to the login domain.
@@ -212,36 +213,40 @@ Resources:
           ViewerProtocolPolicy: redirect-to-https
           Compress: true
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # Managed-CachingOptimized
-          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          FunctionAssociations:
+            - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
         CacheBehaviors:
           - PathPattern: /data/catalog/*                             # worker output (S3 data/catalog/)
             TargetOriginId: data
             ViewerProtocolPolicy: redirect-to-https
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
-            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            FunctionAssociations:
+              - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
           - PathPattern: /data/skybox/*                             # worker output (S3 data/skybox/)
             TargetOriginId: data
             ViewerProtocolPolicy: redirect-to-https
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
-            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            FunctionAssociations:
+              - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
           - PathPattern: /data/hips/*                             # worker output (S3 data/hips/)
             TargetOriginId: data
             ViewerProtocolPolicy: redirect-to-https
             Compress: true
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
-            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            FunctionAssociations:
+              - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
           - PathPattern: /hips-cds/*                                # CDS sky tiles, same origin for the app
             TargetOriginId: cds
             ViewerProtocolPolicy: redirect-to-https
             AllowedMethods: [GET, HEAD]
             CachedMethods: [GET, HEAD]
             Compress: true
-            CachePolicyId: !Ref CdsCachePolicy
-            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6      # Managed-CachingOptimized (CDS: 1 day)
             FunctionAssociations:
               - {EventType: viewer-request, FunctionARN: !GetAtt CdsPathFunction.FunctionMetadata.FunctionARN}
+              - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
           - !If
             - HasAuthDomain
             - PathPattern: /oauth2/token                            # token exchange and refresh (POST, form body)
@@ -250,7 +255,8 @@ Resources:
               AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
               CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # Managed-CachingDisabled
               OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
-              ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+              FunctionAssociations:
+                - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
             - !Ref AWS::NoValue
           - !If
             - HasAuthDomain
@@ -260,37 +266,44 @@ Resources:
               AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
               CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # Managed-CachingDisabled
               OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
-              ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+              FunctionAssociations:
+                - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
             - !Ref AWS::NoValue
           - PathPattern: /api/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
             AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
-            CachePolicyId: !Ref ApiCachePolicy                          # forwards Authorization; no caching
+            # Managed-Amplify-DefaultNoCookies: Authorization, Accept, CloudFront-Viewer-Country and Host in
+            # the key (a GET forwards Authorization only through the key); min TTL 0, the API answers no-store.
+            # Host is the site name, so the origin is the API custom domain of that name (ApiDomain).
+            CachePolicyId: !If [HasSiteDomain, a6bad946-36c3-4c33-aa98-362c74a7fb13, !Ref ApiCachePolicy]
             OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
 
-  SecurityHeadersPolicy:
-    Type: AWS::CloudFront::ResponseHeadersPolicy
+  SecurityHeadersFunction:
+    Type: AWS::CloudFront::Function
     Condition: UseCloudFront
     Metadata:
       com.aws.cloudformation.Context:
-        why: Security review 2026-12-10 (front end), accepted by the user. Site and /data/* only; /api/* is JSON.
+        why: >
+          Security review 2026-12-10 (front end), accepted by the user; the same headers as the former
+          response headers policy, as a viewer-response function, because the CloudFront flat-rate Pro
+          plan allows managed response headers policies only (owner's choice 2026-12-11).
         must: CSP enforced (not report-only); no HSTS preload until the user decides it.
     Properties:
-      ResponseHeadersPolicyConfig:
-        Name: !Sub "${AWS::StackName}-security-headers"
-        Comment: HSTS, nosniff, frame deny, referrer policy, CSP (site and /data/*)
-        SecurityHeadersConfig:
-          StrictTransportSecurity: {AccessControlMaxAgeSec: 31536000, IncludeSubdomains: true, Preload: false,
-                                    Override: true}
-          ContentTypeOptions: {Override: true}
-          FrameOptions: {FrameOption: DENY, Override: true}
-          ReferrerPolicy: {ReferrerPolicy: strict-origin-when-cross-origin, Override: true}
-          ContentSecurityPolicy: {ContentSecurityPolicy: !Ref SiteContentSecurityPolicy, Override: true}
-        # The owner's decision (2026-12-10): no crawling (robots.txt in the site build) and no indexing.
-        CustomHeadersConfig:
-          Items:
-            - {Header: X-Robots-Tag, Value: "noindex, nofollow", Override: true}
+      Name: !Sub "${AWS::StackName}-security-headers"
+      AutoPublish: true
+      FunctionConfig: {Comment: "HSTS, nosniff, frame deny, referrer policy, CSP, noindex", Runtime: cloudfront-js-2.0}
+      FunctionCode: !Sub |
+        function handler(event) {
+          var h = event.response.headers;
+          h['strict-transport-security'] = {value: 'max-age=31536000; includeSubDomains'};
+          h['x-content-type-options'] = {value: 'nosniff'};
+          h['x-frame-options'] = {value: 'DENY'};
+          h['referrer-policy'] = {value: 'strict-origin-when-cross-origin'};
+          h['content-security-policy'] = {value: "${SiteContentSecurityPolicy}"};
+          h['x-robots-tag'] = {value: 'noindex, nofollow'};
+          return event.response;
+        }
 
   CdsPathFunction:
     Type: AWS::CloudFront::Function
@@ -306,26 +319,9 @@ Resources:
           return r;
         }
 
-  CdsCachePolicy:
+  ApiCachePolicy:                    # only without a site domain (then Host cannot be forwarded)
     Type: AWS::CloudFront::CachePolicy
-    Condition: UseCloudFront
-    Properties:
-      CachePolicyConfig:
-        Name: !Sub "${AWS::StackName}-hips-cds"
-        Comment: CDS HiPS tiles do not change; the origin sends no Cache-Control (DefaultTTL applies)
-        MinTTL: 86400
-        DefaultTTL: 2592000
-        MaxTTL: 31536000
-        ParametersInCacheKeyAndForwardedToOrigin:
-          EnableAcceptEncodingGzip: true
-          EnableAcceptEncodingBrotli: true
-          CookiesConfig: {CookieBehavior: none}
-          HeadersConfig: {HeaderBehavior: none}
-          QueryStringsConfig: {QueryStringBehavior: none}
-
-  ApiCachePolicy:
-    Type: AWS::CloudFront::CachePolicy
-    Condition: UseCloudFront
+    Condition: CloudFrontNoDomain
     Properties:
       CachePolicyConfig:
         Name: !Sub "${AWS::StackName}-api"
@@ -449,6 +445,29 @@ Resources:
             JwtConfiguration:
               issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
               audience: [!Ref UserPoolClient]
+
+  ApiDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: HasSiteDomain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >
+          CloudFront forwards Host (the site name) with the managed cache policy that carries
+          Authorization; API Gateway accepts it through a regional custom domain of that name. DNS
+          still points at CloudFront; nobody reaches this endpoint by name except CloudFront.
+    Properties:
+      DomainName: !Ref SiteDomain
+      DomainNameConfigurations:
+        - {CertificateArn: !Ref CertificateArn, EndpointType: REGIONAL, SecurityPolicy: TLS_1_2}
+
+  ApiDomainMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: HasSiteDomain
+    DependsOn: HttpApiApiGatewayDefaultStage
+    Properties:
+      DomainName: !Ref ApiDomain
+      ApiId: !Ref HttpApi
+      Stage: $default
 
   ApiFunction:
     Type: AWS::Serverless::Function
