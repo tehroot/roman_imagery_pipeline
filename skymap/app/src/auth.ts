@@ -261,17 +261,71 @@ export async function cancelCloudJob(id: string): Promise<CloudJob> {
   return body
 }
 
-/** The home worker (GET /api/health, public, no token): "online", "offline", or null when the API does not answer. */
-export async function cloudWorker(signal?: AbortSignal): Promise<'online' | 'offline' | null> {
+/** GET /api/health (public, no token): the home worker, and whether public (anonymous) rendering is open. */
+export interface CloudHealth {
+  worker: 'online' | 'offline' | null
+  /** busy: the public queue is full or the daily public total is reached; closed: off (also before the region lock). */
+  public: 'open' | 'busy' | 'closed'
+}
+
+export async function cloudHealth(signal?: AbortSignal): Promise<CloudHealth> {
   try {
     const r = await fetch(new URL('health', CLOUD_API).toString(), { signal })
-    if (!r.ok) return null
-    const j = (await r.json()) as { status?: string }
-    return j.status === 'online' ? 'online' : j.status === 'offline' ? 'offline' : null
-  } catch {
-    return null
+    if (!r.ok || !(r.headers.get('content-type') ?? '').includes('json')) return { worker: null, public: 'closed' }
+    const j = (await r.json()) as { status?: string; public?: string }
+    return {
+      worker: j.status === 'online' ? 'online' : j.status === 'offline' ? 'offline' : null,
+      public: j.public === 'open' || j.public === 'busy' ? j.public : 'closed',
+    }
+  } catch (e) {
+    if (signal?.aborted) throw e
+    return { worker: null, public: 'closed' }
   }
 }
+
+/** The home worker only (see cloudHealth). */
+export const cloudWorker = (signal?: AbortSignal) => cloudHealth(signal).then((h) => h.worker)
+
+// ---- public (anonymous) renders: POST /api/public/jobs; the job token in the header X-Job-Token. The server forces
+// local data only (no MAST downloads), skybox only, a 5-min limit, and per-IP and daily limits.
+
+/** An error of the public job API; `retryAfterS` with a 429 (rate limit, queue full, daily total). */
+export class PublicJobError extends Error {
+  readonly status: number
+  readonly reason?: string
+  readonly retryAfterS?: number
+  constructor(message: string, status: number, reason?: string, retryAfterS?: number) {
+    super(message)
+    this.status = status
+    this.reason = reason
+    this.retryAfterS = retryAfterS
+  }
+}
+
+const PUBLIC_REASON: Record<string, string> = {
+  rate_limit: 'the limit of public renders from your address is reached',
+  queue_full: 'the public queue is full',
+  daily_cap: 'the daily total of public renders is reached',
+}
+
+async function publicCall(path: string, init: RequestInit = {}, token?: string, signal?: AbortSignal): Promise<CloudJob & { token?: string }> {
+  const headers = new Headers(init.headers)
+  if (token) headers.set('X-Job-Token', token)
+  const r = await fetch(new URL(`public/${path}`, CLOUD_API).toString(), { ...init, headers, signal })
+  const body = (await r.json().catch(() => ({}))) as CloudJob & { token?: string; error?: string; reason?: string; retry_after_s?: number }
+  if (r.ok) return body
+  const after = body.retry_after_s ?? (Number(r.headers.get('Retry-After')) || undefined)
+  const why = body.reason ? PUBLIC_REASON[body.reason] : undefined
+  const wait = after ? `; try again in ${after < 90 ? `${Math.ceil(after)} s` : `${Math.ceil(after / 60)} min`}` : ''
+  const msg = r.status === 429 ? `Public rendering is busy: ${why ?? 'try again later'}${wait}.` : r.status === 404 ? 'This public job is no longer available.' : (body.error ?? `HTTP ${r.status}`)
+  throw new PublicJobError(msg, r.status, body.reason, after)
+}
+
+/** Submit a public skybox render. The answer carries the job token (only here): keep it to follow the job. */
+export const submitPublicJob = (spec: Record<string, unknown>, label: string) =>
+  publicCall('jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'skybox', spec, label }) })
+export const getPublicJob = (id: string, token: string, signal?: AbortSignal) => publicCall(`jobs/${encodeURIComponent(id)}`, {}, token, signal)
+export const cancelPublicJob = (id: string, token: string) => publicCall(`jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }, token)
 
 /** A file of a finished cloud render (result.files[].s3_key under data/): CloudFront serves data/skybox/ on the site. */
 export const cloudFileUrl = (s3Key: string) => new URL(s3Key.replace(/^\//, ''), APP_URL).toString()

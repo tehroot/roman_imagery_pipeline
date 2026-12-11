@@ -574,6 +574,35 @@ Cloud mode: no local render API (public mode) and a signed-in member.
   "done", the PNG from `data/skybox/` on the map, no page errors. A real cloud
   render needs a member and the home worker.
 
+### Public renders (anonymous; app ready 2026-12-11, opens after the region lock)
+
+The API (pipeline session) decides; the app follows `GET /api/health`
+`"public": "open" | "busy" | "closed"` (every 60 s on the public site).
+
+- Closed (until the region lock is live, or by the admin switch): as before,
+  no render bar for visitors.
+- Open: visitors get the render bar without the MAST-download switch
+  ("Render view" only; no region batches, no JWST check). "Render view"
+  sends `POST /api/public/jobs` with the box, scale, telescope, filters and
+  profile (no `fetch`: the server uses local data only). The answer carries a
+  job token; the app keeps it in the row (this tab's memory only) and sends it
+  as `X-Job-Token` when it polls `GET /api/public/jobs/{id}`. Queue place,
+  progress and the image on the map work as for members. The Renders tab says
+  that public renders use the data on the pipeline server, run when it has free
+  time (members first) and stay available for 30 days.
+- Busy (public queue full or daily total reached): the button waits, and the
+  bar says so.
+- A 429 shows its reason and the wait time ("the limit of public renders from
+  your address is reached; try again in 20 min"); a box without local data
+  shows the API's 400 text.
+- Server rules (API): 5 submits per hour per IP, 100 public renders per day,
+  20 waiting at most, 5 min per job, skybox only, local data only, results
+  kept 30 days; members keep priority.
+- Test with simulated answers (2026-12-11): open (the request without
+  `fetch`, the token header on the polls, the image on the map), a 429 with
+  its wait time, busy (button off), closed (no bar, no Renders tab); no page
+  errors.
+
 ### No crawling, no indexing
 
 The public site asks all crawlers not to crawl or index it, and not to use its

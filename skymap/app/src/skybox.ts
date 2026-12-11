@@ -327,6 +327,8 @@ export interface RenderJob {
   job?: string
   /** The job ran in the cloud (POST /api/jobs, the member's job), not on the local render API. */
   cloud?: boolean
+  /** A public (anonymous) cloud job: its token (header X-Job-Token), only in this tab's memory. */
+  publicToken?: string
   /** Render key (result.key; jobs[].key of a batch): the input of POST /composite. */
   key?: string
   /** The request as the app sent it. The API can render a larger box on its grid: see renderedBox. */
