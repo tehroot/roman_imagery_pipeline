@@ -233,3 +233,41 @@ export async function cloudMe(signal?: AbortSignal): Promise<CloudMe> {
   if (!r.ok) throw new AuthError(body.error ?? `/api/me: HTTP ${r.status}`, r.status)
   return body
 }
+
+/** Send a job to the cloud job API (POST /api/jobs). The API checks the spec and the member's limits. */
+export async function submitCloudJob(kind: 'skybox' | 'batch' | 'export' | 'composite', spec: Record<string, unknown>, label: string): Promise<CloudJob> {
+  const r = await cloudFetch('jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, spec, label }) })
+  const body = (await r.json().catch(() => ({}))) as CloudJob & { error?: string }
+  if (!r.ok) throw new AuthError(body.error ?? `/api/jobs: HTTP ${r.status}`, r.status)
+  return body
+}
+
+/** One cloud job (GET /api/jobs/{id}): with download URLs for the result files of an export. */
+export async function getCloudJob(id: string, signal?: AbortSignal): Promise<CloudJob> {
+  const r = await cloudFetch(`jobs/${encodeURIComponent(id)}`, {}, signal)
+  const body = (await r.json().catch(() => ({}))) as CloudJob & { error?: string }
+  if (!r.ok) throw new AuthError(body.error ?? `/api/jobs/${id}: HTTP ${r.status}`, r.status)
+  return body
+}
+
+export async function cancelCloudJob(id: string): Promise<CloudJob> {
+  const r = await cloudFetch(`jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
+  const body = (await r.json().catch(() => ({}))) as CloudJob & { error?: string }
+  if (!r.ok) throw new AuthError(body.error ?? `cancel: HTTP ${r.status}`, r.status)
+  return body
+}
+
+/** The home worker (GET /api/health, public, no token): "online", "offline", or null when the API does not answer. */
+export async function cloudWorker(signal?: AbortSignal): Promise<'online' | 'offline' | null> {
+  try {
+    const r = await fetch(new URL('health', CLOUD_API).toString(), { signal })
+    if (!r.ok) return null
+    const j = (await r.json()) as { status?: string }
+    return j.status === 'online' ? 'online' : j.status === 'offline' ? 'offline' : null
+  } catch {
+    return null
+  }
+}
+
+/** A file of a finished cloud render (result.files[].s3_key under data/): CloudFront serves data/skybox/ on the site. */
+export const cloudFileUrl = (s3Key: string) => new URL(s3Key.replace(/^\//, ''), APP_URL).toString()

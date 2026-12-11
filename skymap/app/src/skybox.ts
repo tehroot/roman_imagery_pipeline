@@ -28,7 +28,8 @@ export const SKYBOX_URL: string = (
  */
 export function apiUrl(u: string): string {
   if (/^https?:\/\//i.test(u)) {
-    if (DIRECT) return u
+    // a file on the site's own address (a cloud render under data/skybox/): as it is
+    if (DIRECT || new URL(u).origin === window.location.origin) return u
     const x = new URL(u)
     return `${SKYBOX_URL}${x.pathname}${x.search}`
   }
@@ -324,6 +325,8 @@ export interface RenderJob {
   id: string
   /** API job id, once the API accepted the request. */
   job?: string
+  /** The job ran in the cloud (POST /api/jobs, the member's job), not on the local render API. */
+  cloud?: boolean
   /** Render key (result.key; jobs[].key of a batch): the input of POST /composite. */
   key?: string
   /** The request as the app sent it. The API can render a larger box on its grid: see renderedBox. */

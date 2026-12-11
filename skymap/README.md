@@ -542,6 +542,34 @@ The app (`src/auth.ts`, library `oidc-client-ts` 3.5.0, Apache-2.0):
   access token; sign-out revokes, deletes the tokens and goes to `/logout` with
   `client_id` and `logout_uri`. A real sign-in needs a member account.
 
+### Cloud renders for members (Phase 1c, second step: 2026-12-11)
+
+Cloud mode: no local render API (public mode) and a signed-in member.
+
+- The render bar shows (data, filters, profile, MAST download, "Render view").
+  "Render view" sends a `skybox` job to `POST /api/jobs` with the box, scale,
+  telescope, filters, profile and `fetch`; the API checks it against the
+  member's limits (an error such as a daily limit shows in the row). The home
+  worker runs it; the app polls `GET /api/jobs/{id}` (5 s while it waits,
+  2.5 s while it runs) and shows the stage. A finished render's PNG and JSON
+  come from `data/skybox/` on the site (CloudFront), and the image shows on the
+  map as a local render does; "Render this object" and "Render this skycell"
+  in the cards work the same way.
+- "Select region" (batches) and "JWST in view" need the local API and do not
+  show in cloud mode; region batches in the cloud are a later step.
+- The bar warns when the home worker is offline (`GET /api/health`, public,
+  every 60 s): jobs then wait in the queue.
+- "Cloud jobs" in the Renders tab refreshes every 10 s while a job waits or
+  runs, and after each new job. "Show on map" puts a finished render of an
+  earlier visit on the map; "Cancel" stops a waiting or running job.
+- `apiUrl` keeps a URL on the site's own origin as it is (the cloud files);
+  other absolute URLs still go through the local API proxy.
+- Locally (with the API) nothing changes: the render bar uses the C240 API.
+- Test with simulated answers in public mode (2026-12-11): sign-in, the bar
+  with "Render view" only, the job request with the full spec, two polls to
+  "done", the PNG from `data/skybox/` on the map, no page errors. A real cloud
+  render needs a member and the home worker.
+
 ### No crawling, no indexing
 
 The public site asks all crawlers not to crawl or index it, and not to use its

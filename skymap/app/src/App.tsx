@@ -261,6 +261,13 @@ export default function App() {
     void auth.currentMember().then(setMember)
     return auth.onMemberChange(setMember)
   }, [])
+  // Cloud mode: no local render API, and a member is signed in. Renders then go to the cloud job API
+  // (POST /api/jobs); the member's home worker runs them, and the result files come from data/skybox/ on the site.
+  const cloudMode = publicMode && member != null
+  const cloudModeRef = useRef(cloudMode)
+  useEffect(() => {
+    cloudModeRef.current = cloudMode
+  }, [cloudMode])
   const [presets, setPresets] = useState<skybox.ProfilePreset[]>([])
   useEffect(() => {
     // The live tiles start after /health and /profiles: else these small calls wait 6-11 s behind the tile
@@ -316,9 +323,81 @@ export default function App() {
   const fields = useMemo(() => skybox.dataFields(cells), [cells])
   const patchRender = useCallback((id: string, f: (r: RenderJob) => RenderJob) => setRenders((rs) => rs.map((r) => (r.id === id ? f(r) : r))), [])
 
+  /**
+   * One render as a member's cloud job: POST /api/jobs (kind skybox), then poll GET /api/jobs/{id} (every 2.5 s
+   * while it runs, 5 s while it waits) to its end. The result files are under data/skybox/ on the site.
+   */
+  const runCloudJob = useCallback(
+    async (id: string, req: skybox.SkyboxRequest) => {
+      patchRender(id, (r) => ({ ...r, cloud: true, status: 'queued', stage: 'queued', started: Date.now() }))
+      const tel = skybox.telescopeOf(req)
+      const spec: Record<string, unknown> = { ra: req.ra, dec: req.dec, w: req.w, h: req.h, scale: req.scale, telescope: tel, profile: req.profile, fetch: req.fetch }
+      if (req.filters.length) spec.filters = req.filters
+      const label = `${skybox.TELESCOPE_TEXT[tel]} ${req.w.toFixed(1)}′ × ${req.h.toFixed(1)}′ ${req.profile} at ${req.ra.toFixed(3)} ${req.dec.toFixed(3)}`
+      const ENDED = ['done', 'error', 'cancelled']
+      try {
+        let j = await auth.submitCloudJob('skybox', spec, label)
+        patchRender(id, (r) => ({ ...r, job: j.id, status: j.status, stage: (j.stage as skybox.JobStage) ?? (j.status as skybox.JobStage) }))
+        while (!ENDED.includes(j.status)) {
+          await new Promise((ok) => setTimeout(ok, j.status === 'queued' ? 5000 : 2500))
+          j = await auth.getCloudJob(j.id)
+          const v = j
+          patchRender(id, (r) => ({ ...r, status: v.status, stage: (v.stage as skybox.JobStage) ?? (v.status as skybox.JobStage), detail: v.detail, elapsedS: v.elapsed_s }))
+        }
+        const res = (j.result ?? {}) as { status?: string; reason?: string; key?: string; wcs?: skybox.SkyboxWcs; cached?: boolean; files?: { name?: string; s3_key?: string }[] }
+        const png = res.files?.find((f) => f.s3_key?.endsWith('.png'))
+        const empty = j.status === 'done' && (res.status === 'empty' || !png)
+        patchRender(id, (r) => ({
+          ...r,
+          status: empty ? 'empty' : j.status,
+          stage: (empty ? 'empty' : j.status) as skybox.JobStage,
+          detail: undefined,
+          elapsedS: j.elapsed_s,
+          key: res.key,
+          pngUrl: !empty && png?.s3_key ? auth.cloudFileUrl(png.s3_key) : undefined,
+          result: res.key && res.wcs ? { key: res.key, png: png?.name ?? '', wcs: res.wcs, cached: res.cached, telescope: tel } : undefined,
+          error: j.status === 'error' ? (j.error ?? 'render failed') : j.status === 'cancelled' ? 'cancelled' : empty ? (res.reason ?? 'no data in this box') : undefined,
+        }))
+      } catch (e) {
+        patchRender(id, (r) => ({ ...r, status: 'error', stage: 'error', error: e instanceof Error ? e.message : String(e) }))
+      }
+    },
+    [patchRender],
+  )
+
+  /** A finished cloud render of the member (from the Cloud jobs list) as a render row on the map. */
+  const showCloudJob = useCallback(
+    (j: auth.CloudJob) => {
+      const sp = (j.spec ?? {}) as { ra?: number; dec?: number; width_arcmin?: number; height_arcmin?: number; scale_arcsec?: number; telescope?: skybox.Telescope; filters?: string[]; profile?: string; fetch?: boolean }
+      const res = (j.result ?? {}) as { key?: string; wcs?: skybox.SkyboxWcs; files?: { name?: string; s3_key?: string }[] }
+      const png = res.files?.find((f) => f.s3_key?.endsWith('.png'))
+      if (!res.key || !res.wcs || !png?.s3_key || sp.ra == null || sp.dec == null) return
+      const id = `cloud-${j.id}`
+      const row: RenderJob = {
+        id,
+        job: j.id,
+        cloud: true,
+        req: { ra: sp.ra, dec: sp.dec, w: sp.width_arcmin ?? 1, h: sp.height_arcmin ?? 1, scale: sp.scale_arcsec ?? skybox.NATIVE_SCALE, telescope: sp.telescope, filters: sp.filters ?? [], profile: sp.profile ?? '', fetch: !!sp.fetch },
+        started: j.created * 1000,
+        status: 'done',
+        stage: 'done',
+        elapsedS: j.elapsed_s,
+        shown: true,
+        key: res.key,
+        pngUrl: auth.cloudFileUrl(png.s3_key),
+        result: { key: res.key, png: png.name ?? '', wcs: res.wcs, telescope: sp.telescope },
+      }
+      setRenders((rs) => (rs.some((r) => r.id === id) ? rs.map((r) => (r.id === id ? { ...r, shown: true } : r)) : [row, ...rs]))
+      const b = skybox.renderedBox(row)
+      setTarget({ ra: b.ra, dec: b.dec, fov: (Math.max(b.w, b.h) / 60) * 1.3, seq: ++gotoSeq, frame: 'ICRS' })
+    },
+    [],
+  )
+
   /** Send one request to the API and follow the job to its end. The row `id` must exist in `renders`. */
   const runJob = useCallback(
     async (id: string, req: skybox.SkyboxRequest) => {
+      if (cloudModeRef.current) return runCloudJob(id, req)
       patchRender(id, (r) => ({ ...r, status: 'queued', stage: 'queued', started: Date.now() }))
       try {
         const j = await skybox.start(req)
@@ -349,7 +428,7 @@ export default function App() {
         patchRender(id, (r) => ({ ...r, status: 'error', stage: 'error', error: e instanceof Error ? e.message : String(e) }))
       }
     },
-    [patchRender, reloadCellsSoon],
+    [patchRender, reloadCellsSoon, runCloudJob],
   )
 
   /** Render the current view, or a given box (ra, dec in degrees; w, h in arcmin) at the native pixel. */
@@ -745,10 +824,11 @@ export default function App() {
           />
         </div>
         <div className="tab-body" hidden={tab !== 'renders' || (publicMode && !member)}>
-          {member && <CloudJobs member={member} />}
-          {!publicMode && (
+          {member && <CloudJobs member={member} show={showCloudJob} submitted={renders.filter((r) => r.cloud && r.job).length} />}
+          {(!publicMode || cloudMode) && (
           <RenderPanel
             api={api}
+            cloud={cloudMode}
             renders={renders}
             setRenders={setRenders}
             batches={batches}
@@ -837,9 +917,10 @@ export default function App() {
             {sky ? 'Hide background sky' : 'Show background sky'}
           </button>
         </nav>
-        {!publicMode && (
+        {(!publicMode || cloudMode) && (
         <RenderBar
           api={api}
+          cloud={cloudMode}
           presets={presets}
           filterId={renderFilterId}
           setFilterId={setRenderFilterId}
@@ -884,7 +965,7 @@ export default function App() {
           />
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
-        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={!publicMode} />}
+        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={!publicMode || cloudMode} />}
       </main>
     </div>
   )
@@ -928,8 +1009,8 @@ const CLOUD_STATUS_TEXT: Record<string, string> = {
   cancelled: 'cancelled',
 }
 
-/** The member's tier and limits (GET /api/me) and cloud jobs (GET /api/jobs), read-only: the first member step. */
-function CloudJobs({ member }: { member: auth.Member }) {
+/** The member's tier and limits (GET /api/me) and cloud jobs (GET /api/jobs): cancel, and show a render on the map. */
+function CloudJobs({ member, show, submitted }: { member: auth.Member; show: (j: auth.CloudJob) => void; submitted: number }) {
   const [jobs, setJobs] = useState<auth.CloudJob[] | null>(null)
   const [me, setMe] = useState<auth.CloudMe | null>(null)
   const [err, setErr] = useState<string | null>(null)
@@ -948,7 +1029,14 @@ function CloudJobs({ member }: { member: auth.Member }) {
       },
     )
     return () => ac.abort()
-  }, [seq, member.email])
+  }, [seq, member.email, submitted])
+  // while a job waits or runs, refresh the list every 10 s (a new job of this tab also starts that)
+  const active = jobs?.some((j) => j.status === 'queued' || j.status === 'running') ?? false
+  useEffect(() => {
+    if (!active) return
+    const t = setTimeout(() => setSeq((n) => n + 1), 10_000)
+    return () => clearTimeout(t)
+  }, [active, seq])
   return (
     <section className="block">
       <h2>Cloud jobs</h2>
@@ -977,6 +1065,26 @@ function CloudJobs({ member }: { member: auth.Member }) {
                 </span>
                 {j.status === 'running' && (j.stage || j.detail) && <span className="row-meta">{[j.stage, j.detail].filter(Boolean).join(': ')}</span>}
                 {j.error && <span className="row-meta warn">{j.error}</span>}
+                <span className="render-actions">
+                  {j.kind === 'skybox' && j.status === 'done' && (j.result as { wcs?: unknown } | undefined)?.wcs != null && (
+                    <button className="link-btn" onClick={() => show(j)}>
+                      Show on map
+                    </button>
+                  )}
+                  {(j.status === 'queued' || j.status === 'running') && !j.cancel_requested && (
+                    <button
+                      className="link-btn"
+                      onClick={() =>
+                        auth.cancelCloudJob(j.id).then(
+                          () => setSeq((n) => n + 1),
+                          (e) => setErr(e instanceof Error ? e.message : String(e)),
+                        )
+                      }
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </span>
               </div>
             </li>
           ))}
@@ -993,6 +1101,8 @@ function CloudJobs({ member }: { member: auth.Member }) {
 
 const RenderBar = memo(function RenderBar(p: {
   api: { ok: boolean; detail: string } | null
+  /** Cloud mode: renders go to the member's cloud job API; region batches and the JWST check need the local API. */
+  cloud: boolean
   presets: skybox.ProfilePreset[]
   filterId: string
   setFilterId: (s: string) => void
@@ -1016,7 +1126,20 @@ const RenderBar = memo(function RenderBar(p: {
   openRenders: () => void
 }) {
   const tooWide = p.fov > skybox.MAX_BOX_ARCMIN / 60
-  const down = p.api != null && !p.api.ok
+  const down = !p.cloud && p.api != null && !p.api.ok
+  // cloud mode: is the home worker online? (public GET /api/health, every 60 s)
+  const [worker, setWorker] = useState<'online' | 'offline' | null>(null)
+  useEffect(() => {
+    if (!p.cloud) return
+    const ac = new AbortController()
+    const tick = () => void auth.cloudWorker(ac.signal).then((w) => !ac.signal.aborted && setWorker(w))
+    tick()
+    const t = setInterval(tick, 60_000)
+    return () => {
+      ac.abort()
+      clearInterval(t)
+    }
+  }, [p.cloud])
   const names = p.presets.length ? p.presets.map((x) => x.name) : ['core', 'lens', 'ratio', 'lsb', 'detection']
   const doc = p.presets.find((x) => x.name === p.profile)?.doc
   const [cov, setCov] = useState<{ state: 'loading' | 'done' | 'error'; data?: skybox.JwstCoverage; error?: string; box?: string } | null>(null)
@@ -1103,7 +1226,7 @@ const RenderBar = memo(function RenderBar(p: {
           ))}
         </select>
       </label>
-      <label className="check" title="Download coadds that are only in MAST (slower; at most 60 coadds or 25 GB per render)">
+      <label className="check" title={p.cloud ? 'Download coadds that are only in MAST (slower; within the MAST budget of your member tier, see the Renders tab)' : 'Download coadds that are only in MAST (slower; at most 60 coadds or 25 GB per render)'}>
         <input type="checkbox" checked={p.fetchData} onChange={() => p.setFetchData(!p.fetchData)} />
         MAST download
       </label>
@@ -1115,12 +1238,17 @@ const RenderBar = memo(function RenderBar(p: {
       >
         Render view
       </button>
-      <button onClick={() => p.setRegionMode(!p.regionMode)} aria-pressed={p.regionMode} disabled={down} title="Drag a box on the map; each Roman skycell in it becomes one render">
-        Select region
-      </button>
-      <button onClick={checkJwst} disabled={tooWide || down} title={tooWide ? `Zoom in below ${skybox.MAX_BOX_ARCMIN / 60}°` : 'List the public JWST images in this view (a new area takes 16 to 30 s)'}>
-        JWST in view
-      </button>
+      {!p.cloud && (
+        <button onClick={() => p.setRegionMode(!p.regionMode)} aria-pressed={p.regionMode} disabled={down} title="Drag a box on the map; each Roman skycell in it becomes one render">
+          Select region
+        </button>
+      )}
+      {!p.cloud && (
+        <button onClick={checkJwst} disabled={tooWide || down} title={tooWide ? `Zoom in below ${skybox.MAX_BOX_ARCMIN / 60}°` : 'List the public JWST images in this view (a new area takes 16 to 30 s)'}>
+          JWST in view
+        </button>
+      )}
+      {p.cloud && worker === 'offline' && <span className="bar-warn">The render server is offline: jobs wait in the queue.</span>}
       {(p.running > 0 || p.waiting > 0) && (
         <button className="bar-status" onClick={p.openRenders}>
           {p.running} running{p.waiting ? `, ${p.waiting} waiting` : ''}
@@ -1999,6 +2127,8 @@ function StoredList({ renders, setRenders, goto }: { renders: RenderJob[]; setRe
 
 const RenderPanel = memo(function RenderPanel(p: {
   api: { ok: boolean; detail: string } | null
+  /** Cloud mode: the renders are member jobs; no local API (no warning, no server list). */
+  cloud: boolean
   renders: RenderJob[]
   setRenders: (f: (rs: RenderJob[]) => RenderJob[]) => void
   batches: BatchInfo[]
@@ -2031,8 +2161,8 @@ const RenderPanel = memo(function RenderPanel(p: {
   return (
     <section className="block">
       <h2>Renders</h2>
-      {p.api && !p.api.ok && <p className="warn">{p.api.detail}</p>}
-      <ServerDownloads active={p.renders.some((r) => !skybox.isEnded(r.status) && r.status !== 'planned')} />
+      {!p.cloud && p.api && !p.api.ok && <p className="warn">{p.api.detail}</p>}
+      {!p.cloud && <ServerDownloads active={p.renders.some((r) => !skybox.isEnded(r.status) && r.status !== 'planned')} />}
       {zipdl.zipRenders(p.renders).length > 1 && (
         <div className="render-actions">
           <ZipButton label="renders" renders={p.renders} text={`Download all as zip (${zipdl.zipRenders(p.renders).length})`} />
@@ -2123,7 +2253,7 @@ const RenderPanel = memo(function RenderPanel(p: {
           })}
         </ul>
       )}
-      <StoredList renders={p.renders} setRenders={p.setRenders} goto={p.goto} />
+      {!p.cloud && <StoredList renders={p.renders} setRenders={p.setRenders} goto={p.goto} />}
     </section>
   )
 })
