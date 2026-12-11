@@ -166,8 +166,11 @@ export interface ApiState {
 export async function health(signal?: AbortSignal): Promise<ApiState> {
   try {
     const r = await fetch(`${SKYBOX_URL}/health`, { signal })
-    // 404 (no API path: the public site), or 502/503/504 from a proxy whose API does not answer
-    if (!r.ok) return { ok: false, detail: apiError('/health', r.status), missing: r.status === 404 || r.status >= 502 }
+    // No API: 403 or 404 (the public site: S3 behind CloudFront answers 403 AccessDenied for a missing path), or
+    // 502/503/504 from a proxy whose API does not answer. A real API answers 401 when the token is missing.
+    if (!r.ok) return { ok: false, detail: apiError('/health', r.status), missing: r.status === 403 || r.status === 404 || r.status >= 502 }
+    // an answer that is not JSON (an HTML or XML page from a static server) is not the API either
+    if (!(r.headers.get('content-type') ?? '').includes('json')) return { ok: false, detail: '/health: not the render API', missing: true }
     const j = (await r.json()) as { ok?: boolean; gpu_daemon?: { ok?: boolean } }
     const gpu = j.gpu_daemon?.ok
     return { ok: !!j.ok, detail: j.ok ? (gpu ? 'API and GPU daemon ready' : 'API ready; GPU daemon not ready') : 'API reports not ready' }

@@ -772,7 +772,7 @@ the Roman hull build is one task of about 124 ms in the idle prewarm.
   app code (React, Aladin, the panels) as a separate chunk; the entry is 4.5 kB.
   On a throttled test link the total time did not change (both downloads share
   the link), so the gain is small; the live measurement decides if it stays.
-- **Public mode.** With no render API (`/health` answers 404 or a proxy error,
+- **Public mode.** With no render API (`/health` answers 403 or 404 (the public site: S3 behind CloudFront answers 403), a proxy error, or a page that is not JSON,
   or does not answer), the app hides the render bar, the Renders tab and the
   render actions of the cards, and reads the published catalogue
   (`/data/catalog/`: `renderable.json`, `datasets.json`, `profiles.json`,
