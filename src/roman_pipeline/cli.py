@@ -393,8 +393,11 @@ def cloud_publish_manifest(force: bool = typer.Option(False, help="Upload all fi
     from .cloud.publish import publish
     from .cloud.worker import worker_client_config
 
+    from .cloud.publish import publish_hips
+
     cfg, man = _ctx()
-    _print(publish(Cloud(client_config=worker_client_config()), man, force=force))
+    cloud = Cloud(client_config=worker_client_config())
+    _print({**publish(cloud, man, force=force), **publish_hips(cloud, cfg)})
 
 
 if __name__ == "__main__":

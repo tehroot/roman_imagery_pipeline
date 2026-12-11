@@ -22,6 +22,7 @@ is stored gzipped with Content-Encoding: gzip.
 from __future__ import annotations
 
 import gzip
+from pathlib import Path
 import hashlib
 import json
 import time
@@ -119,3 +120,72 @@ def publish(cloud, man, force: bool = False, now: float | None = None) -> dict:
                     "files": files, "renderable": "renderable.json", "datasets": "datasets.json"}
         _put(cloud, "manifest.json", json.dumps(manifest, separators=(",", ":")).encode())
     return {"changed": changed, "files": {n: {k: f[k] for k in ("bytes", "encoding")} for n, f in files.items()}}
+
+
+# --- pipeline HiPS mosaics (products/hips) -> S3 data/hips/ ---------------------------------------
+
+HIPS_PREFIX = "data/hips/"
+HIPS_TYPES = {".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".json": "application/json",
+              ".fits": "application/fits", ".properties": "text/plain; charset=utf-8"}
+
+
+def _hips_type(name: str) -> str:
+    if name == "properties":
+        return HIPS_TYPES[".properties"]
+    return HIPS_TYPES.get(Path(name).suffix.lower(), "application/octet-stream")
+
+
+def publish_hips(cloud, cfg, workers: int = 16) -> dict:
+    """Upload new or changed files of products/hips to S3 data/hips/ (served at /data/hips/). The
+    state (size, mtime per file) lives in <root>/state/hips_sync.json, so an unchanged run reads no
+    S3 object. Tiles: cached one day (a product can be rebuilt); index and metadata: no-cache.
+    Files removed locally stay in S3 (the worker key cannot delete); they are reported."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    src = Path(cfg.products_dir) / "hips"
+    if not src.is_dir():
+        return {"hips": "no products/hips"}
+    state_p = Path(cfg.root) / "state" / "hips_sync.json"
+    try:
+        state = json.loads(state_p.read_text())
+    except (OSError, ValueError):
+        state = {}
+    now_files, todo = {}, []
+    for p in sorted(src.rglob("*")):
+        if not p.is_file() or p.name.startswith("."):
+            continue
+        rel = p.relative_to(src).as_posix()
+        st = p.stat()
+        sig = [st.st_size, int(st.st_mtime)]
+        now_files[rel] = sig
+        if state.get(rel) != sig:
+            todo.append((p, rel))
+    # Tiles first, the index files last: a client never sees an index that points at missing tiles.
+    todo.sort(key=lambda t: (t[0].suffix != ".webp", t[1]))
+
+    def up(item):
+        p, rel = item
+        tiles = p.suffix.lower() in (".webp", ".png", ".jpg")
+        cloud.s3.upload_file(str(p), cloud.bucket, HIPS_PREFIX + rel,
+                             ExtraArgs={"ContentType": _hips_type(p.name),
+                                        "CacheControl": "public, max-age=86400" if tiles else "no-cache"})
+        return rel
+
+    done = 0
+    tiles = [t for t in todo if t[0].suffix.lower() == ".webp"]
+    rest = [t for t in todo if t[0].suffix.lower() != ".webp"]
+    try:
+        with ThreadPoolExecutor(max(1, workers)) as ex:
+            for rel in ex.map(up, tiles):
+                state[rel] = now_files[rel]
+                done += 1
+        for t in rest:
+            state[up(t)] = now_files[t[1]]
+            done += 1
+    finally:                   # keep what was uploaded, also after an error
+        state_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(state_p)
+    gone = sorted(set(state) - set(now_files))
+    return {"hips_uploaded": done, "hips_files": len(now_files), "hips_removed_locally": len(gone)}

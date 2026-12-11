@@ -753,3 +753,26 @@ def test_public_daily_cap_from_stack_parameter(public, monkeypatch):
     code, v, _ = pub_ev("POST", "/api/public/jobs", {"kind": "skybox", "spec": PUB_SPEC}, ip="203.0.113.9")
     assert code == 429 and v["reason"] == "daily_cap"
     assert call("GET", "/api/health")[1]["public"] == "busy"
+
+
+def test_publish_hips_uploads_only_new_or_changed(aws, tmp_path):
+    import os
+
+    from roman_pipeline.cloud import publish as pub
+
+    cfg = Config(root=tmp_path)
+    d = cfg.products_dir / "hips" / "p1" / "Norder4" / "Dir0"
+    d.mkdir(parents=True)
+    (d / "Npix1.webp").write_bytes(b"w1")
+    (cfg.products_dir / "hips" / "p1" / "properties").write_text("x")
+    (cfg.products_dir / "hips" / "index.json").write_text("{}")
+    r = pub.publish_hips(aws, cfg, workers=2)
+    assert r["hips_uploaded"] == 3 and r["hips_files"] == 3
+    o = aws.s3.get_object(Bucket=aws.bucket, Key="data/hips/p1/Norder4/Dir0/Npix1.webp")
+    assert o["ContentType"] == "image/webp" and "max-age=86400" in o["CacheControl"]
+    assert aws.s3.get_object(Bucket=aws.bucket, Key="data/hips/index.json")["CacheControl"] == "no-cache"
+    assert aws.s3.get_object(Bucket=aws.bucket, Key="data/hips/p1/properties")["ContentType"].startswith("text/plain")
+    assert pub.publish_hips(aws, cfg)["hips_uploaded"] == 0                       # unchanged: nothing
+    (d / "Npix1.webp").write_bytes(b"w1-new")
+    os.utime(d / "Npix1.webp", (2e9, 2e9))
+    assert pub.publish_hips(aws, cfg)["hips_uploaded"] == 1
