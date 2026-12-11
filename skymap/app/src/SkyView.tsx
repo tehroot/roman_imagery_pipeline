@@ -341,7 +341,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         showProjectionControl: false,
         showFullscreenControl: false,
         showLayersControl: false, // the panel has the layer controls; the Aladin stack menu rebuilds on every added layer
-        showSimbadPointerControl: true,
+        // off: it queries SIMBAD servers that the CSP does not allow; the panel's object search covers the use
+        showSimbadPointerControl: false,
         showReticle: false,
         showContextMenu: true,
         showFrame: true,

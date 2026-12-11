@@ -386,9 +386,10 @@ The URLs start with `./hips-cds/` on the app's own server, not with
   `/hips-cds/`, none direct to alasky.
 - `VITE_CDS_HIPS_URL` at build time sets another base, for example
   `https://alasky.cds.unistra.fr` for a server without that path.
-- The CSP still lists alasky in `img-src` and `connect-src`. It goes out in a
-  later change of `csp.txt` and the template together, after a check that no
-  request goes there directly.
+- The CSP has no CDS host since commit 5a7a333 (`csp.txt` and the template
+  together). Test before that change: no request went to alasky directly.
+- Aladin's Simbad pointer control is off: it queried SIMBAD TAP servers
+  (`simbad.cds.unistra.fr` and two mirrors), which the CSP does not allow.
 - CDS asks for an acknowledgement; the Sources section of the app names CDS and
   the survey authors.
 
@@ -423,6 +424,18 @@ all-sky layer. Rules now in the code:
 - Catalogued objects in the view (`GET /objects`) show below 3° as labelled
   markers with their catalogue ellipses (layer "Catalogued objects"). The
   skycell card lists the objects of that skycell (`GET /skycell/<name>/objects`).
+- Without the render API (the public site), the search, the object layer and
+  the skycell card read `/data/catalog/objects.json` (22,504 objects, 1.6 MB on
+  the wire), which the C240 publishes every 15 min from the same tables
+  (`src/objects.ts`). The app loads it once, at the first need, and only after
+  an object call to the API fails. The matching follows the server: the
+  normalised name, catalogue ID and aliases, each split at parentheses. A test
+  of 19 searches, cones and skycells gave the same answers in both modes. One
+  difference: the file holds at most 8 aliases per object, the server indexes
+  all.
+- Aladin's Simbad pointer control is off (user decision, 2026-12-10): it
+  queried SIMBAD servers that the CSP does not allow. The panel's search is the
+  object search.
 - "Recommended datasets" lists the 18 STScI commissioning datasets (A to R,
   `GET /datasets`), grouped by category, with "go to". STScI notes that the
   mosaics on its pages are illustrations; MAST has the L3 skycells.
@@ -480,8 +493,9 @@ npm run preview    # serve the build at http://127.0.0.1:4174/
 ```
 
 The build is a static folder. Any web server can serve it (`base` is `./`).
-The browser must reach `alasky.cds.unistra.fr` (or a CDS mirror) for the sky
-images, and the browser must support WebGL2. Aladin's usage record to CDS is
+The server must serve the CDS sky tiles at `./hips-cds/` (CloudFront on the
+public site, a proxy in `vite.config.ts` locally), or the build must set
+`VITE_CDS_HIPS_URL` (see "Background surveys"). The browser must support WebGL2. Aladin's usage record to CDS is
 off (`log: false`: it sends the page URL and the referrer). The fonts (Inter, Space Grotesk,
 JetBrains Mono; SIL Open Font License, `@fontsource`) are in the build, so the
 app calls no font service.
@@ -514,7 +528,11 @@ as a console violation before a release.
 | `worker-src blob:` | Aladin starts a worker from a blob. |
 | `img-src data:` | The favicon is a `data:` SVG. |
 | `style-src 'unsafe-inline'` | React style attributes and Aladin's own styles. |
-| `alasky.cds.unistra.fr`, `alaskybis.cds.unistra.fr` | The CDS sky surveys and Aladin's mirror for them. Not `alasky.unistra.fr`: only Aladin's usage record (off) and its FITS service (not used) call it. |
+
+The policy has no external host (since 2026-12-10, commit 5a7a333): the CDS sky
+tiles come from `./hips-cds/` on the site's own address. A build with
+`VITE_CDS_HIPS_URL` set to an external base needs that host in `img-src` and
+`connect-src`.
 
 Font files stay separate files in the build (`assetsInlineLimit`), because
 `font-src` allows only `'self'`. When the app gets a new external host, add it
