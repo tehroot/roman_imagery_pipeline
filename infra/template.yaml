@@ -695,15 +695,7 @@ Resources:
           Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
         - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100}
           Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
-        # Circuit breaker (owner, 2026-12-11): at 80 USD actual (billing data lags, so before 100) the
-        # breaker blocks /api/*; e-mail too.
-        - !If
-          - HasBreaker
-          - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80,
-                           ThresholdType: ABSOLUTE_VALUE}
-            Subscribers: [{SubscriptionType: SNS, Address: !Ref BreakerTopic},
-                          {SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
-          - !Ref AWS::NoValue
+
 
   # --- region lock: Cognito sign-in and sign-up pages (docs/region-lock-design.md 3.2) ----------
   # The block list is the same as in infra/waf_rules.py (tests/test_region_lock.py).
@@ -803,6 +795,22 @@ Resources:
                 - !Sub "arn:${AWS::Partition}:wafv2:us-east-1:${AWS::AccountId}:global/managedruleset/*/*"
       Events:
         Trip: {Type: SNS, Properties: {Topic: !Ref BreakerTopic}}
+
+  # A separate budget: a notification change replaces a budget, and MonthlyBudget has a fixed name.
+  BreakerBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBreaker
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AWS::StackName}-breaker"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: 80, Unit: USD}
+      NotificationsWithSubscribers:
+        # Owner, 2026-12-11: at 80 USD actual (billing data lags, so before 100) the breaker blocks /api/*.
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: SNS, Address: !Ref BreakerTopic},
+                        {SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
 
   RequestsBreakerAlarm:
     Type: AWS::CloudWatch::Alarm
