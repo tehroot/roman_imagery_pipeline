@@ -409,6 +409,11 @@ def all_objects(man: Manifest) -> dict:
     cells: dict[str, list] = {}
     for sky, oid, inside in man.db.execute("SELECT skycell, object_id, inside FROM skycell_objects"):
         cells.setdefault(oid, []).append({"skycell": sky, "inside": bool(inside)})
+    names: dict[str, list] = {}
+    for norm, oid in man.db.execute("SELECT DISTINCT norm, object_id FROM object_names ORDER BY norm"):
+        names.setdefault(oid, []).append(norm)
     rows = man.db.execute("SELECT * FROM objects ORDER BY score DESC").fetchall()
-    return {"count": len(rows), "objects": [{**_obj_row(r), "score": r["score"], "skycells": cells.get(r["id"], [])}
-                                            for r in rows]}
+    # "names": every normalised search form of the object (the object_names index of /resolve), so a
+    # client-side search finds the same objects as the API; "aliases" stays cut to 8 for display.
+    return {"count": len(rows), "objects": [{**_obj_row(r), "score": r["score"], "names": names.get(r["id"], []),
+                                             "skycells": cells.get(r["id"], [])} for r in rows]}

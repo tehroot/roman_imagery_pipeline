@@ -62,3 +62,21 @@ def test_extended_object_overlaps_neighbour_cell(tmp_path):
     ob.build(man, tmp_path)
     o = ob.skycell_objects(man, "051m37x2y1")
     assert o and o[0]["name"] == "NGC 1316" and not o[0]["inside"]
+
+
+def test_all_objects_has_every_search_name(tmp_path):
+    """objects.json (public client-side search): "names" holds every normalised form that /resolve
+    indexes, so the file finds the same objects as the API, also beyond the 8 display aliases."""
+    from roman_pipeline import objects as ob
+    from roman_pipeline.manifest import Manifest
+
+    _write_catalogs(tmp_path)
+    man = Manifest(tmp_path / "m.sqlite")
+    ob.build(man, tmp_path)
+    allobj = ob.all_objects(man)["objects"]
+    by_id = {o["id"]: o for o in allobj}
+    for norm, oid in man.db.execute("SELECT norm, object_id FROM object_names"):
+        assert norm in by_id[oid]["names"]
+    for q in ("Fornax A", "47 Tuc", "HR 1713"):
+        hits = {o["id"] for o in allobj if ob.norm_name(q) in o["names"]}
+        assert hits == {o["id"] for o in ob.resolve(man, q)}
