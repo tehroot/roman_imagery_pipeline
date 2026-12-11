@@ -66,6 +66,13 @@ Then `--device 0` is that card. CUDA and `nvidia-smi` number the cards different
 card shifts the numbers; the UUID does not change (`nvidia-smi -L`). For a new card: add its
 `/dev/nvidia<N>` to the `DeviceAllow` lines, put its UUID in the file, restart.
 
+Since 2026-12-11 (owner: the A4500 carries tiles and renders, the A100s stay free for other work) the
+file lists two cards: `CUDA_VISIBLE_DEVICES=GPU-<A4500>,GPU-<A100>`, so device 0 is the A4500 and device 1 an
+A100. `--fallback-device 1`: a render that runs out of memory on the A4500 runs again on the A100
+(`/health` counts `renders_moved`). Measured on the A4500: tiles 70.7 tiles/s, byte-identical to the A100
+output (150 recorded tiles); a 7′ render at 0.0551″/px (about 7,600 px a side) in 15.3 s without fallback.
+The first run after a new card compiles the CuPy kernels (4.5 tiles/s once); the cache is in the service home.
+
 `--tile-workers 4`: tiles on the GPU at the same time, each on its own CUDA stream; the WebP
 encode runs after the GPU slot is free. Measured 2026-12-11 with 150 recorded tiles: 41 -> 69
 tiles/s, answers byte-identical to the one-at-a-time daemon. `/health` shows `tiles`,

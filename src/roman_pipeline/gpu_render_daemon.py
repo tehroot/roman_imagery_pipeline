@@ -56,7 +56,9 @@ try:  # in the package (tests, C240)
 except ImportError:  # on big-dumb: profile_core.py is copied next to this file
     import profile_core
 
-LOCK = threading.Lock()          # /render: one large render at a time
+LOCK = threading.Lock()          # /render: one large render at a time per card (RENDER_LOCKS)
+FALLBACK = -1                    # --fallback-device: a larger card for renders that do not fit (-1: none)
+RENDER_LOCKS: dict[int, threading.Lock] = {}
 TILE_SEM = threading.BoundedSemaphore(4)   # /tile: GPU workers at the same time (--tile-workers)
 DEVICE = 0
 STATS = {"requests": 0, "started": time.time(), "tiles": 0, "tiles_empty": 0, "tile_gpu_s": 0.0,
@@ -489,6 +491,28 @@ def render_tile_rgba(npz) -> np.ndarray | None:
     return cp.asnumpy(rgba)
 
 
+def render_any(npz):
+    """A render on the main card (DEVICE); if it runs out of GPU memory there, again on FALLBACK.
+    Owner decision 2026-12-11: tiles and renders use the A4500 first, an A100 only when needed."""
+    devices = [DEVICE] + ([FALLBACK] if FALLBACK >= 0 and FALLBACK != DEVICE else [])
+    for i, dev in enumerate(devices):
+        lock = RENDER_LOCKS.setdefault(dev, threading.Lock())
+        with lock, cp.cuda.Device(dev):
+            try:
+                png, info, data = render(npz)
+                info["gpu"] = cp.cuda.runtime.getDeviceProperties(dev)["name"].decode()
+                return png, info, data
+            except cp.cuda.memory.OutOfMemoryError:
+                if i == len(devices) - 1:
+                    raise
+                _count(renders_moved=1)
+                print(f"render: out of memory on device {dev}; again on device {devices[i + 1]}", flush=True)
+            finally:
+                cp.get_default_memory_pool().free_all_blocks()
+                cp.get_default_pinned_memory_pool().free_all_blocks()
+    raise RuntimeError("no device")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet
         pass
@@ -543,10 +567,7 @@ class Handler(BaseHTTPRequestHandler):
                            "application/json")
             return
         try:
-            with LOCK, cp.cuda.Device(DEVICE):
-                npz = np.load(io.BytesIO(raw))
-                png, info, data = render(npz)
-                cp.get_default_memory_pool().free_all_blocks()
+            png, info, data = render_any(np.load(io.BytesIO(raw)))
             _count(requests=1)
             buf = io.BytesIO()
             np.savez(buf, png=np.frombuffer(png, np.uint8), info=np.frombuffer(json.dumps(info).encode(), np.uint8),
@@ -560,24 +581,29 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    global DEVICE, TILE_SEM
+    global DEVICE, TILE_SEM, FALLBACK
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8771)
     ap.add_argument("--device", type=int, default=0,
                     help="CUDA device number; pin the card with CUDA_VISIBLE_DEVICES=<GPU UUID> (numbers differ "
                          "between CUDA and nvidia-smi and change when a card is added)")
     ap.add_argument("--tile-workers", type=int, default=4, help="tiles on the GPU at the same time")
+    ap.add_argument("--fallback-device", type=int, default=-1,
+                    help="CUDA device for renders that do not fit on --device (-1: none)")
     a = ap.parse_args()
     DEVICE = a.device
+    FALLBACK = a.fallback_device
     TILE_SEM = threading.BoundedSemaphore(max(1, a.tile_workers))
-    with cp.cuda.Device(DEVICE):  # warm-up: initialise CUDA and compile the common kernels
-        z = cp.random.random((512, 512), dtype=cp.float32)
-        ndi.map_coordinates(z, cp.stack([z * 511, z * 511]), order=1)
-        cp.median(z)
+    for dev in [DEVICE] + ([FALLBACK] if FALLBACK >= 0 and FALLBACK != DEVICE else []):
+        with cp.cuda.Device(dev):  # warm-up: initialise CUDA and compile the common kernels per card
+            z = cp.random.random((512, 512), dtype=cp.float32)
+            ndi.map_coordinates(z, cp.stack([z * 511, z * 511]), order=1)
+            cp.median(z)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
-    with cp.cuda.Device(DEVICE):
-        name = cp.cuda.runtime.getDeviceProperties(DEVICE)["name"].decode()
-    print(f"skybox render daemon on 127.0.0.1:{a.port}, GPU {DEVICE} ({name}), tile workers {a.tile_workers}",
+    name = cp.cuda.runtime.getDeviceProperties(DEVICE)["name"].decode()
+    fb = (f", render fallback GPU {FALLBACK} ({cp.cuda.runtime.getDeviceProperties(FALLBACK)['name'].decode()})"
+          if FALLBACK >= 0 else "")
+    print(f"skybox render daemon on 127.0.0.1:{a.port}, GPU {DEVICE} ({name}){fb}, tile workers {a.tile_workers}",
           flush=True)
     srv.serve_forever()
 

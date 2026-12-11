@@ -12,9 +12,10 @@ Environment=HOME=/var/lib/roman-gpu
 WorkingDirectory=/srv_big/roman-gpu
 # The GPU by UUID, not by number (CUDA and nvidia-smi count differently; a new card shifts the numbers):
 # /etc/roman/gpu-daemon.env holds CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=GPU-<uuid>; then
-# device 0 is that card. The file is host-local (not in the repo).
+# device 0 is that card. The file is host-local (not in the repo). Since 2026-12-11 it lists two cards:
+# the A4500 first (device 0: tiles and renders) and an A100 (device 1: renders that do not fit on the A4500).
 EnvironmentFile=-/etc/roman/gpu-daemon.env
-ExecStart=/srv_big/roman-gpu/.venv/bin/python /srv_big/roman-gpu/gpu_render_daemon.py --port 8771 --device 0 --tile-workers 4
+ExecStart=/srv_big/roman-gpu/.venv/bin/python /srv_big/roman-gpu/gpu_render_daemon.py --port 8771 --device 0 --fallback-device 1 --tile-workers 4
 Restart=always
 RestartSec=5
 # Writable: only its home (CuPy kernel cache, CUDA compute cache).
@@ -28,6 +29,7 @@ DevicePolicy=closed
 DeviceAllow=/dev/nvidiactl rw
 DeviceAllow=/dev/nvidia0 rw
 DeviceAllow=/dev/nvidia1 rw
+DeviceAllow=/dev/nvidia2 rw
 DeviceAllow=/dev/nvidia-uvm rw
 DeviceAllow=/dev/nvidia-uvm-tools rw
 DeviceAllow=/dev/nvidia-modeset rw
