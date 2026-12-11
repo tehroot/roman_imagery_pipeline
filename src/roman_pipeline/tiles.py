@@ -21,11 +21,13 @@ field agree exactly; a seam can show only where two projection regions meet.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import io
 import json
 import logging
 import math
+import os
 import re
 import tempfile
 import threading
@@ -345,6 +347,51 @@ def ensure_caches(cfg: Config, man: Manifest, binnings: tuple[int, ...] = CACHE_
     return {"cells": len(paths), "built": counts, "errors": errors, "seconds": round(time.time() - t0, 1)}
 
 
+# --- whole cells in memory -----------------------------------------------------------
+
+# A crop reads about 240 short rows spread through a 22-50 MB cache file: on the tank HDD pool
+# that is seek-bound (measured 2026-12-11: 142 ms per crop, about 100 reads/s). Tiles of one
+# view come from the same few cells, so each cell is read once, whole (one sequential read),
+# and kept here. Least recently used first out; RP_TILE_CELL_CACHE_GB (default 8).
+CELL_CACHE_BYTES = int(float(os.environ.get("RP_TILE_CELL_CACHE_GB", "8")) * 2**30)
+_CELL_CACHE: "collections.OrderedDict[tuple, np.ndarray]" = collections.OrderedDict()
+_CELL_CACHE_LOCK = threading.Lock()
+_CELL_LOADING: dict[tuple, threading.Lock] = {}
+CELL_CACHE_STATS = {"hits": 0, "misses": 0, "bytes": 0}
+
+
+def cell_array(npy: Path) -> np.ndarray:
+    """The whole binned cell as an in-memory array (read-only). One load per file version,
+    also when several threads ask at once."""
+    st = npy.stat()
+    key = (str(npy), st.st_mtime_ns, st.st_size)
+    with _CELL_CACHE_LOCK:
+        a = _CELL_CACHE.get(key)
+        if a is not None:
+            _CELL_CACHE.move_to_end(key)
+            CELL_CACHE_STATS["hits"] += 1
+            return a
+        lk = _CELL_LOADING.setdefault(key, threading.Lock())
+    with lk:
+        with _CELL_CACHE_LOCK:
+            a = _CELL_CACHE.get(key)
+            if a is not None:
+                CELL_CACHE_STATS["hits"] += 1
+                return a
+        a = np.load(npy)
+        a.flags.writeable = False
+        with _CELL_CACHE_LOCK:
+            CELL_CACHE_STATS["misses"] += 1
+            if a.nbytes <= CELL_CACHE_BYTES:
+                _CELL_CACHE[key] = a
+                CELL_CACHE_STATS["bytes"] += a.nbytes
+                while CELL_CACHE_STATS["bytes"] > CELL_CACHE_BYTES and _CELL_CACHE:
+                    _, old = _CELL_CACHE.popitem(last=False)
+                    CELL_CACHE_STATS["bytes"] -= old.nbytes
+            _CELL_LOADING.pop(key, None)
+        return a
+
+
 # --- one tile -------------------------------------------------------------------------
 
 def _crop(cfg: Config, c: dict, b: int, lon: np.ndarray, lat: np.ndarray, margin: int = 3):
@@ -359,7 +406,7 @@ def _crop(cfg: Config, c: dict, b: int, lon: np.ndarray, lat: np.ndarray, margin
         with tempfile.TemporaryDirectory(dir=cfg.root / "tmp") as t:
             _load_bin(c["local_path"], b, str(Path(t) / "x.npy"), str(cache_dir))
     meta = cell_wcs(json.loads(js.read_text()), c["local_path"], js)
-    arr = np.load(npy, mmap_mode="r")
+    arr = cell_array(npy)
     crpix0 = [(meta["x_ref"] - (b - 1) / 2) / b, (meta["y_ref"] - (b - 1) / 2) / b]
     cdelt = meta["pixel_scale_ref"] * b
     # Tile boundary pixels -> cell pixels (TAN about the cell projection centre).

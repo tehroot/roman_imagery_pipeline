@@ -84,3 +84,34 @@ def test_cache_one_builds_missing_binnings_finest_first(tmp_path, monkeypatch):
     assert tiles._cache_one(str(tmp_path), str(src), (1, 2, 4, 8)) == []
     os.utime(src, (1, 1))                                   # the source changed: rebuild
     assert tiles._cache_one(str(tmp_path), str(src), (1, 2)) == [1, 2]
+
+
+def test_cell_array_cache_hits_evicts_and_follows_file_changes(tmp_path, monkeypatch):
+    """Whole cells in memory: a second read is a hit; the oldest goes first over the byte limit;
+    a replaced file (new mtime/size) is read again."""
+    import collections
+    import os
+
+    import numpy as np
+
+    from roman_pipeline import tiles
+
+    monkeypatch.setattr(tiles, "_CELL_CACHE", collections.OrderedDict())
+    monkeypatch.setattr(tiles, "CELL_CACHE_STATS", {"hits": 0, "misses": 0, "bytes": 0})
+    monkeypatch.setattr(tiles, "CELL_CACHE_BYTES", 2 * 100 * 100 * 2)      # room for two 100x100 float16
+    files = []
+    for i in range(3):
+        f = tmp_path / f"c{i}.npy"
+        np.save(f, np.full((100, 100), i, np.float16))
+        files.append(f)
+    a = tiles.cell_array(files[0])
+    assert a[0, 0] == 0 and not a.flags.writeable
+    assert tiles.cell_array(files[0]) is a and tiles.CELL_CACHE_STATS["hits"] == 1
+    tiles.cell_array(files[1])
+    tiles.cell_array(files[2])                                              # evicts c0
+    assert len(tiles._CELL_CACHE) == 2 and tiles.CELL_CACHE_STATS["bytes"] == 2 * 100 * 100 * 2
+    tiles.cell_array(files[0])
+    assert tiles.CELL_CACHE_STATS["misses"] == 4
+    np.save(files[1], np.full((100, 100), 7, np.float16))
+    os.utime(files[1], ns=(1, 1))                                           # a new version of c1
+    assert tiles.cell_array(files[1])[0, 0] == 7
