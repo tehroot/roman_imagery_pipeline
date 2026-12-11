@@ -31,7 +31,8 @@ from .messages import JobLimit, clean_detail, member_message, safe_text
 log = logging.getLogger(__name__)
 
 HEARTBEAT_S = 60          # worker heartbeat and job lease renewal (the lease lasts aws.LEASE_S)
-PROGRESS_MIN_S = 5        # DynamoDB progress writes: at most this often (and at each stage change)
+PROGRESS_MIN_S = 5        # DynamoDB stage writes: at most this often (and at each stage change)
+PROGRESS_TICK_S = 10      # step progress (files, bytes, rate, eta): at most one write per this, when it changed
 POLL_S = 5                # wait between empty polls (with +-20 % jitter)
 POLL_LIMIT = 10           # candidates per poll; tried in random order (several workers spread out)
 BACKOFF_MIN_S, BACKOFF_MAX_S = 15, 300   # after a failed poll (network outage): doubles, with jitter
@@ -72,7 +73,7 @@ class CloudProgress(Progress):
         now = time.time()
         if stage != self._last_stage or now - self._last >= PROGRESS_MIN_S:
             self._last, self._last_stage = now, stage
-            self._push(stage, clean_detail(detail, self.names))   # no host names or paths in the item (F10)
+            self._push(stage, clean_detail(detail, self.names), self.snapshot())   # no host names or paths (F10)
 
 
 class Worker:
@@ -150,12 +151,22 @@ class Worker:
         cancel = threading.Event()
         lease_stop = threading.Event()
 
-        def push(stage, detail):
+        pushed = {"seq": None}
+
+        def push(stage, detail, snap):
             try:
-                if not self.cloud.progress(jid, self.name, attempt, stage, detail, time.time()):
+                pushed["seq"] = (snap or {}).get("seq")
+                if not self.cloud.progress(jid, self.name, attempt, stage, detail, time.time(), snapshot=snap):
                     lost.set()
             except Exception:
                 log.warning("progress write failed", exc_info=True)
+
+        def ticker():
+            """Step progress (download bytes, files): one write per PROGRESS_TICK_S when it changed."""
+            while not lease_stop.wait(PROGRESS_TICK_S):
+                snap = prog.snapshot()
+                if snap is not None and snap.get("seq") != pushed["seq"]:
+                    push(prog.stage, clean_detail(prog.detail, self.names), snap)
 
         def lease():
             while not lease_stop.wait(HEARTBEAT_S):
@@ -180,6 +191,7 @@ class Worker:
 
         prog = CloudProgress(push, deadline, limit_text, self.names)
         threading.Thread(target=lease, name=f"lease-{jid}", daemon=True).start()
+        threading.Thread(target=ticker, name=f"progress-{jid}", daemon=True).start()
         threading.Thread(target=watchdog, name=f"watchdog-{jid}", daemon=True).start()
         log.info("cloud job %s (%s) attempt %d started (limit %.0f s)", jid, item["kind"], attempt, runtime)
         over = lambda: time.time() > deadline  # noqa: E731
@@ -341,6 +353,7 @@ def run_batch(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
         with lock:
             done[0] += 1
             prog.set("tiles", f"{done[0]}/{len(tiles)}")
+            prog.set_files("tiles", done[0], len(tiles))
 
     prog.set("tiles", f"0/{len(tiles)}")
     with ThreadPoolExecutor(BATCH_PARALLEL) as ex:

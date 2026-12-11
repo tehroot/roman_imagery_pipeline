@@ -272,6 +272,11 @@ def view(item: dict, url_for=None, admin: bool = False) -> dict:
     v = {k: item.get(k) for k in keys}
     v = {k: (float(x) if hasattr(x, "as_tuple") else x) for k, x in v.items() if x is not None}  # Decimal
     v["spec"] = json.loads(item.get("spec") or "{}")
+    if item.get("progress") and item.get("status") == "running":
+        try:
+            v["progress"] = json.loads(item["progress"])
+        except ValueError:
+            pass
     if item.get("cancel") and item.get("status") in ("queued", "running"):
         v["cancel_requested"] = True
     if item.get("result"):

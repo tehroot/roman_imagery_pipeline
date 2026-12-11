@@ -33,6 +33,7 @@ from botocore.exceptions import ClientError
 
 CATALOG_KEY = "data/catalog/renders.json"
 DISPATCH_INDEX = "dispatch-lease"
+KEEP = object()   # progress(): leave the stored step progress unchanged
 LEASE_S = 600            # a running job whose lease is this old is taken over (worker renews every 60 s)
 MAX_ATTEMPTS = 5         # claims per job; the next claim ends the job with "error"
 JOB_TTL_DAYS = 90        # final jobs only
@@ -178,6 +179,13 @@ class Cloud:
                 raise
 
     # --- worker side ------------------------------------------------------------------------
+    def queue_position(self, created: float) -> int:
+        """1 + the jobs ahead in the dispatch index (queued earlier, or running with an expired
+        lease). Counts keys only; eventually consistent, so an estimate."""
+        r = self.table.query(IndexName=DISPATCH_INDEX, Select="COUNT",
+                             KeyConditionExpression=Key("dispatch").eq("1") & Key("lease_until").lt(_dec(created)))
+        return 1 + int(r.get("Count", 0))
+
     def poll(self, now: float, limit: int = 10) -> list[str]:
         """Job ids that a worker can claim now: queued, or running with an expired lease.
         The index is eventually consistent; the claim (a conditional write) decides."""
@@ -211,16 +219,23 @@ class Cloud:
                 {":running": "running", ":w": worker, ":a": attempt})
 
     def progress(self, jid: str, worker: str, attempt: int, stage: str, detail: str, now: float,
-                 lease_s: float = LEASE_S) -> bool:
-        """Stage, detail, heartbeat, and a new lease. False when the job is no longer this run's
-        (taken over after an expired lease, or ended): the worker must stop the job."""
+                 lease_s: float = LEASE_S, snapshot=KEEP) -> bool:
+        """Stage, detail, heartbeat, and a new lease; with `snapshot`, also the step progress
+        (a dict: stored as JSON in "progress"; None: removed; KEEP: unchanged). False when the
+        job is no longer this run's (taken over after an expired lease, or ended): the worker
+        must stop the job."""
         cond, names, vals = self._fenced(worker, attempt)
+        expr = "SET stage = :s, detail = :d, heartbeat = :t, lease_until = :lease"
+        vals = {**vals, ":s": stage[:60], ":d": str(detail)[:300], ":t": _dec(now), ":lease": _dec(now + lease_s)}
+        if isinstance(snapshot, dict):
+            expr += ", progress = :p"
+            vals[":p"] = json.dumps(snapshot, separators=(",", ":"))[:2000]
+        elif snapshot is None:
+            expr += " REMOVE progress"
         try:
-            self.table.update_item(Key={"id": jid},
-                                   UpdateExpression="SET stage = :s, detail = :d, heartbeat = :t, lease_until = :lease",
+            self.table.update_item(Key={"id": jid}, UpdateExpression=expr,
                                    ConditionExpression=cond, ExpressionAttributeNames=names,
-                                   ExpressionAttributeValues={**vals, ":s": stage[:60], ":d": str(detail)[:300],
-                                                              ":t": _dec(now), ":lease": _dec(now + lease_s)})
+                                   ExpressionAttributeValues=vals)
             return True
         except ClientError as e:
             if _cond_failed(e):
@@ -243,7 +258,7 @@ class Cloud:
             expr += ", #err = :e"
             names["#err"] = "error"
             vals[":e"] = error[:4000]
-        upd = {"Key": {"id": jid}, "UpdateExpression": expr + " REMOVE dispatch", "ConditionExpression": cond,
+        upd = {"Key": {"id": jid}, "UpdateExpression": expr + " REMOVE dispatch, progress", "ConditionExpression": cond,
                "ExpressionAttributeNames": names, "ExpressionAttributeValues": vals}
         try:
             if counted and owner:

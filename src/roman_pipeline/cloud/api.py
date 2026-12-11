@@ -144,7 +144,13 @@ def _route(event: dict) -> dict:
     if item is None or (item["owner"] != who["sub"] and not who["admin"]):
         return _resp(404, {"error": "no such job"})
     if len(parts) == 3 and method == "GET":
-        return _resp(200, jobs.view(item, _url_for(c), admin=who["admin"]))
+        v = jobs.view(item, _url_for(c), admin=who["admin"])
+        if v.get("status") == "queued":
+            try:
+                v["queue_position"] = c.queue_position(float(item["created"]))
+            except Exception:  # noqa: BLE001 - an estimate; never fail the view for it
+                pass
+        return _resp(200, v)
     if len(parts) == 4 and parts[3] == "cancel" and method == "POST":
         c.request_cancel(item["id"], time.time(), owner=item["owner"], counted=bool(item.get("counted")))
         return _resp(200, jobs.view(c.get_job(item["id"]), _url_for(c), admin=who["admin"]))

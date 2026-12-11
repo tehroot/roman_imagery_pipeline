@@ -617,3 +617,37 @@ def test_worker_name_only_for_admins(aws):
     assert all("worker" not in j for j in call("GET", "/api/jobs", MEMBER)[1]["jobs"])
     admin = {"sub": "u-1", "email": "a@example.org", "cognito:groups": "[admins]"}
     assert call("GET", f"/api/jobs/{jid}", admin)[1]["worker"] == "host-x"
+
+
+def test_cloud_job_step_progress_while_running(aws, tmp_path, monkeypatch):
+    """The worker writes the step progress (files, bytes) to the job item at most every
+    PROGRESS_TICK_S; the job view shows it while the job runs; the end removes it."""
+    from roman_pipeline import skybox
+    from roman_pipeline.cloud import worker as wk
+
+    monkeypatch.setattr(wk, "PROGRESS_TICK_S", 0.05)
+    seen = {}
+    base = fake_render([])
+
+    def render_box(cfg, man, req, prog=None, max_fetch_gb=25.0):
+        prog.set("download", "2 coadds")
+        prog.begin_step("download", files_total=2, bytes_total=1000)
+        prog.add_bytes(400)
+        prog.file_done()
+        time.sleep(0.4)                                        # the ticker writes meanwhile
+        seen["view"] = call("GET", f"/api/jobs/{jid}", MEMBER)[1]
+        return base(cfg, man, req, prog, max_fetch_gb)
+
+    monkeypatch.setattr(skybox, "render_box", render_box)
+    jid = submit()
+    assert worker(aws, tmp_path).poll_once() == "done"
+    p = seen["view"]["progress"]
+    assert p["step"] == "download" and p["files_done"] == 1 and p["files_total"] == 2
+    assert p["bytes_done"] == 400 and p["bytes_total"] == 1000
+    assert "progress" not in raw(aws, jid) and "progress" not in call("GET", f"/api/jobs/{jid}", MEMBER)[1]
+
+
+def test_queue_position_of_queued_jobs(aws):
+    ids = [submit() for _ in range(3)]
+    assert call("GET", f"/api/jobs/{ids[0]}", MEMBER)[1]["queue_position"] == 1
+    assert call("GET", f"/api/jobs/{ids[2]}", MEMBER)[1]["queue_position"] == 3
