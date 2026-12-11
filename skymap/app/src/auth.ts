@@ -161,9 +161,27 @@ export async function signOut(): Promise<void> {
 
 export class AuthError extends Error {
   readonly status: number
-  constructor(message: string, status: number) {
+  /** The answer came from the API (JSON); false: from CloudFront's WAF (plain text: region, rate limit, breaker). */
+  readonly fromApi: boolean
+  constructor(message: string, status: number, fromApi = true) {
     super(message)
     this.status = status
+    this.fromApi = fromApi
+  }
+}
+
+/**
+ * The body of an /api answer: JSON from the API, or plain text from CloudFront's WAF (403 "This service is not
+ * available in your region.", 429 "Too many requests…", 503 "Temporarily unavailable…"). `error` is the text to show.
+ */
+async function readAnswer<T>(r: Response, what: string): Promise<{ body: T & { error?: string }; error: string; fromApi: boolean }> {
+  const text = await r.text().catch(() => '')
+  try {
+    const body = JSON.parse(text) as T & { error?: string; message?: string }
+    return { body, error: body.error ?? body.message ?? `${what}: HTTP ${r.status}`, fromApi: true }
+  } catch {
+    const t = text.trim()
+    return { body: {} as T & { error?: string }, error: t && t.length < 200 && !t.startsWith('<') ? t : `${what}: HTTP ${r.status}`, fromApi: false }
   }
 }
 
@@ -215,8 +233,8 @@ export interface CloudJob {
 /** The member's cloud jobs, newest first as the API gives them. */
 export async function myCloudJobs(signal?: AbortSignal): Promise<CloudJob[]> {
   const r = await cloudFetch('jobs', {}, signal)
-  const body = (await r.json().catch(() => ({}))) as { jobs?: CloudJob[]; error?: string }
-  if (!r.ok) throw new AuthError(body.error ?? `/api/jobs: HTTP ${r.status}`, r.status)
+  const { body, error, fromApi } = await readAnswer<{ jobs?: CloudJob[] }>(r, '/api/jobs')
+  if (!r.ok) throw new AuthError(error, r.status, fromApi)
   return body.jobs ?? []
 }
 
@@ -233,31 +251,31 @@ export interface CloudMe {
 
 export async function cloudMe(signal?: AbortSignal): Promise<CloudMe> {
   const r = await cloudFetch('me', {}, signal)
-  const body = (await r.json().catch(() => ({}))) as CloudMe & { error?: string }
-  if (!r.ok) throw new AuthError(body.error ?? `/api/me: HTTP ${r.status}`, r.status)
+  const { body, error, fromApi } = await readAnswer<CloudMe>(r, '/api/me')
+  if (!r.ok) throw new AuthError(error, r.status, fromApi)
   return body
 }
 
 /** Send a job to the cloud job API (POST /api/jobs). The API checks the spec and the member's limits. */
 export async function submitCloudJob(kind: 'skybox' | 'batch' | 'export' | 'composite', spec: Record<string, unknown>, label: string): Promise<CloudJob> {
   const r = await cloudFetch('jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, spec, label }) })
-  const body = (await r.json().catch(() => ({}))) as CloudJob & { error?: string }
-  if (!r.ok) throw new AuthError(body.error ?? `/api/jobs: HTTP ${r.status}`, r.status)
+  const { body, error, fromApi } = await readAnswer<CloudJob>(r, '/api/jobs')
+  if (!r.ok) throw new AuthError(error, r.status, fromApi)
   return body
 }
 
 /** One cloud job (GET /api/jobs/{id}): with download URLs for the result files of an export. */
 export async function getCloudJob(id: string, signal?: AbortSignal): Promise<CloudJob> {
   const r = await cloudFetch(`jobs/${encodeURIComponent(id)}`, {}, signal)
-  const body = (await r.json().catch(() => ({}))) as CloudJob & { error?: string }
-  if (!r.ok) throw new AuthError(body.error ?? `/api/jobs/${id}: HTTP ${r.status}`, r.status)
+  const { body, error, fromApi } = await readAnswer<CloudJob>(r, `/api/jobs/${id}`)
+  if (!r.ok) throw new AuthError(error, r.status, fromApi)
   return body
 }
 
 export async function cancelCloudJob(id: string): Promise<CloudJob> {
   const r = await cloudFetch(`jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' })
-  const body = (await r.json().catch(() => ({}))) as CloudJob & { error?: string }
-  if (!r.ok) throw new AuthError(body.error ?? `cancel: HTTP ${r.status}`, r.status)
+  const { body, error, fromApi } = await readAnswer<CloudJob>(r, 'cancel')
+  if (!r.ok) throw new AuthError(error, r.status, fromApi)
   return body
 }
 
@@ -312,12 +330,19 @@ async function publicCall(path: string, init: RequestInit = {}, token?: string, 
   const headers = new Headers(init.headers)
   if (token) headers.set('X-Job-Token', token)
   const r = await fetch(new URL(`public/${path}`, CLOUD_API).toString(), { ...init, headers, signal })
-  const body = (await r.json().catch(() => ({}))) as CloudJob & { token?: string; error?: string; reason?: string; retry_after_s?: number }
+  const { body, error, fromApi } = await readAnswer<CloudJob & { token?: string; reason?: string; retry_after_s?: number }>(r, '/api/public/jobs')
   if (r.ok) return body
   const after = body.retry_after_s ?? (Number(r.headers.get('Retry-After')) || undefined)
   const why = body.reason ? PUBLIC_REASON[body.reason] : undefined
   const wait = after ? `; try again in ${after < 90 ? `${Math.ceil(after)} s` : `${Math.ceil(after / 60)} min`}` : ''
-  const msg = r.status === 429 ? `Public rendering is busy: ${why ?? 'try again later'}${wait}.` : r.status === 404 ? 'This public job is no longer available.' : (body.error ?? `HTTP ${r.status}`)
+  // WAF answers (plain text) pass through: "Too many requests…", "Temporarily unavailable…", the region text
+  const msg = !fromApi
+    ? error
+    : r.status === 429
+      ? `Public rendering is busy: ${why ?? 'try again later'}${wait}.`
+      : r.status === 404
+        ? 'This public job is no longer available.'
+        : error
   throw new PublicJobError(msg, r.status, body.reason, after)
 }
 

@@ -1056,7 +1056,8 @@ function CloudJobs({ member, show, submitted }: { member: auth.Member; show: (j:
       },
       (e) => {
         if (ac.signal.aborted) return
-        setErr(e instanceof auth.AuthError && e.status === 403 ? 'Your account is not in a member group yet: ask the administrator.' : e instanceof Error ? e.message : String(e))
+        // a 403 from the API: no member group; a 403 from the WAF (text): the region block, shown as it is
+        setErr(e instanceof auth.AuthError && e.status === 403 && e.fromApi ? 'Your account is not in a member group yet: ask the administrator.' : e instanceof Error ? e.message : String(e))
       },
     )
     return () => ac.abort()

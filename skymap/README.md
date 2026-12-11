@@ -532,7 +532,9 @@ The app (`src/auth.ts`, library `oidc-client-ts` 3.5.0, Apache-2.0):
 - Config at build time: `VITE_AUTH_CLIENT_ID`, `VITE_AUTH_ISSUER` and
   `VITE_AUTH_LOGIN_URL` (GitHub repository variables for the CI builds,
   `.env.local` locally; see `.env.local.example`). Without them the app shows
-  no sign-in. The dev server proxies `/api` to `CLOUD_API_PROXY`.
+  no sign-in. The dev server proxies `/api` to `CLOUD_API_PROXY`, the site
+  address (the API's own execute-api address is off: only CloudFront and WAF
+  reach the API).
 - Local login test: open `http://localhost:5174/` (the callback URL), not
   `127.0.0.1`.
 - Tests (2026-12-11): through the dev proxy, a wrong code gives
@@ -595,6 +597,13 @@ The API (pipeline session) decides; the app follows `GET /api/health`
 - A 429 shows its reason and the wait time ("the limit of public renders from
   your address is reached; try again in 20 min"); a box without local data
   shows the API's 400 text.
+- CloudFront's WAF answers on `/api/*` in plain text, not JSON: 403 "This
+  service is not available in your region." (region lock), 429 "Too many
+  requests. Please try again later." (300 requests per 5 min per IP), 503
+  "Temporarily unavailable. Please try again later." (circuit breaker).
+  `readAnswer` in `src/auth.ts` shows these texts as they are, for members and
+  for public jobs; only a JSON 403 from the API means "not in a member group".
+  A 503 on `/api/health` counts as public rendering closed.
 - Server rules (API): 5 submits per hour per IP, 100 public renders per day,
   20 waiting at most, 5 min per job, skybox only, local data only, results
   kept 30 days; members keep priority.
