@@ -146,7 +146,8 @@ class WorkQueue:
         try:
             fields = {k: body[k] for k in ("ra", "dec", "width_arcmin", "height_arcmin", "scale_arcsec",
                                            "telescope", "filters", "profile", "fetch", "interp", "formats",
-                                           "overlay", "label", "budget_gb", "program") if body.get(k) is not None}
+                                           "overlay", "label", "budget_gb", "program", "render_key")
+                      if body.get(k) is not None}
             for short, long in (("w", "width_arcmin"), ("h", "height_arcmin"), ("scale", "scale_arcsec")):
                 if short in body and long not in fields:
                     fields[long] = body[short]

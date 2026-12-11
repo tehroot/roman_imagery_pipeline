@@ -69,6 +69,7 @@ class ExportRequest:
     label: str = ""
     budget_gb: float = DEFAULT_BUDGET_GB
     program: int | None = None
+    render_key: str = ""           # an export of a stored skybox render (same box and grid): FITS header RENDKEY
 
     def layers(self) -> list[tuple[BoxRequest, float]]:
         """The normalised layer requests [(request, opacity)]: the base layer, then the overlay."""
@@ -315,7 +316,8 @@ def write_tiff(rgba: np.ndarray, path: Path, description: str, workers: int = 16
     return {"levels": [list(lv.shape[:2]) for lv in levels], "bytes": path.stat().st_size}
 
 
-def write_fits(data: np.ndarray, filters: list[str], req: BoxRequest, path: Path, units: str) -> dict:
+def write_fits(data: np.ndarray, filters: list[str], req: BoxRequest, path: Path, units: str,
+               render_key: str = "") -> dict:
     from astropy.io import fits
 
     w = output_wcs(req)
@@ -326,6 +328,9 @@ def write_fits(data: np.ndarray, filters: list[str], req: BoxRequest, path: Path
     h["CD1_1"], h["CD1_2"], h["CD2_1"], h["CD2_2"] = -req.scale_arcsec / 3600, 0.0, 0.0, req.scale_arcsec / 3600
     h["BUNIT"] = "MJy/sr"
     h["COMMENT"] = units
+    if render_key:      # the FITS of a skybox render: the render's grid; values unstretched (no display profile)
+        h["RENDKEY"] = (render_key, "skybox render with the same box and pixel grid")
+        h["COMMENT"] = "Science values (MJy/sr); the render's display profile applies to its PNG only."
     hdus = [fits.PrimaryHDU()]
     for f, plane in zip(filters, data):
         hd = h.copy()
@@ -438,7 +443,8 @@ def run_export(cfg: Config, man: Manifest, ereq: ExportRequest, out_dir: Path, p
         prog.set("write", "FITS")
         cube.flush()
         files["image.fits"] = write_fits(cube, list(base.filters), base, out_dir / "image.fits",
-                                         "combined, sky-offset matched, no hole filling, no PSF matching")
+                                         "combined, sky-offset matched, no hole filling, no PSF matching",
+                                         render_key=ereq.render_key)
         del cube
         (out_dir / "work_data.npy").unlink()
     del raw

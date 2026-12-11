@@ -314,7 +314,20 @@ def _route(event: dict) -> dict:
         if not isinstance(body, dict):
             raise jobs.JobError("body must be an object")
         tier = _tier(who)
-        spec = jobs.check_spec(str(body.get("kind", "")), body.get("spec"), tier)
+        spec_in = body.get("spec")
+        if body.get("kind") == "export" and isinstance(spec_in, dict) and spec_in.get("render") is not None:
+            # The FITS (or other formats) of a stored render: the box comes from the render's JSON.
+            key = str(spec_in["render"])
+            if not jobs.KEY_RE.match(key):
+                raise jobs.JobError("render must be a render key (16 hex characters)")
+            try:
+                o = c.s3.get_object(Bucket=c.bucket, Key=f"data/skybox/{key}.json")
+                info = json.loads(o["Body"].read())
+            except Exception:  # noqa: BLE001 - missing or unreadable: the same answer
+                return _resp(404, {"error": "no such render"})
+            extra = {k: spec_in[k] for k in ("fetch", "budget_gb") if k in spec_in}
+            spec_in = {**jobs.export_spec_from_render(info, key, spec_in.get("formats") or ["fits"]), **extra}
+        spec = jobs.check_spec(str(body.get("kind", "")), spec_in, tier)
         now = time.time()
         item = jobs.new_job(body["kind"], spec, who["sub"], who["name"], body.get("label", ""), now, tier)
         # Daily quota + active-job slot + job in one transaction.

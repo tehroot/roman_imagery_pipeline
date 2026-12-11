@@ -122,12 +122,12 @@ def _snapped(req: BoxRequest, snap: bool) -> tuple[BoxRequest, dict | None]:
     return s, (asdict(req) if s != req else None)
 
 
-def _run(job_id: str, req: BoxRequest) -> None:
+def _run(job_id: str, req: BoxRequest, work=None) -> None:
     job = JOBS[job_id]
     job["status"] = "running"
     prog: Progress = job["progress"]
     try:
-        job["result"] = render_box(CFG, _man(), req, prog)
+        job["result"] = work(prog) if work is not None else render_box(CFG, _man(), req, prog)
         job["status"] = job["result"].get("status", "done")
         if prog.stage != job["status"]:  # the stage always ends equal to the final status
             prog.set(job["status"])
@@ -139,13 +139,13 @@ def _run(job_id: str, req: BoxRequest) -> None:
     job["finished"] = time.time()
 
 
-def _start(req: BoxRequest, requested: dict | None = None) -> dict:
+def _start(req: BoxRequest, requested: dict | None = None, work=None) -> dict:
     job_id = uuid.uuid4().hex[:12]
     JOBS[job_id] = {"id": job_id, "status": "queued", "request": asdict(req), "progress": Progress(job=job_id),
                     "created": time.time()}
     if requested is not None:          # the request before grid snapping
         JOBS[job_id]["requested"] = requested
-    POOL.submit(_run, job_id, req)
+    POOL.submit(_run, job_id, req, work)
     return _job_view(job_id)
 
 
@@ -548,12 +548,13 @@ def downloads():
 
 @app.get("/files/{name}")
 def files(name: str):
-    if "/" in name or not name.endswith((".png", ".json", ".bin")):
+    if "/" in name or not name.endswith((".png", ".json", ".bin", ".fits")):
         raise HTTPException(400, "bad name")
     p = CFG.products_dir / "skybox" / name
     if not p.exists():
         raise HTTPException(404, "not found")
-    mt = {".png": "image/png", ".json": "application/json", ".bin": "application/octet-stream"}
+    mt = {".png": "image/png", ".json": "application/json", ".bin": "application/octet-stream",
+          ".fits": "application/fits"}
     # The name is a content key (request + input files): its bytes never change.
     return FileResponse(p, media_type=mt[p.suffix], headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
@@ -633,6 +634,29 @@ def export_get(wid: str, wait: float = Query(0, ge=0, le=300), since: int | None
 def export_delete(wid: str):
     _work_view(wid, "export", 0)
     return _queue().cancel(wid)
+
+
+@app.post("/renders/{key}/fits")
+def render_fits(key: str):
+    """FITS of a stored skybox render (<key>.fits next to its PNG): the render's own plan and cells
+    (MAST partial reads included), float32 science values in MJy/sr, one extension per filter, the
+    render's WCS, header RENDKEY. The answer is a job; follow it with GET /jobs/{id}; the file is
+    served at /files/<key>.fits."""
+
+    from .cloud.jobs import KEY_RE
+
+    if not KEY_RE.fullmatch(key):
+        raise HTTPException(400, "render key: 16 hex characters")
+    p = CFG.products_dir / "skybox" / f"{key}.json"
+    if not p.exists():
+        raise HTTPException(404, "no such render on this host")
+    from .skybox import render_fits
+
+    info = json.loads(p.read_text())
+    r = info.get("request") or {}
+    req = BoxRequest(ra=r["ra"], dec=r["dec"], width_arcmin=r["width_arcmin"], height_arcmin=r["height_arcmin"],
+                     scale_arcsec=r["scale_arcsec"], filters=tuple(r.get("filters") or ()) or None)
+    return _start(req, work=lambda prog: render_fits(CFG, _man(), key, prog))
 
 
 @app.get("/exports")

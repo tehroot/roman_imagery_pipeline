@@ -720,6 +720,52 @@ def render_box(cfg: Config, man: Manifest, req: BoxRequest, prog: Progress | Non
     return _render_and_store(cfg, req, plan["key"], arrays, spec_cells, extra, t0, t_sel, t_bin, prog, units)
 
 
+def render_fits(cfg: Config, man: Manifest, key: str, prog: Progress | None = None,
+                max_fetch_gb: float = MAX_FETCH_GB) -> dict:
+    """FITS of a stored render (<key>.fits next to its PNG): the same plan, cells and sky matching as
+    the render (MAST partial reads included), with the daemon's float32 science planes (MJy/sr) on
+    the render's pixel grid; no hole filling (no invented values). Refuses when the data under the
+    render changed since it was made (the plan key differs): then make a new render first."""
+    import dataclasses
+
+    from .export import write_fits
+
+    prog = prog or Progress()
+    d = cfg.products_dir / "skybox"
+    js, out = d / f"{key}.json", d / f"{key}.fits"
+    info = json.loads(js.read_text())
+    if out.exists():
+        prog.set("done", "stored FITS")
+        return {"status": "done", "key": key, "fits": out.name, "bytes": out.stat().st_size, "wcs": info.get("wcs"),
+                "cached": True}
+    names = {f.name for f in dataclasses.fields(BoxRequest)}
+    r = {k: v for k, v in (info.get("request") or {}).items() if k in names}
+    if r.get("filters"):
+        r["filters"] = tuple(r["filters"])
+    req = BoxRequest(**r)
+    plan = plan_box(cfg, man, req, prog, max_fetch_gb=max_fetch_gb)
+    if plan["empty"]:
+        raise ValueError(f"no data for this render now: {plan['empty']}")
+    if plan["key"] != key:
+        raise ValueError("the data under this render changed since it was made; make a new render, then its FITS")
+    req = plan["req"]
+    arrays, spec_cells, _extra = load_box(cfg, man, plan, prog)
+    W, H = req.size_px
+    spec = {"out": {"ra": req.ra, "dec": req.dec, "width": W, "height": H, "scale": req.scale_arcsec / 3600},
+            "filters": list(req.filters), "cells": spec_cells, "balance": req.balance,
+            "black_sigma": req.black_sigma, "q": req.q, "stretch_sigma": req.stretch_sigma, "match": req.match,
+            "profile": req.profile, "interp": req.interp, "fill_holes": False, "return_data": True}
+    prog.set("gpu", f"{len(spec_cells)} cells, science planes")
+    res, _ginfo = daemon_render(spec, arrays)
+    cube = np.stack([np.asarray(res[f"data_{f}"], dtype=np.float32) for f in req.filters])
+    prog.set("write", "FITS")
+    write_fits(cube, list(req.filters), req, out,
+               "sky-matched between skycells as the render; no hole filling; no stretch", render_key=key)
+    prog.set("done", f"{out.stat().st_size / 1e6:.1f} MB")
+    return {"status": "done", "key": key, "fits": out.name, "bytes": out.stat().st_size, "wcs": info.get("wcs"),
+            "cached": False}
+
+
 def daemon_render(spec: dict, arrays: dict, timeout: float = 900) -> tuple[np.lib.npyio.NpzFile, dict]:
     """POST one render to the GPU daemon; returns (npz result, info)."""
     buf = io.BytesIO()

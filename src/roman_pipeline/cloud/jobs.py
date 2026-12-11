@@ -217,6 +217,29 @@ def _box(spec: dict, max_side: float) -> dict:
     return {"ra": ra, "dec": dec, "width_arcmin": w, "height_arcmin": h, "scale_arcsec": s}
 
 
+def export_spec_from_render(info: dict, key: str, formats=("fits",)) -> dict:
+    """An export spec for a stored skybox render (its <key>.json): the render's snapped box, scale,
+    filters, program, telescope and fetch setting, so the export has the render's pixel grid. The
+    display profile does not matter for FITS (science values); "core" keeps the spec valid."""
+    if not KEY_RE.match(key):
+        raise JobError("render must be a render key (16 hex characters)")
+    r = info.get("request") or {}
+    try:
+        spec = {"ra": float(r["ra"]), "dec": float(r["dec"]), "w": float(r["width_arcmin"]),
+                "h": float(r["height_arcmin"]), "scale": float(r["scale_arcsec"])}
+    except (KeyError, TypeError, ValueError):
+        raise JobError("the render has no usable box") from None
+    spec.update(telescope=str(info.get("telescope") or r.get("telescope") or "roman"), profile="core",
+                formats=list(formats), render_key=key)
+    if r.get("filters"):
+        spec["filters"] = list(r["filters"])
+    if r.get("program") is not None:
+        spec["program"] = r["program"]
+    if isinstance(r.get("fetch"), bool):
+        spec["fetch"] = r["fetch"]
+    return spec
+
+
 def check_spec(kind: str, spec, limits: dict) -> dict:
     """The normalised spec of a job, or JobError. limits: a tier (MEMBER, TRUSTED) or a dict with
     max_budget_gb and optionally max_export_side."""
@@ -253,6 +276,10 @@ def check_spec(kind: str, spec, limits: dict) -> dict:
         if not fm or any(x not in EXPORT_FORMATS for x in fm):
             raise JobError(f"formats must be from {', '.join(EXPORT_FORMATS)}")
         out = {**out, **box, "formats": fm}
+        if spec.get("render_key") is not None:
+            if not KEY_RE.match(str(spec["render_key"])):
+                raise JobError("render_key must be a render key (16 hex characters)")
+            out["render_key"] = str(spec["render_key"])
         if spec.get("overlay") is not None:
             ov = spec["overlay"]
             if not isinstance(ov, dict):

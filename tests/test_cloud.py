@@ -873,3 +873,49 @@ def test_cleanup_of_local_public_renders(tmp_path):
     r = pub.cleanup_public_renders(cfg, days=30)
     assert r["public_renders_removed"] == 1 and r["public_bytes_freed"] == 30
     assert not (d / "aaaaaaaaaaaaaaaa.png").exists() and (d / "bbbbbbbbbbbbbbbb.png").exists()
+
+
+# --- FITS of a stored render -------------------------------------------------------------------------
+
+RENDER_JSON = {"key": "2716747e3c5ccceb", "telescope": "roman",
+               "request": {"ra": 69.22535535213211, "dec": -61.813155555555554, "width_arcmin": 1.173320461308668,
+                           "height_arcmin": 0.7040000000000001, "scale_arcsec": 0.055, "filters": ["F146"],
+                           "program": None, "fetch": True, "profile": {"name": "lsb", "mode": "gray"}},
+               "wcs": {"naxis": [1280, 768], "crpix": [640.5, 384.5]}}
+
+
+def test_export_spec_from_render_keeps_the_grid():
+    s = jobs.export_spec_from_render(RENDER_JSON, "2716747e3c5ccceb")
+    assert s["w"] == RENDER_JSON["request"]["width_arcmin"] and s["scale"] == 0.055 and s["filters"] == ["F146"]
+    assert s["formats"] == ["fits"] and s["render_key"] == "2716747e3c5ccceb" and s["profile"] == "core"
+    out = jobs.check_spec("export", s, jobs.MEMBER)
+    assert out["render_key"] == "2716747e3c5ccceb" and out["width_arcmin"] == RENDER_JSON["request"]["width_arcmin"]
+    with pytest.raises(jobs.JobError):
+        jobs.export_spec_from_render(RENDER_JSON, "../x")
+
+
+def test_cloud_export_of_a_render(aws):
+    aws.s3.put_object(Bucket=aws.bucket, Key="data/skybox/2716747e3c5ccceb.json", Body=json.dumps(RENDER_JSON).encode())
+    code, v = call("POST", "/api/jobs", MEMBER, {"kind": "export", "spec": {"render": "2716747e3c5ccceb"}})
+    assert code == 202 and v["spec"]["render_key"] == "2716747e3c5ccceb" and v["spec"]["formats"] == ["fits"]
+    assert v["spec"]["ra"] == RENDER_JSON["request"]["ra"] and v["spec"]["scale_arcsec"] == 0.055
+    assert call("POST", "/api/jobs", MEMBER, {"kind": "export", "spec": {"render": "0000000000000000"}})[0] == 404
+    assert call("POST", "/api/jobs", MEMBER, {"kind": "export", "spec": {"render": "../../etc"}})[0] == 400
+
+
+def test_write_fits_records_the_render(tmp_path):
+    import numpy as np
+    from astropy.io import fits
+
+    from roman_pipeline.export import write_fits
+    from roman_pipeline.skybox import BoxRequest
+
+    r = RENDER_JSON["request"]
+    req = BoxRequest(ra=r["ra"], dec=r["dec"], width_arcmin=r["width_arcmin"], height_arcmin=r["height_arcmin"],
+                     scale_arcsec=0.055, filters=("F146",)).normalised()
+    W, H = req.size_px
+    assert [W, H] == RENDER_JSON["wcs"]["naxis"]                       # the export grid is the render's
+    write_fits(np.zeros((1, H, W), np.float32), ["F146"], req, tmp_path / "x.fits", "u", render_key="2716747e3c5ccceb")
+    h = fits.getheader(tmp_path / "x.fits", 1)
+    assert h["RENDKEY"] == "2716747e3c5ccceb" and h["BUNIT"] == "MJy/sr"
+    assert [h["CRPIX1"], h["CRPIX2"]] == RENDER_JSON["wcs"]["crpix"] and h["NAXIS1"] == 1280

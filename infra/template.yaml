@@ -641,6 +641,9 @@ Resources:
           - Effect: Allow                                       # local coverage for public renders
             Action: s3:GetObject
             Resource: !Sub "${DataBucket.Arn}/data/catalog/local_cells.json"
+          - Effect: Allow                                       # FITS of a render: its box (public data)
+            Action: s3:GetObject
+            Resource: !Sub "${DataBucket.Arn}/data/skybox/*.json"
 
   ApiLogGroup:
     Type: AWS::Logs::LogGroup

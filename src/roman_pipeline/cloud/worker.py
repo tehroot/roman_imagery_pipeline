@@ -404,8 +404,23 @@ def run_export(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
     from ..export import ExportRequest
     from ..export import run_export as _run
 
+    if spec.get("render_key") and list(spec.get("formats") or []) == ["fits"]:
+        # The FITS of a stored render: the render's own plan and cells (MAST partial reads included),
+        # not a new export plan (that one reads local coadds only).
+        from ..skybox import render_fits
+
+        key = spec["render_key"]
+        w.fetch_render(key)
+        res = render_fits(w.cfg, w.man(), key, prog, max_fetch_gb=float(spec.get("budget_gb", 20)))
+        p = w.cfg.products_dir / "skybox" / res["fits"]
+        prog.set("upload", "S3")
+        s3key = f"members/exports/{jid}/{key}.fits"
+        w.upload(p, s3key)
+        return {"files": [{"name": p.name, "s3_key": s3key, "bytes": p.stat().st_size}], "render_key": key,
+                "wcs": res.get("wcs")}
+
     d = {k: spec[k] for k in ("ra", "dec", "width_arcmin", "height_arcmin", "scale_arcsec", "telescope", "filters",
-                              "profile", "fetch", "interp", "formats", "overlay", "program") if k in spec}
+                              "profile", "fetch", "interp", "formats", "overlay", "program", "render_key") if k in spec}
     for k in ("filters", "formats"):
         if d.get(k) is not None:
             d[k] = tuple(d[k])
