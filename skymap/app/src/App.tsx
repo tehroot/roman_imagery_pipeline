@@ -7,7 +7,7 @@ import * as zipdl from './zipdl'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
 import type { RenderJob } from './skybox'
-import { fmtAge, fmtDuration, fmtRaDec, fmtUtc, loadSkyData, romanHull } from './data'
+import { fmtAge, fmtDuration, fmtRaDec, fmtUtc, loadDeferred, loadSkyData, onDeferred, romanHull } from './data'
 import type { JwstVisit, Layers, OverlapGroup, RomanProduct, RomanVisit, ScheduleVisit, Selection, SkyData } from './types'
 
 const SURVEYS: [string, string][] = [
@@ -598,6 +598,14 @@ export default function App() {
 
   const setImageryEnabled = useCallback((on: boolean) => setLayers((l) => ({ ...l, imagery: on })), [])
 
+  // A file that loads at its first use is in: draw again. The data object stays the same object (the map and the
+  // loader hold it; loadDeferred fills its arrays), so a counter makes the panels that list those files update.
+  const [deferredSeq, setDeferredSeq] = useState(0)
+  useEffect(() => onDeferred(() => setDeferredSeq((n) => n + 1)), [])
+  // the Coverage tab lists the overlaps
+  useEffect(() => {
+    if (tab === 'coverage' && data) void loadDeferred(data, 'overlaps')
+  }, [tab, data])
   useEffect(() => {
     loadSkyData().then((d) => {
       const hv = hashView(d)
@@ -745,7 +753,7 @@ export default function App() {
         </div>
         <div className="tab-body" hidden={tab !== 'coverage'}>
           <Now data={data} now={now} goto={goto} select={select} />
-          <OverlapSummary data={data} goto={goto} select={select} />
+          <OverlapSummary data={data} seq={deferredSeq} goto={goto} select={select} />
         </div>
         <div className="tab-body" hidden={tab !== 'layers'}>
           <LayerControls
@@ -2473,7 +2481,7 @@ function CompareView({ pair, close }: { pair: [RenderJob, RenderJob]; close: () 
 
 // ------------------------------------------------------------------ Overlap
 
-const OverlapSummary = memo(function OverlapSummary({ data, goto, select }: { data: SkyData; goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void }) {
+const OverlapSummary = memo(function OverlapSummary({ data, seq, goto, select }: { data: SkyData; seq: number; goto: (ra: number | null, dec: number | null, f?: number) => void; select: (s: Selection) => void }) {
   const o = data.meta.overlap
   const [open, setOpen] = useState<number | null>(null)
   const byRoman = useMemo(() => {
@@ -2490,7 +2498,9 @@ const OverlapSummary = memo(function OverlapSummary({ data, goto, select }: { da
         jwstVisits: gs.reduce((n, g) => n + g.jwst_visits, 0),
       }))
       .sort((a, b) => b.jwstVisits - a.jwstVisits)
-  }, [data])
+    // seq: the overlap files came in (loadDeferred fills data.groups in place)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, seq])
   const bestRegion = (rp: number, jp: number) =>
     data.overlaps.find((r) => r.jwst_program === jp && r.roman_programs.includes(rp)) ?? null
   const fields = useMemo(() => (open == null ? [] : programFields(data, open)), [data, open])
@@ -2527,6 +2537,7 @@ const OverlapSummary = memo(function OverlapSummary({ data, goto, select }: { da
         {data.meta.roman.moc_area_deg2.toFixed(1)} deg². JWST coverage in this data set {data.meta.jwst.moc_area_deg2.toFixed(2)} deg². Areas
         come from HEALPix order {data.meta.moc_depth} maps.
       </p>
+      {!data.loaded.overlaps && <p className="fine">Loading the overlap list…</p>}
       <h3>Largest shared regions</h3>
       <ul className="list">
         {data.overlaps.slice(0, 6).map((r) => (
@@ -2740,8 +2751,12 @@ function DepthVisits({ roman, jwst, select }: { roman: RomanVisit[]; jwst: JwstV
 }
 
 /** The visits of a JWST group, newest first: a click selects one visit (its own outline and card). */
-function GroupVisits({ ids, jwst, select }: { ids: string[]; jwst: JwstVisit[]; select: (s: Selection) => void }) {
+function GroupVisits({ ids, data, select }: { ids: string[]; data: SkyData; select: (s: Selection) => void }) {
+  // the visit file loads at its first use; the app draws again when it is in
+  useEffect(() => void loadDeferred(data, 'jwst'), [data])
+  const jwst = data.jwst
   const byId = useMemo(() => new Map(jwst.map((v) => [v.id, v])), [jwst])
+  if (!data.loaded.jwst) return <p className="fine">Loading the visits…</p>
   const visits = ids.map((id) => byId.get(id)).filter((v): v is JwstVisit => !!v)
   return <DepthVisits roman={[]} jwst={visits} select={select} />
 }
@@ -2930,7 +2945,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
         ))}
       </dl>
       {sel.kind === 'depth' && <DepthVisits roman={sel.item.roman} jwst={sel.item.jwst} select={select} />}
-      {sel.kind === 'jwstGroup' && <GroupVisits ids={sel.item.visits} jwst={data.jwst} select={select} />}
+      {sel.kind === 'jwstGroup' && <GroupVisits ids={sel.item.visits} data={data} select={select} />}
       {covering.length > 0 && (
         <div className="sel-imagery">
           <span className="fine">Pipeline imagery at this position:</span>

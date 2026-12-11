@@ -40,12 +40,9 @@ let skyData: Promise<SkyData> | null = null
 export const loadSkyData = (): Promise<SkyData> => (skyData ??= fetchSkyData())
 
 async function fetchSkyData(): Promise<SkyData> {
-  const [meta, roman, jwst, overlaps, groups, schedule, rm, jm, om, cLines, cNames, imagery, depth, jwstGroups] = await Promise.all([
+  const [meta, roman, schedule, rm, jm, om, cLines, cNames, imagery, depth, jwstGroups] = await Promise.all([
     get<SkyData['meta']>('meta.json'),
     get<SkyData['roman']>('roman_visits.json'),
-    get<SkyData['jwst']>('jwst_visits.json'),
-    get<SkyData['overlaps']>('overlaps.json'),
-    get<SkyData['groups']>('overlap_groups.json'),
     get<SkyData['schedule']>('schedule.json'),
     get<object>('roman_moc.json'),
     get<object>('jwst_moc.json'),
@@ -56,7 +53,20 @@ async function fetchSkyData(): Promise<SkyData> {
     getOptional<SkyData['depth']>('depth_moc.json'),
     getOptional<SkyData['jwstGroups']>('jwst_groups.json'),
   ])
-  return { meta, roman, jwst, overlaps, groups, schedule, mocs: { roman: rm, jwst: jm, overlap: om }, depth, jwstGroups, constellations: { lines: cLines, names: cNames }, imagery }
+  return {
+    meta,
+    roman,
+    jwst: [],
+    overlaps: [],
+    groups: [],
+    loaded: { jwst: false, overlaps: false },
+    schedule,
+    mocs: { roman: rm, jwst: jm, overlap: om },
+    depth,
+    jwstGroups,
+    constellations: { lines: cLines, names: cNames },
+    imagery,
+  }
 }
 
 // ---------- formatting helpers
@@ -128,4 +138,44 @@ export function loadRomanRings(roman: RomanVisit[]): Promise<boolean> {
       return false
     })
   return romanRingsLoad
+}
+
+// ---------- files loaded at their first use
+
+/**
+ * The JWST visit file (0.63 MB gzip) and the overlap files (0.74 + 0.1 MB) are not on the start-up path: the
+ * default map draws JWST programs from jwst_groups.json and the overlap area from overlap_moc.json. Each loads
+ * once, at its first use; the arrays of `data` are filled in place (the map's start-up code holds that object),
+ * then the listeners run (the app draws again).
+ */
+export type DeferredPart = keyof SkyData['loaded']
+const deferredLoads: Partial<Record<DeferredPart, Promise<boolean>>> = {}
+const deferredListeners = new Set<(part: DeferredPart) => void>()
+export const onDeferred = (f: (part: DeferredPart) => void) => {
+  deferredListeners.add(f)
+  return () => void deferredListeners.delete(f)
+}
+export function loadDeferred(data: SkyData, part: DeferredPart): Promise<boolean> {
+  if (data.loaded[part]) return Promise.resolve(true)
+  deferredLoads[part] ??= (
+    part === 'jwst'
+      ? get<SkyData['jwst']>('jwst_visits.json').then((v) => {
+          data.jwst = v
+        })
+      : Promise.all([get<SkyData['overlaps']>('overlaps.json'), get<SkyData['groups']>('overlap_groups.json')]).then(([o, g]) => {
+          data.overlaps = o
+          data.groups = g
+        })
+  ).then(
+    () => {
+      data.loaded[part] = true
+      for (const f of deferredListeners) f(part)
+      return true
+    },
+    () => {
+      delete deferredLoads[part] // try again at the next use
+      return false
+    },
+  )
+  return deferredLoads[part]!
 }

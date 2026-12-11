@@ -222,6 +222,11 @@ export interface SkyData {
   depth: DepthData | null
   /** JWST visits grouped by program and area (jwst_groups.json); null when the file is missing. */
   jwstGroups: JwstGroupData | null
+  /**
+   * Files that load at their first use (loadDeferred in data.ts): `jwst` (jwst_visits.json) and `overlaps`
+   * (overlaps.json, overlap_groups.json). Until then their arrays are empty.
+   */
+  loaded: { jwst: boolean; overlaps: boolean }
   imagery: ProductIndex
   constellations: { lines: [number, number][][]; names: { id: string; name: string; rank: number; ra: number; dec: number }[] }
 }

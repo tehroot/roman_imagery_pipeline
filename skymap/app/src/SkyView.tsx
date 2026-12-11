@@ -1,6 +1,6 @@
 import A from 'aladin-lite'
 import { useEffect, useRef, useState, type MutableRefObject, type PointerEvent as RPointerEvent } from 'react'
-import { loadRomanRings, romanHull as romanHullRing, romanRings } from './data'
+import { loadDeferred, loadRomanRings, onDeferred, romanHull as romanHullRing, romanRings, type DeferredPart } from './data'
 import { buildOutlines, needRefresh, selectOutlines, sepDeg, type CoverState, type Outline } from './footprints'
 import { DEPTH_COLORS, groupYearColor } from './depth'
 import { packRings, ringContains } from './healpix'
@@ -408,9 +408,15 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       type O = Outline<Sel, Any>
       const buildMs: Record<string, number> = {}
       ;(window as unknown as { __skyOutlineBuildMs: unknown }).__skyOutlineBuildMs = buildMs // console: build time per outline set
-      const lazy = (f: () => O[], name: string) => {
+      // `part`: the set needs a file that loads at its first use (loadDeferred); until it is in, the set is empty
+      // (not cached), and its first call starts the load. reset() drops the cache when the file arrives.
+      const lazy = (f: () => O[], name: string, part?: DeferredPart) => {
         let v: O[] | null = null
-        return () => {
+        const get = () => {
+          if (part && !data.loaded[part]) {
+            void loadDeferred(data, part)
+            return []
+          }
           if (!v) {
             const t = performance.now()
             v = f()
@@ -418,6 +424,10 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
           }
           return v
         }
+        get.reset = () => {
+          v = null
+        }
+        return get
       }
       const romanSel = (v: (typeof data.roman)[number]): Sel => ({ kind: 'roman', item: v })
       const jwstSel = (v: (typeof data.jwst)[number]): Sel => ({ kind: 'jwst', item: v })
@@ -435,9 +445,9 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         })
         return romanHull()
       }
-      const jr = lazy(() => buildOutlines(data.jwst.filter((v) => v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_recent')
-      const ja = lazy(() => buildOutlines(data.jwst.filter((v) => !v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_all')
-      const ov = lazy(() => buildOutlines(data.overlaps, (o) => o.rings, (o): Sel => ({ kind: 'overlap', item: o }), (o) => o.jwst_t0), 'overlap')
+      const jr = lazy(() => buildOutlines(data.jwst.filter((v) => v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_recent', 'jwst')
+      const ja = lazy(() => buildOutlines(data.jwst.filter((v) => !v.recent), (v) => v.rings, jwstSel, (v) => v.t1), 'jwst_all', 'jwst')
+      const ov = lazy(() => buildOutlines(data.overlaps, (o) => o.rings, (o): Sel => ({ kind: 'overlap', item: o }), (o) => o.jwst_t0), 'overlap', 'overlaps')
       // JWST groups (program and area): the files list them oldest first, so the newest draw on top
       const groupSel = (g: NonNullable<SkyData['jwstGroups']>['all'][number]): Sel => ({ kind: 'jwstGroup', item: g })
       const jgAll = lazy(() => buildOutlines(data.jwstGroups?.all ?? [], (g) => g.rings, groupSel, (g) => g.t1), 'jwst_groups_all')
@@ -445,7 +455,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       const idle = (f: () => void) =>
         typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(f, { timeout: 4000 }) : window.setTimeout(f, 200)
       // the detector outlines are not prewarmed: they need a second file (roman_rings.json), loaded on a deep zoom
-      const prewarm = [romanHull, jr, ja, ov, ...(ringsIn ? [romanDetailBuilt] : []), ...(data.jwstGroups ? [jgAll, jgRecent] : [])]
+      // the JWST visit and overlap sets are not prewarmed either: their files load at their first use
+      const prewarm = [romanHull, ...(ringsIn ? [romanDetailBuilt] : []), ...(data.jwstGroups ? [jgAll, jgRecent] : [])]
       const next = () => {
         const f = prewarm.shift()
         if (!f) return
@@ -505,6 +516,20 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
           groups.roman.cover = null
           refreshPolys.current?.()
         }
+        // a deferred file is in: rebuild its outline sets at the next refresh
+        onDeferred((part) => {
+          if (part === 'jwst') {
+            jr.reset()
+            ja.reset()
+            groups.jwstRecent.cover = groups.jwstAll.cover = null
+          } else {
+            ov.reset()
+            groups.overlap.cover = null
+          }
+          refreshPolys.current?.()
+        })
+        // the overlap outlines show below DENSE_FOV and their areas take clicks above it: load them now
+        if (layersRef.current.overlapFoot) void loadDeferred(data, 'overlaps')
         mark('poly_prepare')
         refreshPolys.current = (force = false) => {
           const [ra, dec] = aladin.getRaDec()
@@ -586,12 +611,17 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
           }
           return null
         }
-        // the dense groups start empty above DENSE_FOV; the layer effect shows and fills them below it
-        if (aladin.getFov()[0] > DENSE_FOV)
-          for (const k of ['jwstAll', 'overlap']) {
-            groups[k].overlay.hide()
-            shown.current[k] = false
-          }
+        // The dense groups start empty above DENSE_FOV; the layer effect shows and fills them below it. The JWST
+        // overlays of the mode that is off start hidden too: the first refresh must not fill (and load) them.
+        const startGrouped = layersRef.current.jwstGroup && !!data.jwstGroups
+        const startHidden = [
+          ...(aladin.getFov()[0] > DENSE_FOV ? ['jwstAll', 'overlap'] : []),
+          ...(startGrouped ? ['jwstRecent', 'jwstAll'] : ['jwstGroupsRecent', 'jwstGroupsAll']),
+        ]
+        for (const k of new Set(startHidden)) {
+          groups[k].overlay.hide()
+          shown.current[k] = false
+        }
         refreshPolys.current(true)
         mark('poly_refresh')
       }
@@ -654,7 +684,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       // A click on a drawn outline or marker (Aladin's events above) wins over both.
       // The visits whose outlines contain (ra, dec), newest first: the click list of the revisit depth layer.
       // About 10,000 visits: a distance test, then the rings of the near ones (each visit's radius is made once).
-      let visitRadius: { roman: number[]; jwst: number[] } | null = null
+      let visitRadius: { roman: number[]; jwst: number[]; jwstOf: unknown } | null = null
       const radiusOf = (v: { ra: number; dec: number }, rings: Ring[]) => {
         let r = 0
         for (const ring of rings) for (const [a, d] of ring) r = Math.max(r, sepDeg(v.ra, v.dec, a, d))
@@ -662,9 +692,13 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       }
       const pickDepth = (ra: number, dec: number): Pick | null => {
         // the hull and the detector outlines have the same outermost corners, so one radius serves both
-        visitRadius ??= { roman: data.roman.map((v) => radiusOf(v, [romanHullRing(v)])), jwst: data.jwst.map((v) => radiusOf(v, v.rings)) }
-        // Roman: the detector outlines when loaded (the first click starts the load), else the hull
+        // (the JWST radii again when the JWST visit file has come in: the array is then another one)
+        if (!visitRadius || visitRadius.jwstOf !== data.jwst)
+          visitRadius = { roman: visitRadius?.roman ?? data.roman.map((v) => radiusOf(v, [romanHullRing(v)])), jwst: data.jwst.map((v) => radiusOf(v, v.rings)), jwstOf: data.jwst }
+        // Roman: the detector outlines when loaded (the first click starts the load), else the hull; JWST: the
+        // visit file loads at the first click (the depth layer switch also starts it)
         void loadRomanRings(data.roman)
+        void loadDeferred(data, 'jwst')
         const hits = <V extends { ra: number; dec: number; t0: string }>(vs: V[], rad: number[], ringsOf: (v: V) => Ring[]) =>
           vs
             .filter((v, i) => sepDeg(ra, dec, v.ra, v.dec) <= rad[i] && ringsOf(v).some((r) => ringContains(r, ra, dec)))
@@ -835,6 +869,11 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       }
       // revisit depth: its band maps take the place of the plain coverage fill of each telescope (made on first use)
       const depthOn = layers.depth && !!data.depth
+      // the depth list names the visits at a position: start the JWST visit and Roman detector files now
+      if (depthOn) {
+        void loadDeferred(data, 'jwst')
+        void loadRomanRings(data.roman)
+      }
       if (depthOn && !o.depthMade) {
         o.depthMade = true
         for (const tel of ['roman', 'jwst'] as const) {
@@ -894,7 +933,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     }
     applyLayers.current()
     mark('effect_layers')
-  }, [ready, layers, fov, building, imageryInView, imageryClean, dynUrl, data.depth, data.jwstGroups])
+  }, [ready, layers, fov, building, imageryInView, imageryClean, dynUrl, data])
 
   useEffect(() => {
     if (ready) checkInView.current()

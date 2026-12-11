@@ -759,6 +759,17 @@ the Roman hull build is one task of about 124 ms in the idle prewarm.
   browser no longer computes the hulls (about 124 ms at start-up). Test: the
   same 2,410 detector outlines at 1° in the LMC and the same depth list (1,437
   visits) with the split and with the older single file.
+- **JWST visits and overlaps at their first use** (2026-12-11, later).
+  `jwst_visits.json` (0.63 MB gzip) loads when the per-visit JWST outlines show
+  (grouping off), when a program card lists its visits, or when the revisit
+  depth layer is on. `overlaps.json` and `overlap_groups.json` (0.85 MB) load at
+  the first view below 25° with the overlap layer on, at an overlap click, or
+  when the Coverage tab opens. A whole-sky start loads neither. `loadDeferred`
+  in `src/data.ts` fills the arrays of the one data object (the map's start-up
+  code holds it) and the app draws again. Test: whole-sky start loads none; an
+  8° start loads only the overlap files, after the map; the program card, the
+  Coverage list, grouping off and the depth list (16 Roman and 28 JWST visits
+  in COSMOS) work.
 - **Detail survey only when visible.** Aladin loads the tiles of a layer at
   opacity 0 too, so the DSS layer is added at the first view below 40° (or with
   the blend off). At a wide start view: 22 tile requests (4.95 MB) instead of
@@ -770,8 +781,19 @@ the Roman hull build is one task of about 124 ms in the idle prewarm.
   for all rows and three filter sets.
 - **Data before code.** `main.tsx` starts the data download and then loads the
   app code (React, Aladin, the panels) as a separate chunk; the entry is 4.5 kB.
-  On a throttled test link the total time did not change (both downloads share
-  the link), so the gain is small; the live measurement decides if it stays.
+  On a throttled local test link the total time did not change (both downloads
+  share the link); it stays, because it costs nothing.
+- **Measured on the live site** (native Chrome, cache off, COSMOS at 8°), all
+  changes together (0.1.1 against `1cf0343`):
+
+  | Link | Panels and map before | After |
+  |---|---|---|
+  | 20 Mbit/s, 40 ms | 3.2 s, 3.3 s | 2.0 s, 2.1 s |
+  | 5 Mbit/s, 80 ms | 11.2 s, 11.3 s | 6.3 s, 6.4 s |
+
+  The data download starts at 0.25 s (before: 0.9 s and 3.0 s). At 5 Mbit/s the
+  last files are now `overlaps.json` (0.74 MB gzip, done at 6.0 s) and
+  `jwst_visits.json` (0.63 MB, 5.5 s).
 - **Public mode.** With no render API (`/health` answers 403 or 404 (the public site: S3 behind CloudFront answers 403), a proxy error, or a page that is not JSON,
   or does not answer), the app hides the render bar, the Renders tab and the
   render actions of the cards, and reads the published catalogue
