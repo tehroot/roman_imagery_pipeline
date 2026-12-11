@@ -209,6 +209,9 @@ Resources:
           - Id: cds
             DomainName: alasky.cds.unistra.fr
             CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
+            # Explicitly off: removing the property alone left it on (checked 2026-12-11), and a flat-rate
+            # plan below Premium refuses a distribution with Origin Shield.
+            OriginShield: {Enabled: false}
           # Cognito login domain: only the token and revoke endpoints, so the app exchanges and
           # revokes tokens on its own origin (CSP connect-src 'self'; the domain stays out of the
           # repo). The sign-in pages stay a normal navigation to the login domain.
