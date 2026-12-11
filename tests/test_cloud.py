@@ -594,3 +594,16 @@ def test_publish_uploads_only_changes(aws, monkeypatch):
     assert set(pub.publish(aws, None, force=True)["changed"]) == {"renderable.json", "datasets.json"}
     o = get("renderable.json")
     assert o.get("ContentEncoding") == "gzip" and json.loads(gz.decompress(o["Body"].read()))["skycells"] == [1, 2, 3]
+
+
+def test_me_shows_groups_tier_and_limits(aws):
+    code, v = call("GET", "/api/me", MEMBER)
+    assert code == 200 and v["sub"] == "u-1" and v["email"] == "a@example.org"
+    assert v["groups"] == ["members"] and v["member"] and v["tier"] == "member"
+    assert v["limits"]["jobs_per_day"] == api._tier({"trusted": False})["jobs_per_day"]
+    code, v = call("GET", "/api/me", TRUSTED)
+    assert v["tier"] == "trusted" and v["limits"] == api._tier({"trusted": True})
+    code, v = call("GET", "/api/me", {"sub": "u-x", "email": "x@example.org"})   # signed in, no group
+    assert code == 200 and not v["member"] and v["tier"] is None and v["limits"] is None
+    assert call("GET", "/api/me")[0] == 401
+    assert call("POST", "/api/me", MEMBER)[0] == 404

@@ -5,6 +5,7 @@ Routes (CloudFront sends /api/* here; the JWT authorizer guards all but health):
   GET  /api/jobs                  the caller's jobs (admins: ?owner=<sub>)
   GET  /api/jobs/{id}             one job (owner or admin)
   POST /api/jobs/{id}/cancel
+  GET  /api/me                    the caller: sub, email, groups, member, tier and its limits
   GET  /api/health                public: {"ok", "status": "online"|"offline"} only (own route throttle)
 """
 
@@ -87,6 +88,16 @@ def _route(event: dict) -> dict:
         now = time.time()
         online = any(now - w.get("seen", 0) < ONLINE_S for w in cloud().workers().values())
         return _resp(200, {"ok": True, "status": "online" if online else "offline"})
+    if parts == ["api", "me"] and method == "GET":
+        # The caller as the job checks see them (the app shows the groups and limits from here).
+        who = _caller(event)
+        if who is None:
+            return _resp(401, {"error": "login required"})
+        claims = event["requestContext"]["authorizer"]["jwt"]["claims"]
+        return _resp(200, {"sub": who["sub"], "email": claims.get("email"),
+                           "groups": sorted(_groups(claims)), "member": who["member"],
+                           "tier": ("trusted" if who["trusted"] else "member") if who["member"] else None,
+                           "limits": _tier(who) if who["member"] else None})
     if parts[:2] != ["api", "jobs"]:
         return _resp(404, {"error": "not found"})
     who = _caller(event)

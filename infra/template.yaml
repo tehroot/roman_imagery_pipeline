@@ -196,6 +196,15 @@ Resources:
             DomainName: alasky.cds.unistra.fr
             CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
             OriginShield: {Enabled: true, OriginShieldRegion: eu-west-3}
+          # Cognito login domain: only the token and revoke endpoints, so the app exchanges and
+          # revokes tokens on its own origin (CSP connect-src 'self'; the domain stays out of the
+          # repo). The sign-in pages stay a normal navigation to the login domain.
+          - !If
+            - HasAuthDomain
+            - Id: auth
+              DomainName: !Ref AuthDomain
+              CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
+            - !Ref AWS::NoValue
         # Everything else, the app's own ./data/*.json included, comes from the site build (site/):
         # a site deploy (s3 sync --delete into site/) can never remove worker output.
         DefaultCacheBehavior:
@@ -233,6 +242,26 @@ Resources:
             ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
             FunctionAssociations:
               - {EventType: viewer-request, FunctionARN: !GetAtt CdsPathFunction.FunctionMetadata.FunctionARN}
+          - !If
+            - HasAuthDomain
+            - PathPattern: /oauth2/token                            # token exchange and refresh (POST, form body)
+              TargetOriginId: auth
+              ViewerProtocolPolicy: https-only
+              AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # Managed-CachingDisabled
+              OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+              ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            - !Ref AWS::NoValue
+          - !If
+            - HasAuthDomain
+            - PathPattern: /oauth2/revoke                           # sign-out: revoke the refresh token
+              TargetOriginId: auth
+              ViewerProtocolPolicy: https-only
+              AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # Managed-CachingDisabled
+              OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+              ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+            - !Ref AWS::NoValue
           - PathPattern: /api/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
@@ -449,6 +478,7 @@ Resources:
         List: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /api/jobs}}
         Get: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/api/jobs/{id}"}}
         Cancel: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST, Path: "/api/jobs/{id}/cancel"}}
+        Me: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /api/me}}
         Health:
           Type: HttpApi
           Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /api/health, Auth: {Authorizer: NONE}}
