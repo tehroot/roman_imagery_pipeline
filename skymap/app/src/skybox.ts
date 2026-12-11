@@ -429,7 +429,7 @@ export function progressFraction(p: JobProgress | null | undefined): number | nu
 }
 
 /** One line for a progress: "3 of 12 coadds · 1.4 of 4.2 GB · 38 MB/s · about 1 min left". Only the known parts show. */
-const STEP_UNIT: Record<string, string> = { download: 'coadds', partial: 'skycells', bin: 'skycells', blocks: 'blocks' }
+const STEP_UNIT: Record<string, string> = { download: 'coadds', partial: 'skycells', bin: 'skycells', blocks: 'blocks', tiles: 'tiles' }
 
 export function progressText(p: JobProgress | null | undefined, unit = STEP_UNIT[p?.step ?? ''] ?? 'files'): string {
   if (!p) return ''

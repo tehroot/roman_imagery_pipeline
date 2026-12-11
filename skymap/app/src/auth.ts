@@ -204,6 +204,10 @@ export interface CloudJob {
   error?: string
   elapsed_s?: number
   cancel_requested?: boolean
+  /** Progress of the running step (same fields as the local API's; the worker writes it at most every 10 s). */
+  progress?: import('./skybox').JobProgress | null
+  /** 1 = the next job to start. */
+  queue_position?: number | null
   spec?: Record<string, unknown>
   result?: { files?: { name?: string; s3_key?: string; url?: string; bytes?: number }[] } & Record<string, unknown>
 }

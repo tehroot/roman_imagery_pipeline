@@ -342,7 +342,7 @@ export default function App() {
           await new Promise((ok) => setTimeout(ok, j.status === 'queued' ? 5000 : 2500))
           j = await auth.getCloudJob(j.id)
           const v = j
-          patchRender(id, (r) => ({ ...r, status: v.status, stage: (v.stage as skybox.JobStage) ?? (v.status as skybox.JobStage), detail: v.detail, elapsedS: v.elapsed_s }))
+          patchRender(id, (r) => ({ ...r, status: v.status, stage: (v.stage as skybox.JobStage) ?? (v.status as skybox.JobStage), detail: v.detail, progress: v.progress ?? null, queuePosition: v.queue_position ?? null, elapsedS: v.elapsed_s }))
         }
         const res = (j.result ?? {}) as { status?: string; reason?: string; key?: string; wcs?: skybox.SkyboxWcs; cached?: boolean; files?: { name?: string; s3_key?: string }[] }
         const png = res.files?.find((f) => f.s3_key?.endsWith('.png'))
@@ -352,6 +352,8 @@ export default function App() {
           status: empty ? 'empty' : j.status,
           stage: (empty ? 'empty' : j.status) as skybox.JobStage,
           detail: undefined,
+          progress: null,
+          queuePosition: null,
           elapsedS: j.elapsed_s,
           key: res.key,
           pngUrl: !empty && png?.s3_key ? auth.cloudFileUrl(png.s3_key) : undefined,
@@ -1063,7 +1065,12 @@ function CloudJobs({ member, show, submitted }: { member: auth.Member; show: (j:
                   {j.result?.files?.length ? ` · ${j.result.files.length} files` : ''}
                   {j.cancel_requested ? ' · cancel requested' : ''}
                 </span>
-                {j.status === 'running' && (j.stage || j.detail) && <span className="row-meta">{[j.stage, j.detail].filter(Boolean).join(': ')}</span>}
+                {j.status === 'running' && j.progress && (j.progress.files_total || j.progress.bytes_total) ? (
+                  <ProgressLine p={j.progress} />
+                ) : (
+                  j.status === 'running' && (j.stage || j.detail) && <span className="row-meta">{[j.stage, j.detail].filter(Boolean).join(': ')}</span>
+                )}
+                {j.status === 'queued' && j.queue_position ? <span className="row-meta">Number {j.queue_position} in the queue</span> : null}
                 {j.error && <span className="row-meta warn">{j.error}</span>}
                 <span className="render-actions">
                   {j.kind === 'skybox' && j.status === 'done' && (j.result as { wcs?: unknown } | undefined)?.wcs != null && (

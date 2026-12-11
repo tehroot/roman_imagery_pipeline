@@ -559,6 +559,10 @@ Cloud mode: no local render API (public mode) and a signed-in member.
   show in cloud mode; region batches in the cloud are a later step.
 - The bar warns when the home worker is offline (`GET /api/health`, public,
   every 60 s): jobs then wait in the queue.
+- Progress (since the API's fb4ebd0): a running cloud job has `progress` (the
+  local fields; the worker writes it at most every 10 s), and a waiting job its
+  estimated `queue_position`. The rows and the "Cloud jobs" list show the same
+  bar and text as the local rows; batch jobs count "tiles".
 - "Cloud jobs" in the Renders tab refreshes every 10 s while a job waits or
   runs, and after each new job. "Show on map" puts a finished render of an
   earlier visit on the map; "Cancel" stops a waiting or running job.
