@@ -5,6 +5,7 @@ import * as skybox from './skybox'
 import * as batchLib from './batch'
 import * as zipdl from './zipdl'
 import * as auth from './auth'
+import { Tour, type TourStep } from './Tour'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
 import type { RenderJob } from './skybox'
@@ -150,14 +151,17 @@ function productContains(p: RomanProduct, ra: number, dec: number): boolean {
 }
 
 /** Sidebar tabs. Each panel stays mounted when hidden, so its data and its scroll position stay. */
-type Tab = 'find' | 'imagery' | 'renders' | 'coverage' | 'layers'
+type Tab = 'find' | 'imagery' | 'renders' | 'coverage' | 'layers' | 'help'
 const TABS: [Tab, string][] = [
   ['find', 'Find'],
   ['imagery', 'Imagery'],
   ['renders', 'Renders'],
   ['coverage', 'Coverage'],
   ['layers', 'Layers'],
+  ['help', 'Help'],
 ]
+/** localStorage: the first-visit tour offer was answered (taken or declined). */
+const TOUR_KEY = 'skymap.tour.offered'
 const TAB_KEY = 'skymap.tab'
 
 /** JWST opacity over Roman in a Roman + JWST export. */
@@ -753,6 +757,59 @@ export default function App() {
     setTarget({ ra, dec, fov: f, seq: ++gotoSeq, frame: 'ICRS' })
   }, [])
 
+  // ---- guided tour: offered once at the first visit (remembered in this browser), then "Tour" under the title
+  const [touring, setTouring] = useState(false)
+  const [tourOffered, setTourOffered] = useState(() => localStorage.getItem(TOUR_KEY) != null)
+  const answerTour = useCallback((take: boolean) => {
+    localStorage.setItem(TOUR_KEY, take ? 'taken' : 'declined')
+    setTourOffered(true)
+    if (take) setTouring(true)
+  }, [])
+  const tourTab = useCallback((t: string) => setTab(t as Tab), [setTab])
+  const tourGoto = useCallback((ra: number, dec: number, fov: number) => goto(ra, dec, fov), [goto])
+  const tourSteps = useMemo((): TourStep[] => {
+    const publicRender = renderMode === 'public'
+    return [
+      {
+        target: '.sky',
+        view: { ra: 80.9, dec: -69.7, fov: 12 },
+        title: 'The sky map',
+        text: 'Orange: where Roman has looked. Blue: JWST. Pink: where both have looked (here the Large Magellanic Cloud). Drag to move the sky; scroll or pinch to zoom.',
+      },
+      { target: '.legend', title: 'Colours', text: 'The legend names each colour. JWST programs have the colour of the year of their newest visit.' },
+      {
+        target: 'form.search',
+        tab: 'find',
+        title: 'Find an object',
+        text: 'Type a name, for example NGC 1316, M 31 or 47 Tuc. The map goes there, and the card lists the Roman skycells that cover the object.',
+      },
+      {
+        target: '.sky',
+        view: { ra: 50.67, dec: -37.21, fov: 0.6 },
+        title: 'Click for details',
+        text: 'Click an outline or a coloured area to see its visit, program or skycell. Here: Fornax A in Roman data. Below 15°, green squares are Roman skycells with data.',
+      },
+      { target: '.sky-nav', title: 'Jump to', text: "These buttons go to JWST's pointing now, Roman's latest visit, the Roman imagery of the pipeline, or the whole sky." },
+      { target: '.tab-body:not([hidden]) .toggles', tab: 'layers', title: 'Layers', text: 'Turn outlines and coverage maps on or off. Revisit depth shows how often each place was observed.' },
+      { target: '.tab-body:not([hidden]) .block', tab: 'coverage', title: 'Coverage', text: 'Where Roman and JWST have both looked, and what JWST observes this week.' },
+      {
+        target: '.render-bar',
+        when: renderMode != null,
+        title: 'Render a view',
+        text: publicRender
+          ? 'Zoom in to a field with Roman data and click Render view. The pipeline server makes a colour image of the view; it shows on the map and in the Renders tab. Public renders wait for free time on the server.'
+          : 'Zoom in and click Render view: the pipeline makes a colour image of the view from Roman data. It shows on the map and in the Renders tab.',
+      },
+      {
+        target: '.account',
+        when: auth.authConfigured,
+        title: 'Members',
+        text: 'Members sign in for priority on the render server, downloads of missing data from MAST, and a list of their cloud jobs.',
+      },
+      { target: '.tabs [data-tab="help"]', title: 'Help', text: 'The Help tab explains each part again. "Tour" under the title starts this tour again.' },
+    ]
+  }, [renderMode])
+
   const active = useMemo(() => {
     let running = 0
     let waiting = 0
@@ -825,10 +882,28 @@ export default function App() {
             Data built {fmtUtc(data.meta.generated)} ({fmtAge(data.meta.generated, now)})
           </p>
           <AccountLine member={member} error={signInError} />
+          <p className="sub tour-line">
+            {!tourOffered ? (
+              <>
+                New here?{' '}
+                <button className="link-btn" onClick={() => answerTour(true)}>
+                  Take the tour
+                </button>
+                {' · '}
+                <button className="link-btn" onClick={() => answerTour(false)}>
+                  Not now
+                </button>
+              </>
+            ) : (
+              <button className="link-btn" onClick={() => setTouring(true)}>
+                Tour
+              </button>
+            )}
+          </p>
         </header>
         <nav className="tabs" role="tablist" aria-label="Panel sections">
           {TABS.filter(([k]) => !(renderMode == null && !member && k === 'renders')).map(([k, label]) => (
-            <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
+            <button key={k} role="tab" data-tab={k} aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
               {label}
               {k === 'renders' && busy > 0 && <span className="tab-count">{busy}</span>}
             </button>
@@ -902,6 +977,9 @@ export default function App() {
             groupsAvailable={!!data.jwstGroups}
           />
           <Sources data={data} />
+        </div>
+        <div className="tab-body" hidden={tab !== 'help'}>
+          <Help startTour={() => setTouring(true)} renderMode={renderMode} />
         </div>
       </aside>
       <main className="main">
@@ -1004,6 +1082,7 @@ export default function App() {
           />
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
+        {touring && <Tour steps={tourSteps} onClose={() => setTouring(false)} openTab={tourTab} goto={tourGoto} />}
         {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} />}
       </main>
     </div>
@@ -3413,6 +3492,74 @@ const SURVEY_CREDITS: { name: string; copyright: string; terms: string; ref: str
       'This Progressive Survey distribution makes use of data products from the Wide-field Infrared Survey Explorer, which is a joint project of the University of California, Los Angeles, and the Jet Propulsion Laboratory/California Institute of Technology, and NEOWISE, which is a project of the Jet Propulsion Laboratory/California Institute of Technology. WISE and NEOWISE are funded by the National Aeronautics and Space Administration.',
   },
 ]
+
+/** The Help tab: short topics, open one at a time; the tour starts here too. */
+const Help = memo(function Help({ startTour, renderMode }: { startTour: () => void; renderMode: 'local' | 'member' | 'public' | null }) {
+  return (
+    <section className="block help">
+      <h2>Help</h2>
+      <button className="action" onClick={startTour}>
+        Start the tour
+      </button>
+      <details>
+        <summary>What the map shows</summary>
+        <p>
+          Where the Roman Space Telescope and the James Webb Space Telescope have observed. Orange is Roman, blue is JWST, and pink is sky that both
+          have observed. At wide views the colours are coverage maps; zoomed in, each visit or program has its own outline.
+        </p>
+      </details>
+      <details>
+        <summary>Move and zoom</summary>
+        <p>
+          Drag to move the sky; scroll or pinch to zoom. The buttons at the top right go to JWST&apos;s pointing now, Roman&apos;s latest visit, the
+          Roman imagery of the pipeline, or the whole sky. The address bar keeps the view, so a copied link opens the same place.
+        </p>
+      </details>
+      <details>
+        <summary>Find an object</summary>
+        <p>
+          Type a name in Find: NGC and IC numbers, Messier numbers, common names (Fornax A), globular clusters (47 Tuc) and bright stars (HR 1713). The
+          card gives the type, the size, and the Roman skycells that cover the object.
+        </p>
+      </details>
+      <details>
+        <summary>Click for details</summary>
+        <p>
+          Click an outline or a coloured area: the card shows the Roman visit, the JWST program and its visits, the shared region, or the Roman skycell
+          (green squares below 15°: skycells with data). With revisit depth on, a click lists all visits at that place.
+        </p>
+      </details>
+      <details>
+        <summary>Layers and colours</summary>
+        <p>
+          The Layers tab turns outlines, coverage maps, the JWST schedule, constellations and catalogued objects on or off. Revisit depth colours each
+          place by its number of visits. JWST programs have the colour of the year of their newest visit (dim: older, bright: newer).
+        </p>
+      </details>
+      <details>
+        <summary>Render a view</summary>
+        <p>
+          {renderMode === 'public'
+            ? 'Zoom in to a field with Roman data and click Render view. The pipeline server makes a colour image of the view from the Roman data that it has; the image shows on the map and in the Renders tab, and its PNG and JSON (with the sky position) can be downloaded. Public renders wait for free time on the server; there is a limit per hour, and images stay for 30 days.'
+            : renderMode == null
+              ? 'Rendering is not open now. Members can sign in to render views.'
+              : 'Zoom in and click Render view: the pipeline makes a colour image of the view from Roman data. It shows on the map and in the Renders tab, with its PNG and JSON (the sky position) to download. Choose the filters and the profile in the bar.'}
+        </p>
+      </details>
+      <details>
+        <summary>Members</summary>
+        <p>
+          Members sign in (password and an authenticator app). They get priority on the render server, downloads of data that are only in MAST, and a
+          list of their cloud jobs in the Renders tab. Membership is by invitation.
+        </p>
+      </details>
+      <details>
+        <summary>Data and credits</summary>
+        <p>The Layers tab lists the data sources, their limits and the credits of the sky surveys.</p>
+      </details>
+    </section>
+  )
+})
 
 const Sources = memo(function Sources({ data }: { data: SkyData }) {
   return (

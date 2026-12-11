@@ -503,6 +503,27 @@ off (`log: false`: it sends the page URL and the referrer). The fonts (Inter, Sp
 JetBrains Mono; SIL Open Font License, `@fontsource`) are in the build, so the
 app calls no font service.
 
+### Tour and Help (2026-12-11)
+
+- At the first visit, a line under the title offers "Take the tour" or "Not now"
+  (it does not start by itself); the answer is kept in this browser
+  (`localStorage` `skymap.tour.offered`), then "Tour" stays under the title.
+- The tour (`src/Tour.tsx`, no library) has up to 10 steps: the map, the
+  colours, Find, a click for details (at Fornax A), the jump buttons, Layers,
+  Coverage, the render bar, member sign-in and Help. Each step draws a ring
+  around its part of the app and a card beside it (Back, Next, Close; the arrow
+  keys and Esc work); some steps open a tab or move the map. A part that is not
+  on the page (the render bar while rendering is closed, the sign-in in a build
+  without login) is left out.
+- The Help tab has short topics that open one at a time (what the map shows,
+  move and zoom, find, click for details, layers and colours, render a view,
+  members, data and credits) and a button that starts the tour. The render
+  topic follows the mode (public, member or local, or closed).
+- Six tabs fit a 400 px panel; on a narrower panel the tab row scrolls
+  sideways (`flex-shrink: 0` keeps its height in the panel column).
+- Test (2026-12-11): all 10 steps with the card inside the window and the
+  ring on its part; Esc closes; the offer becomes "Tour"; no page errors.
+
 ### Member login (Phase 1c, first step: 2026-12-11)
 
 Members sign in with Cognito's hosted pages (password and TOTP; `docs/login-and-mfa.md`).
