@@ -497,7 +497,7 @@ export default function App() {
       const sp = (j.spec ?? {}) as { ra?: number; dec?: number; width_arcmin?: number; height_arcmin?: number; scale_arcsec?: number; telescope?: skybox.Telescope; filters?: string[]; profile?: string; fetch?: boolean }
       const res = (j.result ?? {}) as { key?: string; wcs?: skybox.SkyboxWcs; files?: { name?: string; s3_key?: string }[] }
       const png = res.files?.find((f) => f.s3_key?.endsWith('.png'))
-      if (!res.key || !res.wcs || !png?.s3_key || sp.ra == null || sp.dec == null) return
+      if (!res.key || !res.wcs || !png?.s3_key || !auth.isSiteFile(png.s3_key) || sp.ra == null || sp.dec == null) return
       const id = `cloud-${j.id}`
       const row: RenderJob = {
         id,

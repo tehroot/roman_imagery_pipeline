@@ -52,6 +52,8 @@ function getManager(): Promise<UserManager> {
         response_type: 'code',
         scope: 'openid email',
         userStore: new WebStorageStateStore({ store: window.sessionStorage }),
+        // the PKCE verifier and the state of a sign-in in progress: this tab only (the library default is localStorage)
+        stateStore: new WebStorageStateStore({ store: window.sessionStorage }),
         // renew with the refresh token shortly before the access token expires (no hidden iframe)
         automaticSilentRenew: true,
         loadUserInfo: false,
@@ -81,6 +83,16 @@ export const isCallback = () => {
 }
 
 const ERROR_KEY = 'skymap.auth.error'
+/** OAuth 2.0 error codes (RFC 6749 4.1.2.1) that the sign-in can return, as fixed texts. */
+const SIGNIN_ERRORS: Record<string, string> = {
+  access_denied: 'the sign-in was cancelled or refused',
+  invalid_request: 'the login service refused the request',
+  unauthorized_client: 'the login service refused this app',
+  unsupported_response_type: 'the login service refused the request',
+  invalid_scope: 'the login service refused the request',
+  server_error: 'the login service had an error; try again',
+  temporarily_unavailable: 'the login service is not available now; try again later',
+}
 
 /**
  * Finish a return from the login pages: exchange the code (with the PKCE verifier), then remove ?code and ?state
@@ -91,7 +103,8 @@ export async function completeCallback(): Promise<void> {
   const q = new URLSearchParams(window.location.search)
   let hash = ''
   try {
-    if (q.has('error')) throw new Error(q.get('error_description') || q.get('error') || 'sign-in failed')
+    // the page shows a fixed text for a known error code, never the URL's own text (a crafted link could set it)
+    if (q.has('error')) throw new Error(SIGNIN_ERRORS[q.get('error') ?? ''] ?? 'the login service returned an error')
     const u = await (await getManager()).signinRedirectCallback()
     hash = (u.state as { hash?: string } | undefined)?.hash ?? ''
   } catch (e) {
@@ -186,6 +199,23 @@ async function readAnswer<T>(r: Response, what: string): Promise<{ body: T & { e
 }
 
 /**
+ * One token renewal at a time for the calls of this tab: several job rows poll at once, and with refresh token
+ * rotation each refresh token works once, so parallel renewals with the same token would fail. The library's own
+ * renewal (automaticSilentRenew, shortly before expiry) is separate; the user pool's rotation grace period covers
+ * an overlap with it.
+ */
+let renewing: Promise<User | null> | null = null
+function renewOnce(mgr: UserManager): Promise<User | null> {
+  renewing ??= mgr
+    .signinSilent()
+    .catch(() => null)
+    .finally(() => {
+      renewing = null
+    })
+  return renewing
+}
+
+/**
  * A cloud API call with the member's access token (never the ID token). On HTTP 401 it renews the tokens once and
  * repeats the call once; a second 401 means the member must sign in again (AuthError 401).
  */
@@ -198,10 +228,12 @@ export async function cloudFetch(path: string, init: RequestInit = {}, signal?: 
     return fetch(new URL(path.replace(/^\//, ''), CLOUD_API).toString(), { ...init, headers, signal })
   }
   let user = await mgr.getUser()
-  if (user?.expired && user.refresh_token) user = await mgr.signinSilent().catch(() => null)
+  if (user?.expired && user.refresh_token) user = await renewOnce(mgr)
   let r = await call(user)
   if (r.status === 401 && user?.refresh_token) {
-    user = await mgr.signinSilent().catch(() => null)
+    // a renewal that another call finished meanwhile is used as it is
+    const now = await mgr.getUser()
+    user = now && !now.expired && now.access_token !== user.access_token ? now : await renewOnce(mgr)
     r = await call(user)
   }
   if (r.status === 401) throw new AuthError('the sign-in has expired: sign in again', 401)
@@ -352,8 +384,13 @@ export const submitPublicJob = (spec: Record<string, unknown>, label: string) =>
 export const getPublicJob = (id: string, token: string, signal?: AbortSignal) => publicCall(`jobs/${encodeURIComponent(id)}`, {}, token, signal)
 export const cancelPublicJob = (id: string, token: string) => publicCall(`jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }, token)
 
+/** A key of a site file: under data/, plain path parts only (no "..", no scheme, no host). */
+export const isSiteFile = (s3Key: string) => /^\/?data(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$/.test(s3Key) && !s3Key.split('/').includes('..')
 /** A file of a finished cloud render (result.files[].s3_key under data/): CloudFront serves data/skybox/ on the site. */
-export const cloudFileUrl = (s3Key: string) => new URL(s3Key.replace(/^\//, ''), APP_URL).toString()
+export function cloudFileUrl(s3Key: string): string {
+  if (!isSiteFile(s3Key)) throw new Error('the job result has a file outside the site data')
+  return new URL(s3Key.replace(/^\//, ''), APP_URL).toString()
+}
 
 // ---- local coverage for public renders (data/catalog/local_cells.json, published by the C240): the same rule as
 // the API's check (cloud/api.py _covered), so the app can disable "Render view" where a public render would fail.

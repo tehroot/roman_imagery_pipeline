@@ -32,8 +32,10 @@ const SITE = new URL(import.meta.env.BASE_URL, window.location.href)
 export const sharedUrl = (p: string) => new URL(p.replace(/^\.?\/+/, ''), SITE).toString()
 
 const isNum = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x)
+/** The render files are site files under data/skybox/ only: no other path, host or scheme. */
+const filePath = (p: unknown, ext: 'png' | 'json') => typeof p === 'string' && new RegExp(`^(\\./)?data/skybox/[0-9a-f]{16}\\.${ext}$`).test(p)
 const valid = (s: SharedRender) =>
-  typeof s?.key === 'string' && /^[0-9a-f]{16}$/.test(s.key) && typeof s.png === 'string' && typeof s.json === 'string' && [s.ra, s.dec, s.w, s.h, s.created].every(isNum)
+  typeof s?.key === 'string' && /^[0-9a-f]{16}$/.test(s.key) && filePath(s.png, 'png') && filePath(s.json, 'json') && [s.ra, s.dec, s.w, s.h, s.scale, s.created].every(isNum)
 
 /** The catalogue (an empty list when the site has none, for example the dev server without the site proxy). */
 export async function loadShared(signal?: AbortSignal): Promise<SharedRender[]> {

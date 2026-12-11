@@ -587,6 +587,36 @@ seconds; the files go after 30 days). It has no owner or worker data.
 - Test (dev server, live catalogue of 25): 25 outlines; 20 rows and "Show more
   (5)"; the card from a row; Show image loaded the PNG as one image layer,
   Hide image removed it; the layer switch hid the outlines; no page errors.
+
+### Security review fixes (2026-12-11)
+
+From the post-deploy security review (no Critical or High in the app):
+
+- B1: the sign-in state and the PKCE verifier are in `sessionStorage`
+  (`stateStore` in `src/auth.ts`); the library default was `localStorage`.
+- B2: a shared render is kept only when `png` and `json` are
+  `data/skybox/<16 hex>.png|json` (`src/gallery.ts`), so the catalogue cannot
+  give a link to another host or scheme. A cloud job file must be a plain path
+  under `data/` (`auth.isSiteFile`); otherwise the row shows an error.
+- B3: a sign-in error shows a fixed text for each OAuth error code
+  (`SIGNIN_ERRORS`), never the `error_description` of the URL.
+- For refresh token rotation (A10, API session): `cloudFetch` renews the
+  tokens once at a time per tab (`renewOnce`): parallel job polls share one
+  renewal, and a call that gets a 401 after another call has renewed uses the
+  new token. The library's own renewal before expiry is separate; the pool's
+  rotation grace period must cover an overlap with it. oidc-client-ts keeps
+  a new refresh token from the refresh answer (`_useRefreshToken`).
+- Not changed (Info): the console globals (`window.aladin`, `__skyPerf`,
+  `__skyPick`, `__zipPartBytes`), `?outlines=all`, the Aladin context menu, no
+  nonce (PKCE and state protect the code flow).
+- The proposed CDS path filter on `/hips-cds/*` (API session, CloudFront; not
+  live on 2026-12-11) must permit the five survey bases in `SURVEY_HIPS` (`src/SkyView.tsx`) and their
+  `properties`, `Moc.fits`, `Norder*/Allsky.*` and `Norder*/Dir*/Npix*.*`.
+  A change of the survey list needs the filter change in the same release.
+- Test: path rules on good and bad values (other host, `//`, `javascript:`,
+  `..`, query); 25 of 25 live entries pass; a crafted `?error_description`
+  did not show; the sign-in request has an S256 challenge and a state, and
+  the state is in `sessionStorage` only.
 - Test (2026-12-11): all 10 steps with the card inside the window and the
   ring on its part; Esc closes; the offer becomes "Tour"; no page errors.
 
