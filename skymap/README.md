@@ -616,6 +616,17 @@ content for AI training (user decision, 2026-12-10). Three layers:
 
 robots.txt has no domain name: the repo is public.
 
+Link previews (user decision, 2026-12-11): a group in robots.txt lets the named
+link-preview bots (X/Twitter, Facebook, LinkedIn, Slack, Discord, WhatsApp,
+Telegram) read the start page (`/`) and `/og-image.jpg` only; everything else
+stays disallowed for them, and all other bots stay blocked. `index.html` has the
+Open Graph and X tags; `og:image` must be an absolute URL, so the build writes
+the site address from `SITE_URL` (a GitHub repository variable, read by
+`linkPreview` in `vite.config.ts`; without it the URL is relative and there is
+no `og:url`). The image (1200 × 630, 95 kB) is our own Roman WFI render of
+Fornax A (NGC 1316) with JWST program outlines, the background survey off, so it
+holds no third-party image rights.
+
 ### Content-Security-Policy
 
 `skymap/app/csp.txt` holds the policy of the public site, on one line. The

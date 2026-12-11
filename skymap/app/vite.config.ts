@@ -63,6 +63,22 @@ function previewCsp(): string {
   return csp.replace(/(^|; )(img-src|connect-src) ([^;]*)/g, (_, sep, d, v) => `${sep}${d} ${v} ${tiles}`)
 }
 
+/**
+ * Link preview tags: og:image must be an absolute URL, so the build takes the site address from SITE_URL (a GitHub
+ * repository variable; the site domain stays out of git). Without it the image URL is relative (some apps resolve
+ * that) and there is no og:url.
+ */
+function linkPreview(siteUrl: string | undefined): Plugin {
+  const base = siteUrl ? siteUrl.replace(/\/?$/, '/') : ''
+  return {
+    name: 'link-preview',
+    transformIndexHtml(html) {
+      const out = html.replace('%OG_IMAGE%', `${base || './'}og-image.jpg`)
+      return base ? out.replace('<meta property="og:type"', `<meta property="og:url" content="${base}" />\n    <meta property="og:type"`) : out
+    },
+  }
+}
+
 // Proxy targets and the API token come from the environment or from the git-ignored file .env.local in this
 // directory (see skymap/README.md). The defaults are local ports: an ssh tunnel or a local server.
 export default defineConfig(({ mode }) => {
@@ -106,7 +122,7 @@ export default defineConfig(({ mode }) => {
   return {
     // base './' so the built app works from any path (local server, C240, file share)
     base: './',
-    plugins: [react(), proxyGuard, noTokenInBuild(token)],
+    plugins: [react(), proxyGuard, noTokenInBuild(token), linkPreview(env.SITE_URL)],
     // loopback only: on another address, each device on that network could use the token through the proxy
     server: { host: '127.0.0.1', port: DEV_PORT, strictPort: true, proxy },
     preview: { host: '127.0.0.1', port: PREVIEW_PORT, strictPort: true, proxy, headers: { 'Content-Security-Policy': previewCsp() } },

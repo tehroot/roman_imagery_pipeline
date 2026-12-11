@@ -45,6 +45,8 @@ jobs:
           VITE_AUTH_CLIENT_ID: ${{ vars.VITE_AUTH_CLIENT_ID }}
           VITE_AUTH_ISSUER: ${{ vars.VITE_AUTH_ISSUER }}
           VITE_AUTH_LOGIN_URL: ${{ vars.VITE_AUTH_LOGIN_URL }}
+          # the site address for the link-preview tags (og:image must be absolute); empty: a relative URL
+          SITE_URL: ${{ vars.SITE_URL }}
         run: npm run build
       - name: No private network addresses in the build
         run: ../../.github/scripts/skymap-scan-dist.sh dist

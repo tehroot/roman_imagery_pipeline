@@ -2,6 +2,20 @@
 User-agent: *
 Disallow: /
 
+# Link previews (user decision 2026-12-11): these bots may read the start page and the preview image only, so a
+# shared link shows a card. They do not index; the page also says noindex.
+User-agent: Twitterbot
+User-agent: facebookexternalhit
+User-agent: LinkedInBot
+User-agent: Slackbot
+User-agent: Slackbot-LinkExpanding
+User-agent: Discordbot
+User-agent: WhatsApp
+User-agent: TelegramBot
+Allow: /$
+Allow: /og-image.jpg
+Disallow: /
+
 # AI and data-collection crawlers, named explicitly (all are also covered by "*" above).
 User-agent: GPTBot
 User-agent: ChatGPT-User
