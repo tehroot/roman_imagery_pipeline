@@ -170,7 +170,7 @@ operator must first switch it off. This protects all member accounts from a stac
    to the hosted pages is a navigation; `connect-src` does not apply to it.
 5. API calls from the dev server: the HTTP API has no CORS setting, and the public site calls
    `/api/*` on its own origin through CloudFront (no CORS needed). For dev and preview, the plan
-   of the sky-map session is a Vite proxy route `/api` → the stack's `ApiUrl`, so the app always
+   of the sky-map session is a Vite proxy route `/api` → the site address (`ApiUrl`; execute-api is off since 2026-12-11), so the app always
    calls same-origin `/api` and the stack needs no dev CORS origins.
 
 ## 9. Two different tokens: do not mix them

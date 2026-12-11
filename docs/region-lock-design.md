@@ -1,6 +1,12 @@
 # Region lock for public compute and downloads (design, not built)
 
-Status: design for review, 2026-12-11. The owner plans public access to compute (cloud jobs)
+Status, 2026-12-11 (evening): partly built. The distribution is on the CloudFront flat-rate Pro plan (the plan
+attached its own web ACL). Built: the CloudFront rules by `infra/waf_rules.py` (in Count mode first), the
+Cognito web ACL (stack parameter RegionLockMode), the circuit breaker level 1 (requests alarm and budget at
+80 USD), and the default execute-api address switched off (instead of the secret header of 3.3). Open:
+Block mode after one day of Count, downloads through CloudFront (3.4).
+
+Original status: design for review, 2026-12-11. The owner plans public access to compute (cloud jobs)
 and downloads, and wants every place on the list below blocked as far as network controls
 allow. Nothing here is built yet. Not legal advice.
 

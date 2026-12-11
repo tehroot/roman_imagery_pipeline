@@ -60,6 +60,13 @@ Parameters:
     Description: >
       The WAF web ACL that the CloudFront flat-rate plan attached (CreatedByCloudFront-...). Keep it
       here: without it a stack update would detach the plan's web ACL. Empty: no web ACL.
+  RegionLockMode:
+    Type: String
+    Default: count
+    AllowedValues: [count, block]
+    Description: >
+      The Cognito web ACL's region rules (sign-in and sign-up pages). count: match and log only (the
+      first day); block: refuse. The CloudFront rules have their own switch (infra/waf_rules.py --mode).
   PublicRendering:
     Type: String
     Default: closed
@@ -83,6 +90,8 @@ Conditions:
                        !Not [!Equals [!Ref CertificateArn, ""]]]
   CloudFrontNoDomain: !And [!Condition UseCloudFront, !Not [!Condition HasSiteDomain]]
   HasWebAcl: !And [!Condition UseCloudFront, !Not [!Equals [!Ref CloudFrontWebAclArn, ""]]]
+  RegionLockBlock: !Equals [!Ref RegionLockMode, block]
+  HasBreaker: !And [!Condition HasWebAcl, !Condition HasBudgetEmail]
   HasAuthDomain: !And [!Not [!Equals [!Ref AuthDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
 
 Globals:
@@ -453,6 +462,9 @@ Resources:
   HttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
+      # Owner decision 2026-12-11 (region lock): no path around CloudFront and WAF. With a site domain,
+      # CloudFront reaches the API through ApiDomain; the default execute-api address is off.
+      DisableExecuteApiEndpoint: !If [HasSiteDomain, true, false]
       DefaultRouteSettings: {ThrottlingBurstLimit: 20, ThrottlingRateLimit: 10}
       # The public health route has its own, lower limit (all callers together; per caller needs WAF),
       # so a flood of it cannot use up the stage limit that member requests share.
@@ -683,6 +695,133 @@ Resources:
           Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
         - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100}
           Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        # Circuit breaker (owner, 2026-12-11): at 80 USD actual (billing data lags, so before 100) the
+        # breaker blocks /api/*; e-mail too.
+        - !If
+          - HasBreaker
+          - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80,
+                           ThresholdType: ABSOLUTE_VALUE}
+            Subscribers: [{SubscriptionType: SNS, Address: !Ref BreakerTopic},
+                          {SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+          - !Ref AWS::NoValue
+
+  # --- region lock: Cognito sign-in and sign-up pages (docs/region-lock-design.md 3.2) ----------
+  # The block list is the same as in infra/waf_rules.py (tests/test_region_lock.py).
+  CognitoWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub "${AWS::StackName}-cognito"
+      Scope: REGIONAL
+      DefaultAction: {Allow: {}}
+      VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rp-cognito}
+      CustomResponseBodies:
+        rp-region: {ContentType: TEXT_PLAIN, Content: This service is not available in your region.}
+      Rules:
+        - Name: rp-block-countries
+          Priority: 0
+          Statement:
+            GeoMatchStatement: {CountryCodes: ["CN", "HK", "MO", "CU", "IR", "KP", "RU", "VE", "BY"]}
+          Action: !If [RegionLockBlock, {Block: {CustomResponse: {ResponseCode: 403, CustomResponseBodyKey: rp-region}}},
+                       {Count: {}}]
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rp-cognito-countries}
+        - Name: rp-label-ukraine
+          Priority: 1
+          Statement: {GeoMatchStatement: {CountryCodes: [UA]}}
+          Action: {Count: {}}
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rp-cognito-ua}
+        - Name: rp-block-regions
+          Priority: 2
+          Statement:
+            OrStatement:
+              Statements:
+                - {LabelMatchStatement: {Scope: LABEL, Key: "awswaf:clientip:geo:region:UA-43"}}
+                - {LabelMatchStatement: {Scope: LABEL, Key: "awswaf:clientip:geo:region:UA-40"}}
+                - {LabelMatchStatement: {Scope: LABEL, Key: "awswaf:clientip:geo:region:UA-14"}}
+                - {LabelMatchStatement: {Scope: LABEL, Key: "awswaf:clientip:geo:region:UA-09"}}
+                - {LabelMatchStatement: {Scope: LABEL, Key: "awswaf:clientip:geo:region:UA-23"}}
+                - {LabelMatchStatement: {Scope: LABEL, Key: "awswaf:clientip:geo:region:UA-65"}}
+          Action: !If [RegionLockBlock, {Block: {CustomResponse: {ResponseCode: 403, CustomResponseBodyKey: rp-region}}},
+                       {Count: {}}]
+          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rp-cognito-regions}
+
+  CognitoWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !GetAtt UserPool.Arn
+      WebACLArn: !GetAtt CognitoWebAcl.Arn
+
+  # --- circuit breaker, level 1 (docs/region-lock-design.md 5.1) --------------------------------
+  BreakerTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasBreaker
+    Metadata:
+      guard:
+        SuppressedRules:
+          - SNS_ENCRYPTED_KMS            # as AlarmTopic: alarms and budgets cannot use the AWS managed key
+    Properties:
+      DisplayName: Roman sky circuit breaker
+
+  BreakerTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: HasBreaker
+    Properties:
+      Topics: [!Ref BreakerTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Budgets
+            Effect: Allow
+            Principal: {Service: budgets.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref BreakerTopic
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+          - Sid: Alarms
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref BreakerTopic
+            Condition: {StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}}
+
+  BreakerFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasBreaker
+    Properties:
+      CodeUri: ../build/lambda-api.zip
+      Handler: roman_pipeline.cloud.breaker.handler
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          WEB_ACL_ARN: !Ref CloudFrontWebAclArn
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: [wafv2:GetWebACL, wafv2:UpdateWebACL]
+              Resource:
+                - !Ref CloudFrontWebAclArn
+                - !Sub "arn:${AWS::Partition}:wafv2:us-east-1:${AWS::AccountId}:global/managedruleset/*/*"
+      Events:
+        Trip: {Type: SNS, Properties: {Topic: !Ref BreakerTopic}}
+
+  RequestsBreakerAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBreaker
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-requests-breaker"
+      AlarmDescription: >
+        CloudFront requests above 200,000 in 15 minutes (owner, 2026-12-11): the breaker blocks /api/*;
+        reset with infra/waf_rules.py --breaker reset.
+      Namespace: AWS/CloudFront
+      MetricName: Requests
+      Dimensions: [{Name: DistributionId, Value: !Ref Distribution}, {Name: Region, Value: Global}]
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 200000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref BreakerTopic, !Ref AlarmTopic]
 
   # --- alarms (F8): e-mail through one topic to the budget address ------------------------------
   AlarmTopic:
@@ -856,8 +995,9 @@ Outputs:
     Description: CNAME target for SiteDomain (Cloudflare, proxy off).
     Value: !GetAtt Distribution.DomainName
   ApiUrl:
-    Description: The HTTP API without CloudFront (routes /api/...).
-    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+    Description: The API base (routes /api/...). With a site domain, the site itself (execute-api is off).
+    Value: !If [HasSiteDomain, !Sub "https://${SiteDomain}",
+                !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"]
   AuthCnameTarget:
     Condition: HasAuthDomain
     Description: CNAME target for AuthDomain (Cloudflare, proxy off).
