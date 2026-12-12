@@ -9,6 +9,8 @@ import * as gallery from './gallery'
 import * as fits from './fits'
 import * as analysis from './analysis'
 import * as regionsLib from './regions'
+import * as targets from './targets'
+import { AttachToTarget, TargetsTab } from './TargetPanel'
 import { Tour, type TourStep } from './Tour'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
@@ -155,11 +157,12 @@ function productContains(p: RomanProduct, ra: number, dec: number): boolean {
 }
 
 /** Sidebar tabs. Each panel stays mounted when hidden, so its data and its scroll position stay. */
-type Tab = 'find' | 'imagery' | 'renders' | 'coverage' | 'layers' | 'help'
+type Tab = 'find' | 'imagery' | 'renders' | 'targets' | 'coverage' | 'layers' | 'help'
 const TABS: [Tab, string][] = [
   ['find', 'Find'],
   ['imagery', 'Imagery'],
   ['renders', 'Renders'],
+  ['targets', 'Targets'],
   ['coverage', 'Coverage'],
   ['layers', 'Layers'],
   ['help', 'Help'],
@@ -281,6 +284,10 @@ export default function App() {
   // One entry point for selection: selecting a product also makes it the visible image of its region.
   const select = useCallback(
     (s: Selection) => {
+      if (s?.kind === 'target') {
+        targets.openTarget(s.item.id)
+        return
+      }
       setSel(s)
       if (s?.kind === 'product' && data) {
         const prods = data.imagery.products
@@ -326,6 +333,22 @@ export default function App() {
   const renderMode: 'local' | 'member' | 'public' | null = !publicMode ? 'local' : cloudMode ? 'member' : publicRender ? 'public' : null
   // FITS of a render: the local API, or a cloud job for a signed-in member (not for anonymous visitors)
   const fitsMode: fits.FitsMode | null = renderMode === 'local' ? 'local' : member ? 'member' : null
+  // Target registry: the same API as the FITS and the analysis (local API, or the site for members)
+  useEffect(() => targets.setMode(fitsMode), [fitsMode])
+  const tSnap = targets.useTargets()
+  const mapTargets = useMemo(
+    () =>
+      targets.mapItems(tSnap).map((t) => ({
+        id: t.id,
+        label: t.name || t.designation,
+        position: t.position,
+        polygon: t.polygon,
+        group: targets.groupOf(tSnap.vocab, t.primary),
+        closed: t.status === 'closed',
+      })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tSnap.list, tSnap.shown, tSnap.filter, tSnap.vocab],
+  )
   const renderModeRef = useRef(renderMode)
   useEffect(() => {
     renderModeRef.current = renderMode
@@ -656,6 +679,19 @@ export default function App() {
     window.addEventListener('keydown', k)
     return () => window.removeEventListener('keydown', k)
   }, [drawFor])
+  // the target Mark tool: Esc stops it
+  useEffect(() => {
+    if (!tSnap.markTool) return
+    const k = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') targets.setMarkTool(false)
+    }
+    window.addEventListener('keydown', k)
+    return () => window.removeEventListener('keydown', k)
+  }, [tSnap.markTool])
+  // an opened target or a new-target form shows in the Targets tab
+  useEffect(() => {
+    if (tSnap.open || tSnap.draft) setTab('targets')
+  }, [tSnap.open, tSnap.draft, setTab])
   // the regions of the open analysis panels, for the map
   const openKeys = analysis.useOpenKeys()
   const allRegions = regionsLib.useAllRegions()
@@ -1070,14 +1106,14 @@ export default function App() {
           </p>
         </header>
         <nav className="tabs" role="tablist" aria-label="Panel sections">
-          {TABS.filter(([k]) => rendersTab || k !== 'renders').map(([k, label]) => (
+          {TABS.filter(([k]) => (rendersTab || k !== 'renders') && (fitsMode != null || k !== 'targets')).map(([k, label]) => (
             <button key={k} role="tab" data-tab={k} aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
               {label}
               {k === 'renders' && busy > 0 && <span className="tab-count">{busy}</span>}
             </button>
           ))}
         </nav>
-        <div className="tab-body" hidden={tab !== 'find' && !(!rendersTab && tab === 'renders')}>
+        <div className="tab-body" hidden={tab !== 'find' && !(!rendersTab && tab === 'renders') && !(fitsMode == null && tab === 'targets')}>
           <ObjectSearch goto={goto} select={select} />
           <DatasetsPanel goto={goto} />
           <DataPanel fields={fields} index={cellIndex} filters={renderFilters} titles={programTitle} goto={goto} publicMode={publicMode} />
@@ -1125,6 +1161,9 @@ export default function App() {
           />
           )}
           <SharedList shared={shared} ctl={sharedCtl} goto={goto} select={select} fitsMode={fitsMode} />
+        </div>
+        <div className="tab-body" hidden={tab !== 'targets' || fitsMode == null}>
+          <TargetsTab goto={goto} />
         </div>
         <div className="tab-body" hidden={tab !== 'coverage'}>
           <Now data={data} now={now} goto={goto} select={select} />
@@ -1175,10 +1214,13 @@ export default function App() {
           cells={cells}
           fields={fields}
           viewRef={viewRef}
-          regionMode={regionMode && !drawFor}
-          boxTool={!!drawFor}
+          regionMode={regionMode && !drawFor && !tSnap.markTool}
+          boxTool={!!drawFor && !tSnap.markTool}
           onBox={onBox}
           analysisRegions={mapRegions}
+          targets={mapTargets}
+          markTool={tSnap.markTool}
+          onMark={targets.marked}
           onRegion={onRegion}
           region={region}
           planTiles={planTiles}
@@ -1211,7 +1253,7 @@ export default function App() {
               {sky ? 'Hide background sky' : 'Show background sky'}
             </button>
           </nav>
-          {!clean && <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} />}
+          {!clean && <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} targetGroups={[...new Set(mapTargets.map((t) => t.group))]} />}
         </div>
         {renderMode != null && (
         <RenderBar
@@ -1265,7 +1307,7 @@ export default function App() {
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
         {touring && <Tour key={touring} steps={touring === 'render' ? renderTourSteps : tourSteps} onClose={() => setTouring(false)} openTab={tourTab} goto={tourGoto} />}
-        {sel && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} sharedCtl={sharedCtl} fitsMode={fitsMode} />}
+        {sel && sel.kind !== 'target' && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} sharedCtl={sharedCtl} fitsMode={fitsMode} />}
       </main>
     </div>
   )
@@ -3032,6 +3074,7 @@ function AnalysisPanel({ k, mode }: { k: string; mode: analysis.AnalysisMode | n
           </button>
         )}
       </span>
+      <AttachToTarget k={k} mode={mode} analysisId={v.id} regionNames={(a.regions ?? []).map((r) => r.name)} />
       <RegionEditor k={k} mode={mode} busy={v.busy} />
       <details>
         <summary>Methods</summary>
@@ -4074,7 +4117,7 @@ function GroupVisits({ ids, data, select }: { ids: string[]; data: SkyData; sele
   return <DepthVisits roman={[]} jwst={visits} select={select} />
 }
 
-function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender, sharedCtl, fitsMode }: { sel: NonNullable<Selection>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean; sharedCtl: SharedCtl; fitsMode: fits.FitsMode | null }) {
+function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender, sharedCtl, fitsMode }: { sel: Exclude<NonNullable<Selection>, { kind: 'target' }>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean; sharedCtl: SharedCtl; fitsMode: fits.FitsMode | null }) {
   // the catalogued objects of a selected skycell
   const [cellObjects, setCellObjects] = useState<cat.CatObject[] | null>(null)
   const cellName = sel.kind === 'skycell' ? sel.item.skycell : null
@@ -4346,7 +4389,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
 
 const DEPTH_BAND_TEXT = ['1 visit', '2-5', '6-20', '21-100', 'more than 100']
 
-function Legend({ depth, groups }: { depth: boolean; groups: boolean }) {
+function Legend({ depth, groups, targetGroups }: { depth: boolean; groups: boolean; targetGroups: targets.Group[] }) {
   const items: [string, string][] = [
     [COLORS.roman, 'Roman'],
     [COLORS.jwst, 'JWST'],
@@ -4373,6 +4416,17 @@ function Legend({ depth, groups }: { depth: boolean; groups: boolean }) {
               <i style={{ background: DEPTH_COLORS.roman[i] }} />
               <i style={{ background: DEPTH_COLORS.jwst[i] }} />
               {l}
+            </span>
+          ))}
+        </>
+      )}
+      {targetGroups.length > 0 && (
+        <>
+          <span className="legend-head">Targets (closed: dashed)</span>
+          {targetGroups.map((g) => (
+            <span key={g}>
+              <i style={{ background: targets.GROUP_COLOR[g] }} />
+              {targets.GROUP_TEXT[g]}
             </span>
           ))}
         </>
@@ -4618,6 +4672,21 @@ const Help = memo(function Help(p: {
           render, ± the statistical error from the empty apertures, the background systematic as a separate number, S/N and the surface brightness. A
           control region gives the difference of the two. Compact sources inside a region are masked unless you turn the mask off. The regions of each
           render stay in this browser; the same regions give the stored result at once.
+        </p>
+      </details>
+      <details>
+        <summary>Targets</summary>
+        <p>
+          A target is a sky position or a small area that a member marked for a closer look. It has a class (the SIMBAD object types), up to three
+          features (for example a tidal tail or a lens arc), a confidence, a status, notes, links to renders and analyses, archive checks, and a
+          timeline of every change. A target is not peer reviewed, and its designation is internal, not an IAU name.
+        </p>
+        <p>
+          In the Targets tab, Mark target and then click on the map for a point, or drag a box for an area. In an analysis result, Attach to target links
+          the render and the analysis (or one of its regions) to a target in the render, or makes a new target from a region. Only the member who made a
+          target changes its class and status; all members can add notes, links and checks. Targets are open data under the CC BY 4.0 licence: before the
+          first change, a member accepts the licence once and then shows as an automatic contributor id, never by name or e-mail address. Members only
+          for now: signed-out visitors cannot see targets yet.
         </p>
       </details>
       <details>

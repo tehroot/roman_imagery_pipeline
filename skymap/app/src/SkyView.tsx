@@ -9,6 +9,7 @@ import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, ty
 import type { Box, Region } from './batch'
 import type { SharedRender } from './gallery'
 import type { Region as AnalysisRegion } from './regions'
+import { GROUP_COLOR, GROUP_SHAPE, type Group, type Pos } from './targets'
 import type { Layers, Ring, RomanProduct, Selection, SkyData, ScheduleVisit } from './types'
 
 export const COLORS = {
@@ -191,6 +192,11 @@ interface Props {
   onBox: (corners: [number, number][] | null, why?: string) => void
   /** The regions of the open analysis panels: outlines with names (controls dashed). */
   analysisRegions: { key: string; regions: AnalysisRegion[] }[]
+  /** Registry targets: a marker per target (colour and shape by group), the polygon outline if any; closed ones dashed. */
+  targets: { id: string; label: string; position: Pos; polygon: Pos[] | null; group: Group; closed: boolean }[]
+  /** The "Mark target" tool: a click gives a point, a drag gives a box polygon (onMark). */
+  markTool: boolean
+  onMark: (m: { position?: Pos; polygon?: Pos[] } | null, why?: string) => void
   /** A finished drag: the region, or null and the reason. */
   onRegion: (r: Region | null, why?: string) => void
   /** The selected region and its planned tiles (drawn until the batch starts or the plan closes). */
@@ -285,7 +291,7 @@ function dropImageLayer(aladin: Any, name: string) {
   aladin.removeImageLayer(name)
 }
 
-export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, shared, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, boxTool, onBox, analysisRegions, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
+export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, shared, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, boxTool, onBox, analysisRegions, targets, markTool, onMark, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
   const divRef = useRef<HTMLDivElement>(null)
   const al = useRef<Any>(null)
   const objs = useRef<Record<string, Any>>({})
@@ -720,6 +726,20 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       const an = A.catalog({ name: 'Analysis region names', color: COLORS.region, sourceSize: 6, shape: 'circle', displayLabel: true, labelColumn: 'label', labelColor: COLORS.region, labelFont: '600 12px Inter, system-ui, sans-serif' })
       aladin.addCatalog(an)
       Object.assign(objs.current, { regionOutline: ar, regionControl: ac, regionNames: an })
+
+      // Registry targets: one marker catalogue per group (its own colour and shape), outlines solid, closed ones dashed
+      const tOpen = A.graphicOverlay({ name: 'Targets: outlines', lineWidth: 2 })
+      aladin.addOverlay(tOpen)
+      const tClosed = A.graphicOverlay({ name: 'Targets: closed outlines', lineWidth: 1.5, lineDash: [4, 4] })
+      aladin.addOverlay(tClosed)
+      const tMarks = Object.fromEntries(
+        (Object.keys(GROUP_COLOR) as Group[]).map((g) => {
+          const c = A.catalog({ name: `Targets: ${g}`, color: GROUP_COLOR[g], sourceSize: 13, shape: GROUP_SHAPE[g], displayLabel: true, labelColumn: 'label', labelColor: GROUP_COLOR[g], labelFont: '600 12px Inter, system-ui, sans-serif' })
+          aladin.addCatalog(c)
+          return [g, c]
+        }),
+      )
+      Object.assign(objs.current, { targetOpen: tOpen, targetClosed: tClosed, targetMarks: tMarks })
 
       // Skybox renders: a dashed box per request (running or finished)
       const rb = A.graphicOverlay({ name: 'Skybox render boxes', color: COLORS.render, lineWidth: 2, lineDash: [6, 4] })
@@ -1348,6 +1368,24 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     }
   }, [ready, analysisRegions])
 
+  // ---- registry targets
+  useEffect(() => {
+    if (!ready) return
+    const { targetOpen: to, targetClosed: tc, targetMarks: tm } = objs.current
+    to.removeAll()
+    tc.removeAll()
+    for (const c of Object.values(tm as Record<string, Any>)) c.removeAll()
+    for (const t of targets) {
+      const sel = { kind: 'target', item: { id: t.id } }
+      if (t.polygon) {
+        const g = A.polygon(t.polygon, { color: GROUP_COLOR[t.group], lineWidth: t.closed ? 1.5 : 2, hoverColor: '#ffffff', selectionColor: '#ffffff' })
+        g.__sel = sel
+        ;(t.closed ? tc : to).addFootprints([g])
+      }
+      tm[t.group].addSources([A.source(t.position[0], t.position[1], { label: t.label, __sel: sel })])
+    }
+  }, [ready, targets])
+
   // ---- stitched exports: one image layer per shown export PNG; a hidden export gives its layer back (as the renders)
   const exportLayers = useRef<Record<string, Any>>({})
   useEffect(() => {
@@ -1403,8 +1441,9 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     const xb = Math.max(d.x0, d.x1)
     const ya = Math.min(d.y0, d.y1)
     const yb = Math.max(d.y0, d.y1)
-    const fail = (why: string) => (boxTool ? onBox(null, why) : onRegion(null, why))
-    if (xb - xa < 8 || yb - ya < 8) return fail('The box is too small. Drag a larger box.')
+    const fail = (why: string) => (markTool ? onMark(null, why) : boxTool ? onBox(null, why) : onRegion(null, why))
+    const small = xb - xa < 8 || yb - ya < 8
+    if (small && !markTool) return fail('The box is too small. Drag a larger box.')
     const w2p = (x: number, y: number): [number, number] | null => {
       try {
         const v = a.pix2world(x, y, 'icrs')
@@ -1415,6 +1454,15 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     }
     const corners = [w2p(xa, ya), w2p(xb, ya), w2p(xb, yb), w2p(xa, yb)]
     const center = w2p((xa + xb) / 2, (ya + yb) / 2)
+    if (markTool) {
+      // a click (or a very small drag) is a point target at the release position
+      if (small) {
+        const p = w2p(d.x1, d.y1)
+        return p ? onMark({ position: p }) : fail('Click on the sky.')
+      }
+      if (!center || corners.some((c) => !c)) return fail('All of the box must be on the sky.')
+      return onMark({ polygon: corners as Pos[] })
+    }
     if (!center || corners.some((c) => !c)) return fail('All of the box must be on the sky.')
     if (boxTool) return onBox(corners as [number, number][])
     const radius = Math.max(...corners.map((c) => sepDeg(center[0], center[1], c![0], c![1]))) + 0.1
@@ -1486,7 +1534,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     // images (an Aladin compositing problem, see README); with a black ground they read as the black sky.
     <div className="sky" style={sky ? undefined : { background: '#000' }}>
       <div ref={divRef} className="aladin" />
-      {(regionMode || boxTool) && (
+      {(regionMode || boxTool || markTool) && (
         <div
           className="region-capture"
           onPointerDown={(e) => {
@@ -1522,6 +1570,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         <div className="sky-hint">Drag a box over the Roman skycells. Esc cancels.</div>
       ) : boxTool ? (
         <div className="sky-hint">Drag a box for an analysis region. Each box becomes a region with RA and Dec edges. Esc stops.</div>
+      ) : markTool ? (
+        <div className="sky-hint">Click to mark a point target, or drag a box to mark an area. Esc cancels.</div>
       ) : ready && fov > POLY_MAX_FOV && (
         <div className="sky-hint">
           Coverage maps show at this scale. Zoom in below {POLY_MAX_FOV}° to see each visit footprint.

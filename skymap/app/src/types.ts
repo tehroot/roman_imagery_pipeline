@@ -266,6 +266,8 @@ export type Selection =
   | { kind: 'shared'; item: SharedRender }
   /** The visits whose outlines contain a clicked position (revisit depth layer), newest first. */
   | { kind: 'depth'; item: { ra: number; dec: number; roman: RomanVisit[]; jwst: JwstVisit[] } }
+  /** A registry target (src/targets.ts): opens the target panel, not the selection card. */
+  | { kind: 'target'; item: { id: string } }
   | null
 
 export interface Layers {

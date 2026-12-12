@@ -732,6 +732,53 @@ render.
   kept; a drawn box became a region with RA/Dec edges. Member path with
   mocked `/api/jobs`: 400 with region, job error with `error_region`, success.
 
+### Targets, phase T1 (2026-12-12)
+
+UI of `docs/targets-design.md` section 13 for the T1 backend (`0c34bf0`,
+vocabulary 1.0 in `a6dc04d`, `analysis_id` in `d56dca4`). Members and the
+local API only: the public snapshot for signed-out visitors is phase T1b.
+
+- `src/targets.ts`: the API calls (local `/skybox-api/targets...` through the
+  proxy; site `/api/targets...` with the access token), the store, and the
+  polygon checks of section 10.3 ported from `cloud/skygeom.py` (3 to 64
+  vertices, 0.5° from the centre on the tangent plane at the vertex mean,
+  simple, at least 1 arcsec²). Writes of this tab go into the list at once
+  (the list index lags about 1 s).
+- `src/TargetPanel.tsx` (not `Targets.tsx`: macOS file names ignore case, and
+  `targets.ts` exists): the Targets tab with the filter (group, status, made
+  by, class), "Mark target" (a click on the map gives a point, a drag gives a
+  4-corner area), the new-target form, the target panel (classification,
+  links, archive checks, timeline with notes) and "Attach to target" in an
+  analysis result.
+- Rights come only from the flags in each answer (`can_edit`, `can_note`,
+  `can_link`, `can_hide`, `can_close`, and `can_remove` on a link); the UI
+  shows only the controls that the API allows. An admin on another member's
+  target gets Close (with a reason) only.
+- Licence: before the first write the panel asks the member once to accept
+  CC BY 4.0 (`PUT /targets/me`); a 403 `licence_required` shows the form
+  again. Every target view shows the status, "not peer reviewed", that the
+  designation is internal, and the licence.
+- A stale edit (409) puts the current values on show and asks for the change
+  again.
+- Attach: `?render=<key>`, and `?poly=` with the render corners when the API
+  does not know the render (404). The links are the render and, with an
+  `analysis_id`, the analysis (with the chosen region). A new target from a
+  region uses the region's sky polygon; without a region, the render centre.
+  Older cloud results without `analysis_id` link the render only.
+- Map: a marker per target, colour and shape by group (extragalactic
+  `#f2685f` circle, galactic `#9d8cf5` rhomb, artefact `#8f9bb0` cross; the
+  two object colours pass the dataviz palette checks on the grey and the
+  black sky; the artefact grey is neutral on purpose), the outline of an area
+  target, closed targets dashed; a click opens the target. The legend lists
+  the groups on show.
+- Test (dev server): the vocabulary from the real local API; all other target
+  calls mocked, because the local API writes as the owner and a licence
+  acceptance or a target there would be real and permanent. Point and box
+  marks, licence, create, edit with a 409 first, note, manual check, attach
+  from a real local analysis (links `render 2716747e3c5ccceb` and
+  `analysis 2716747e3c5ccceb/4bd3c4048c0f`). Member mode with mocked `/api`:
+  the tab shows and the calls carry the token; signed out: no tab, no calls.
+
 ### Member login (Phase 1c, first step: 2026-12-11)
 
 Members sign in with Cognito's hosted pages (password and TOTP; `docs/login-and-mfa.md`).

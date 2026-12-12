@@ -82,7 +82,7 @@ export interface RegionResult {
 
 export type AnalysisState =
   | { s: 'working'; text: string }
-  | { s: 'done'; a: Analysis; files: Record<string, string>; at: number; job?: string; /** A run with regions is on its way. */ busy?: string }
+  | { s: 'done'; a: Analysis; files: Record<string, string>; at: number; job?: string; /** A run with regions is on its way. */ busy?: string; /** "<render key>/<hash>": the key of a target link of kind analysis (missing in old cloud jobs). */ id?: string }
   | { s: 'error'; msg: string; job?: string }
 
 /** A signed link older than this gets new ones from the job (they are valid for 1 hour). */
@@ -181,6 +181,9 @@ function progress(key: string, prev: AnalysisState | undefined) {
   return (text: string) => set(key, prev?.s === 'done' ? { ...prev, busy: text } : { s: 'working', text })
 }
 
+/** The analysis id of a result ("<16 hex>/<12 hex>"), or undefined (results made before the id existed). */
+const analysisId = (v: unknown): string | undefined => (typeof v === 'string' && /^[0-9a-f]{16}\/[0-9a-f]{12}$/.test(v) ? v : undefined)
+
 async function local(key: string, prev: AnalysisState | undefined, rs?: Region[]) {
   const say = progress(key, prev)
   say('starting')
@@ -192,13 +195,13 @@ async function local(key: string, prev: AnalysisState | undefined, rs?: Region[]
     throw e
   }
   if (!skybox.isEnded(v.status)) v = await skybox.follow(v.job, (u) => say(stepText(u.stage, u.progress)))
-  const r = v.result as unknown as { analysis?: unknown; files?: Record<string, string> } | undefined
+  const r = v.result as unknown as { analysis?: unknown; files?: Record<string, string>; analysis_id?: unknown; hash?: unknown } | undefined
   const er = (v as { error_region?: string }).error_region
   if (er) throw new RegionRefused(v.error || 'the region was refused', er)
   if (v.status !== 'done' || !r?.analysis) throw new Error(v.error || v.message || `the analysis job ended: ${v.status}`)
   const files: Record<string, string> = {}
   for (const [name, path] of Object.entries(r.files ?? {})) if (typeof path === 'string' && path.startsWith('/files/')) files[name] = skybox.fileUrl(path)
-  set(key, { s: 'done', a: checked(r.analysis), files, at: Date.now() })
+  set(key, { s: 'done', a: checked(r.analysis), files, at: Date.now(), id: analysisId(r.analysis_id) ?? analysisId(`${key}/${r.hash}`) })
 }
 
 async function cloud(key: string, prev: AnalysisState | undefined, job?: string, rs?: Region[]) {
@@ -229,7 +232,7 @@ async function cloud(key: string, prev: AnalysisState | undefined, job?: string,
     const u = siteLink(f.url)
     if (f.name && u) files[f.name] = u
   }
-  set(key, { s: 'done', a: checked(j.result?.analysis), files, at: Date.now(), job: j.id })
+  set(key, { s: 'done', a: checked(j.result?.analysis), files, at: Date.now(), job: j.id, id: analysisId(j.result?.analysis_id) })
 }
 
 function message(e: unknown, mode: AnalysisMode): string {

@@ -355,3 +355,24 @@ a.action { text-decoration: none; }
 .rg-json { display: flex; flex-direction: column; gap: 4px; }
 .table-scroll { overflow-x: auto; }
 .rg-result .cov-table { white-space: nowrap; }
+
+/* Target registry (src/Targets.tsx) */
+.tg-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.tg-filter .toggle { font-size: 12px; }
+.tg-key { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: baseline; }
+.tg-title { display: flex; align-items: baseline; flex-wrap: wrap; font: 600 14px var(--font-display); margin: 4px 0 0; overflow-wrap: anywhere; }
+.tg-panel, .tg-form, .tg-licence { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.tg-panel h4, .tg-form h3 { margin: 6px 0 0; font: 600 12px var(--font-display); }
+.tg-field { display: flex; flex-direction: column; gap: 2px; }
+.tg input[type='text'], .tg select, .tg textarea, .tg-attach input[type='text'] { background: #0a1220; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 3px 5px; font: 12px var(--font-body); min-width: 0; }
+.tg textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+.tg-feats { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.tg-feats .toggle { font-size: 12px; }
+.tg-dl { margin: 0; display: grid; gap: 3px; }
+.tg-dl div { display: grid; grid-template-columns: 90px 1fr; gap: 8px; }
+.tg-dl dt { color: var(--muted); }
+.tg-dl dd { margin: 0; overflow-wrap: anywhere; }
+.tg-notes { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tg-link { display: flex; flex-direction: column; gap: 1px; padding: 3px 0; border-top: 1px solid var(--line); }
+.tg-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.tg-events li { display: flex; flex-direction: column; gap: 1px; padding: 3px 0; border-top: 1px solid var(--line); }
