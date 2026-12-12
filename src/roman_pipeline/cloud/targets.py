@@ -559,18 +559,22 @@ class TargetStore:
         info = info or {}
         vals = {":kind": kind, ":key": key, ":w": {where}, ":fp": _dec(info.get("footprint")),
                 ":filters": info.get("filters"), ":programs": _dec(info.get("programs")), ":region": region,
-                ":now": _dec(now), ":f": False, ":t": True, ":by": caller["owner"], ":byd": caller["display"],
-                ":null": None}
+                ":now": _dec(now), ":f": False, ":t": True, ":by": caller["owner"], ":byd": caller["display"]}
+        th = ""
+        if info.get("thumb"):                       # never store a null thumb: auto links fill it later
+            vals[":th"] = info["thumb"]
+            th = "#th = if_not_exists(#th, :th), "
         link = ("link", {"Update": {
             "Key": {"pk": f"t#{tid}", "sk": f"ln#{kind}#{key}"},
             "UpdateExpression": "SET #kind = :kind, #k = :key, #fp = :fp, #fi = :filters, "
-                                "#pr = :programs, #r = :region, #th = if_not_exists(#th, :null), "
+                                "#pr = :programs, #r = :region, " + th +
                                 "#c = if_not_exists(#c, :now), #a = :f, #rm = :f, "
                                 "#by = :by, #byd = :byd ADD #w :w",
             "ConditionExpression": "attribute_not_exists(sk) OR #rm = :t",
             "ExpressionAttributeNames": {"#kind": "kind", "#k": "key", "#w": "where", "#r": "region", "#fp": "footprint",
-                                         "#fi": "filters", "#pr": "programs", "#th": "thumb", "#c": "created",
-                                         "#a": "auto", "#rm": "removed", "#by": "added_by", "#byd": "added_by_display"},
+                                         "#fi": "filters", "#pr": "programs", "#c": "created", "#a": "auto",
+                                         "#rm": "removed", "#by": "added_by", "#byd": "added_by_display",
+                                         **({"#th": "thumb"} if th else {})},
             "ExpressionAttributeValues": vals}})
         ev = self._event(tid, now, caller, "linked", {"kind": kind, "key": key, "region": region}, ref=f"{kind}:{key}")
         try:
@@ -579,7 +583,51 @@ class TargetStore:
             raise c.as_error({"link": (409, "this link exists already")}) from None
         it = self.table.get_item(Key={"pk": f"t#{tid}", "sk": f"ln#{kind}#{key}"}, ConsistentRead=True)["Item"]
         meta = _plain(self._meta(tid))
-        return view_link(_plain(it), caller, meta)
+        return view_link(_plain(it), caller, meta, base="local" if where == "local" else "site")
+
+    def auto_link(self, tid: str, kind: str, key: str, where: str, info: dict, thumb: str | None) -> str:
+        """An automatic link (T2, section 7). Returns "new" (link + "linked" event), "updated" (where or
+        thumb added to an existing link, no event) or "same". A link that a person removed stays removed;
+        a person's manual link stays manual. No rate limit (the producer is not a member)."""
+        now = self.now()
+        actor = {"owner": "auto", "display": "automatic"}
+        item = {"pk": f"t#{tid}", "sk": f"ln#{kind}#{key}", "kind": kind, "key": key, "where": {where},
+                "footprint": info.get("footprint"), "filters": info.get("filters"), "programs": info.get("programs"),
+                "region": None, "created": now, "auto": True, "removed": False, "added_by": "auto",
+                "added_by_display": "automatic"}
+        if thumb:
+            item["thumb"] = thumb
+        ev = self._event(tid, now, actor, "linked", {"kind": kind, "key": key, "auto": True}, ref=f"{kind}:{key}")
+        try:
+            self._tx([("link", {"Put": {"Item": _dec(item), "ConditionExpression": "attribute_not_exists(sk)"}}), ev,
+                      self._touch(tid, now, 1)])
+            return "new"
+        except _Conflict as c:
+            if c.label == "touch":
+                return "same"                       # target gone or at its event limit: no link
+            if c.label != "link":
+                raise
+        names = {"#w": "where", "#th": "thumb", "#u": "updated"}
+        vals = {":w": {where}, ":wv": where}
+        upd = "ADD #w :w"
+        cond = "attribute_exists(sk) AND (NOT contains(#w, :wv)"
+        if thumb:
+            upd += " SET #th = if_not_exists(#th, :th)"
+            vals[":th"] = thumb
+            cond += " OR attribute_not_exists(#th)"
+        cond += ")"
+        try:
+            self._tx([("link", {"Update": {"Key": {"pk": f"t#{tid}", "sk": f"ln#{kind}#{key}"}, "UpdateExpression": upd,
+                                           "ConditionExpression": cond, "ExpressionAttributeNames":
+                                           {k: v for k, v in names.items() if k in upd or k in cond},
+                                           "ExpressionAttributeValues": vals}}),
+                      ("meta", {"Update": {"Key": {"pk": f"t#{tid}", "sk": "meta"},
+                                           "UpdateExpression": "SET #u = :now", "ConditionExpression": "attribute_exists(pk)",
+                                           "ExpressionAttributeNames": {"#u": "updated"},
+                                           "ExpressionAttributeValues": {":now": _dec(now)}}})])
+            return "updated"
+        except _Conflict:
+            return "same"
 
     def remove_link(self, caller: dict, tid: str, kind: str, key: str) -> dict:
         caller = self.writer(caller)
@@ -711,12 +759,24 @@ def view_event(ev: dict, caller: dict | None) -> dict:
     return out
 
 
-def view_link(link: dict, caller: dict | None, meta: dict) -> dict:
+THUMB_BASE = "/data/catalog/targets/"
+
+
+def view_link(link: dict, caller: dict | None, meta: dict, base: str = "site") -> dict:
+    """base "site": public paths (the stored thumbnail copy; the public render PNG of a cloud render);
+    base "local": the local API's own files."""
     link = _plain(link)
     out = {k: link.get(k) for k in ("kind", "key", "where", "footprint", "filters", "programs", "region", "created",
                                     "auto", "removed", "added_by_display")}
-    out["thumb_url"] = None                     # T2: thumbnail copies
-    out["full_url"] = None
+    kind, key = link.get("kind"), str(link.get("key") or "")
+    image = key.split("/")[0] if kind in ("render", "fits", "analysis", "composite") else None
+    if base == "local":
+        full = f"/files/{image}.png" if image else (f"/exports/{key}/image.png" if kind == "export" else None)
+        out["thumb_url"] = full
+        out["full_url"] = full
+    else:
+        out["thumb_url"] = THUMB_BASE + link["thumb"] if link.get("thumb") else None
+        out["full_url"] = f"/data/skybox/{image}.png" if image and "cloud" in (out.get("where") or []) else None
     out["can_remove"] = bool(caller) and not link.get("removed") and can_remove(link, caller, meta)
     return out
 
@@ -848,7 +908,8 @@ def _handle(store, method, parts, q, body, caller, render_info, where, vocab_pub
             meta = _plain(meta)
             evs, nxt = store.events(tid, None, 100)
             return 200, {"target": view_meta(meta, caller),
-                         "links": [view_link(x, caller, meta) for x in store.children(tid, "ln#")],
+                         "links": [view_link(x, caller, meta, base="local" if where == "local" else "site")
+                                   for x in store.children(tid, "ln#")],
                          "checks": [view_check(x) for x in store.children(tid, "ck#")],
                          "events": [view_event(e, caller) for e in evs], "events_next": nxt}
         if method == "PATCH":
@@ -874,7 +935,7 @@ def _handle(store, method, parts, q, body, caller, render_info, where, vocab_pub
             raise TargetError(403, "an admin adds links only to own targets")
         info = None
         if render_info and kind in LINK_KEY_RE and isinstance(key, str) and LINK_KEY_RE[kind].fullmatch(key):
-            info = render_info(kind, key)
+            info = render_info(kind, key, link=True)
         return 201, store.add_link(caller, tid, kind, key, body.get("region"), where, info)
     if len(rest) >= 3 and rest[0] == "links" and method == "DELETE":
         return 200, store.remove_link(caller, tid, rest[1], "/".join(rest[2:]))

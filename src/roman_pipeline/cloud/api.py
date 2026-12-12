@@ -280,7 +280,7 @@ def handler(event: dict, context=None) -> dict:
 _TSTORE = None
 
 
-def _target_render_info(kind: str, key: str) -> dict | None:
+def _target_render_info(kind: str, key: str, link: bool = False) -> dict | None:
     """Footprint of a cloud render or composite (its JSON in data/skybox/); None if S3 has none."""
     from .targets import footprint_from_wcs
 

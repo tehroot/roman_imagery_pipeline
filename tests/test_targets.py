@@ -63,7 +63,7 @@ def store(monkeypatch):
         yield st
 
 
-def render_info(kind, key):
+def render_info(kind, key, link=False):
     if key == "2716747e3c5ccceb":
         return {"footprint": T.footprint_from_wcs(WCS_2716), "filters": ["F146"], "programs": [1023]}
     return None
@@ -394,3 +394,114 @@ def test_publisher_snapshot(store):
     store.table.update_item(Key={"pk": f"t#{t['id']}", "sk": "meta"}, UpdateExpression="SET updated = :u",
                             ExpressionAttributeValues={":u": __import__("decimal").Decimal("1999999700")})
     assert P.publish(store, s3, "roman-test-snapshot", now=2_000_000_300.0)["changed"] == 1
+
+
+# --- T2: automatic links, thumbnails, outbox, back-fill --------------------------------------------
+
+def _products(tmp_path):
+    from PIL import Image
+
+    sky = tmp_path / "skybox"
+    sky.mkdir(parents=True)
+    Image.new("RGBA", (1280, 768), (90, 90, 90, 255)).save(sky / "2716747e3c5ccceb.png")
+    (sky / "2716747e3c5ccceb.json").write_text(json.dumps({"key": "2716747e3c5ccceb", "png": "2716747e3c5ccceb.png",
+                                                           "wcs": WCS_2716, "request": {"filters": ["F146"]},
+                                                           "programs": [1023]}))
+    far = {**WCS_2716, "crval": [80.0, -61.8]}
+    far["corners_display_order"] = _corners(far)
+    Image.new("RGBA", (64, 64)).save(sky / "00000000000000aa.png")
+    (sky / "00000000000000aa.json").write_text(json.dumps({"key": "00000000000000aa", "png": "00000000000000aa.png",
+                                                           "wcs": far}))
+    ana = tmp_path / "analysis" / "2716747e3c5ccceb" / "4bd3c4048c0f"
+    ana.mkdir(parents=True)
+    (ana / "result.json").write_text("{}")
+    return tmp_path
+
+
+def _linker(store, tmp_path, where="local", outbox=True):
+    from roman_pipeline import target_links as TL
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    try:
+        s3.create_bucket(Bucket="roman-test-thumbs")
+    except Exception:  # noqa: BLE001
+        pass
+    return TL.Linker(store, s3, "roman-test-thumbs", _products(tmp_path) if not (tmp_path / "skybox").exists()
+                     else tmp_path, where, tmp_path / "outbox.jsonl" if outbox else None), s3
+
+
+def test_auto_link_rules(store):
+    t = make(store)
+    info = render_info("render", "2716747e3c5ccceb")
+    assert store.auto_link(t["id"], "render", "2716747e3c5ccceb", "local", info, None) == "new"
+    assert store.auto_link(t["id"], "render", "2716747e3c5ccceb", "local", info, None) == "same"
+    assert store.auto_link(t["id"], "render", "2716747e3c5ccceb", "cloud", info, "thumbs/render-x.png") == "updated"
+    full = call(store, "GET", f"/targets/{t['id']}", OTHER)[1]
+    ln = full["links"][0]
+    assert ln["auto"] and ln["where"] == ["cloud", "local"] and ln["added_by_display"] == "automatic"
+    assert ln["thumb_url"] == "/data/catalog/targets/thumbs/render-x.png"
+    assert ln["full_url"] == "/data/skybox/2716747e3c5ccceb.png"
+    ev = [e for e in full["events"] if e["type"] == "linked"]
+    assert len(ev) == 1 and ev[0]["data"]["auto"] and ev[0]["actor_display"] == "automatic"
+    no_subs(full)
+    # a person removes it: an automatic link never brings it back
+    assert call(store, "DELETE", f"/targets/{t['id']}/links/render/2716747e3c5ccceb", OWNER)[0] == 200
+    assert store.auto_link(t["id"], "render", "2716747e3c5ccceb", "cloud", info, None) == "same"
+    assert call(store, "GET", f"/targets/{t['id']}", OTHER)[1]["links"][0]["removed"] is True
+    # a manual link stays manual; the automatic producer only adds the place and the thumbnail
+    call(store, "POST", f"/targets/{t['id']}/links", OWNER, {"kind": "fits", "key": "2716747e3c5ccceb"}, where="cloud")
+    assert store.auto_link(t["id"], "fits", "2716747e3c5ccceb", "local", info, "thumbs/render-x.png") == "updated"
+    fl = next(x for x in call(store, "GET", f"/targets/{t['id']}", OWNER)[1]["links"] if x["kind"] == "fits")
+    assert fl["auto"] is False and fl["where"] == ["cloud", "local"] and fl["thumb_url"]
+    # local API views: its own files
+    lf = next(x for x in call(store, "GET", f"/targets/{t['id']}", OWNER, where="local")[1]["links"] if x["kind"] == "fits")
+    assert lf["thumb_url"] == lf["full_url"] == "/files/2716747e3c5ccceb.png"
+
+
+def test_linker_notify_thumbnail_and_far_render(store, tmp_path):
+    t = make(store)
+    lk, s3 = _linker(store, tmp_path)
+    fut = lk.notify("render", "2716747e3c5ccceb")
+    assert fut.result(timeout=30) == [t["id"]]
+    o = s3.get_object(Bucket="roman-test-thumbs", Key="data/catalog/targets/thumbs/render-2716747e3c5ccceb.png")
+    from PIL import Image
+    import io as _io
+
+    im = Image.open(_io.BytesIO(o["Body"].read()))
+    assert max(im.size) == 512 and o["CacheControl"] == "public, max-age=86400" and o["ContentType"] == "image/png"
+    assert lk.notify("render", "00000000000000aa").result(timeout=30) == []         # far away: no link
+    assert lk.notify("analysis", "2716747e3c5ccceb/4bd3c4048c0f").result(timeout=30) == [t["id"]]
+    links = call(store, "GET", f"/targets/{t['id']}", OTHER)[1]["links"]
+    assert {(x["kind"], x["key"]) for x in links} == {("render", "2716747e3c5ccceb"),
+                                                      ("analysis", "2716747e3c5ccceb/4bd3c4048c0f")}
+    assert all(x["thumb_url"].endswith("thumbs/render-2716747e3c5ccceb.png") for x in links)
+
+
+def test_outbox_when_the_registry_is_down(store, tmp_path, monkeypatch):
+    from botocore.exceptions import EndpointConnectionError
+
+    t = make(store)
+    lk, _ = _linker(store, tmp_path)
+    real = store.all_targets
+    monkeypatch.setattr(store, "all_targets", lambda: (_ for _ in ()).throw(
+        EndpointConnectionError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com")))
+    assert lk.notify("render", "2716747e3c5ccceb").result(timeout=30) is None
+    lines = (tmp_path / "outbox.jsonl").read_text().splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["key"] == "2716747e3c5ccceb"
+    assert lk.drain() == (0, 1)                                                     # still down: kept
+    assert len((tmp_path / "outbox.jsonl").read_text().splitlines()) == 1
+    monkeypatch.setattr(store, "all_targets", real)
+    assert lk.drain() == (1, 0)                                                     # back: linked, outbox empty
+    assert (tmp_path / "outbox.jsonl").read_text().strip() == ""
+    assert call(store, "GET", f"/targets/{t['id']}", OTHER)[1]["links"][0]["key"] == "2716747e3c5ccceb"
+
+
+def test_backfill(store, tmp_path):
+    t = make(store)
+    lk, _ = _linker(store, tmp_path, outbox=False)
+    n = lk.backfill(cloud_keys={"2716747e3c5ccceb"})
+    assert n["products"] == 3 and n["links"] >= 2
+    links = call(store, "GET", f"/targets/{t['id']}", OTHER)[1]["links"]
+    r = next(x for x in links if x["kind"] == "render")
+    assert r["where"] == ["cloud", "local"]
+    assert lk.backfill()["links"] == 0                                              # again: nothing new

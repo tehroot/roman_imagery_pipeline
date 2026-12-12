@@ -381,7 +381,36 @@ def cloud_worker(name: str = typer.Option(None, help="Worker name in the heartbe
     from .cloud.worker import Worker, worker_client_config
 
     cfg, _ = _ctx()
+    import os
+    from pathlib import Path as _P
+
+    from . import target_links
+
+    # T2 automatic target links for cloud products (ROMAN_TARGETS_TABLE in the worker env; else off)
+    target_links.configure(cfg.products_dir, "cloud",
+                           _P(os.environ.get("ROMAN_TARGETS_OUTBOX", "/var/lib/roman-worker/outbox.jsonl")))
     Worker(cfg, Cloud(client_config=worker_client_config()), name).run_forever()
+
+
+@app.command("targets-backfill")
+def targets_backfill(cloud: bool = typer.Option(False, help="Also mark renders of the cloud catalog as cloud "
+                                                            "(needs S3 read of data/catalog/: the worker key)")):
+    """Write the automatic target links of every stored render, composite, export and analysis
+    (docs/targets-design.md 7). Idempotent; recovers links lost in a cloud outage. Environment as the
+    local API (ROMAN_TARGETS_* ) or the worker (ROMAN_TARGETS_TABLE + its key)."""
+    from . import target_links
+
+    cfg, _ = _ctx()
+    lk = target_links.configure(cfg.products_dir, "local", None, retry=False)
+    if lk is None:
+        raise typer.BadParameter("ROMAN_TARGETS_TABLE and a bucket (ROMAN_TARGETS_BUCKET or ROMAN_BUCKET) are not set")
+    keys = None
+    if cloud:
+        o = lk.s3.get_object(Bucket=lk.bucket, Key="data/catalog/renders.json")
+        cat = json.loads(o["Body"].read())
+        items = cat.get("renders", cat) if isinstance(cat, dict) else cat
+        keys = {str(x.get("key")) for x in items if isinstance(x, dict) and x.get("key")}
+    _print(lk.backfill(keys))
 
 
 @app.command("cloud-publish-manifest")

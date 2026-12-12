@@ -343,6 +343,10 @@ class WorkQueue:
                         self.man().db.execute("UPDATE work SET status=?, finished=?, result_json=? WHERE id=?",
                                               [res.get("status", "done"), time.time(),
                                                json.dumps(res, default=str), r[0]])
+                        if r[1] == "export" and res.get("status", "done") == "done":
+                            from . import target_links
+
+                            target_links.notify("export", r[0])          # T2 automatic target links
                 except Exception as e:  # noqa: BLE001
                     log.exception("work %s failed", r[0])
                     self.man().db.execute("UPDATE work SET status='error', finished=?, error=? WHERE id=?",
@@ -394,6 +398,10 @@ class WorkQueue:
                                [res.get("status", "done"), res.get("key"), res.get("png"), dl, round(gb, 3),
                                 round(time.time() - t0, 1), time.time(),
                                 res.get("reason") if res.get("status") == "empty" else None, wid, idx])
+                if res.get("status", "done") == "done" and res.get("key"):
+                    from . import target_links
+
+                    target_links.notify("render", res["key"])               # T2 automatic target links
             except Exception as e:  # noqa: BLE001 - one tile must not stop the batch
                 man.db.execute("UPDATE work_tiles SET status='error', error=?, seconds=?, finished=? "
                                "WHERE work=? AND idx=?", [str(e)[:1000], round(time.time() - t0, 1), time.time(),

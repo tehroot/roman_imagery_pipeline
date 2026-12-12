@@ -321,6 +321,28 @@ def _box_request(spec: dict):
     return BoxRequest(**d).normalised()
 
 
+def _link(kind: str, key: str) -> None:
+    """T2 automatic target links (background thread; never fails the job)."""
+    from .. import target_links
+
+    target_links.notify(kind, key)
+
+
+def _link_export(jid: str, out_dir: Path) -> None:
+    from .. import target_links
+    from .targets import footprint_from_wcs
+
+    try:
+        m = json.loads((out_dir / "meta.json").read_text())
+        fp = footprint_from_wcs(m.get("wcs") or {})
+        if fp:
+            req = m.get("request") or {}
+            target_links.notify("export", jid, {"footprint": fp, "filters": req.get("filters"),
+                                                "programs": m.get("programs")}, out_dir / "image.png")
+    except (OSError, ValueError):
+        pass
+
+
 def run_skybox(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
     from ..skybox import render_box, snap_request
 
@@ -338,6 +360,7 @@ def run_skybox(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
         return {"status": "empty", "reason": safe_text(info.get("reason"), w.names) or "no data for this box"}
     files, entry = w.upload_render(info)
     w.cloud.catalog_add([entry])
+    _link("render", info["key"])
     return {"key": info["key"], "files": files, "wcs": info.get("wcs"), "cached": bool(info.get("cached"))}
 
 
@@ -379,6 +402,7 @@ def run_batch(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
             else:
                 files, entry = w.upload_render(info)
                 w.cloud.catalog_add([entry])
+                _link("render", info["key"])
                 out[i] = {**r, "status": "done", "key": info["key"], "png": f"data/skybox/{info['png']}",
                           "files": files}
         except Exception as e:  # noqa: BLE001 - one tile must not stop the batch
@@ -416,6 +440,7 @@ def run_export(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
         prog.set("upload", "S3")
         s3key = f"members/exports/{jid}/{key}.fits"
         w.upload(p, s3key)
+        _link("fits", key)
         return {"files": [{"name": p.name, "s3_key": s3key, "bytes": p.stat().st_size}], "render_key": key,
                 "wcs": res.get("wcs")}
 
@@ -444,6 +469,7 @@ def run_export(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
             key = f"members/exports/{jid}/{p.name}"
             w.upload(p, key)
             files.append({"name": p.name, "s3_key": key, "bytes": p.stat().st_size})
+        _link_export(jid, out_dir)                 # before the directory goes: footprint and thumbnail now
         return {"files": files, "size_px": res.get("size")}
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)   # the S3 copy is the result; no copy stays on tank
@@ -461,6 +487,7 @@ def run_composite(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
     files, entry = w.upload_render({**info, "request": base.get("request") or {}, "telescope": "composite",
                                     "profile": None, "base": spec["base"], "top": spec["top"]})
     w.cloud.catalog_add([entry])
+    _link("composite", info["key"])
     return {"key": info["key"], "files": files}
 
 
@@ -491,6 +518,7 @@ def run_analyze(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
         s3key = f"members/analysis/{jid}/{name}"
         w.upload(p, s3key)
         files.append({"name": name, "s3_key": s3key, "bytes": p.stat().st_size})
+    _link("analysis", res["analysis_id"])
     return {"files": files, "render_key": key, "analysis_id": res["analysis_id"], "analysis": summary(res),
             "cached": cached}
 

@@ -939,6 +939,9 @@ Resources:
           - Effect: Allow                                       # HEAD of a missing object gives 404, not 403
             Action: s3:ListBucket
             Resource: !GetAtt DataBucket.Arn
+          - Effect: Allow                                       # T2 automatic target links (thumbnails: data/*)
+            Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+            Resource: [!GetAtt TargetsTable.Arn, !Sub "${TargetsTable.Arn}/index/all-updated"]
 
   TargetsApiUser:
     Type: AWS::IAM::User

@@ -43,6 +43,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 
+from . import target_links
 from .config import load_config
 from .manifest import Manifest
 from .skybox import BoxRequest, Progress, daemon_health, local_cells, render_box, snap_request
@@ -52,6 +53,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 CFG = load_config()
 app = FastAPI(title="Roman skybox API", version="0.1")
+# Automatic target links (T2): only when the registry is configured in the environment (api.env).
+target_links.configure(CFG.products_dir, "local",
+                       Path(os.environ.get("ROMAN_TARGETS_OUTBOX", "/var/lib/roman-api/outbox.jsonl")))
 
 # Every request needs the shared secret in the X-RP-Token header (constant-time compare). A browser
 # cannot add a custom header to an <img> or a form, and a cross-origin fetch with one needs a CORS
@@ -123,7 +127,7 @@ def _snapped(req: BoxRequest, snap: bool) -> tuple[BoxRequest, dict | None]:
     return s, (asdict(req) if s != req else None)
 
 
-def _run(job_id: str, req: BoxRequest, work=None) -> None:
+def _run(job_id: str, req: BoxRequest, work=None, link=None) -> None:
     job = JOBS[job_id]
     job["status"] = "running"
     prog: Progress = job["progress"]
@@ -132,6 +136,11 @@ def _run(job_id: str, req: BoxRequest, work=None) -> None:
         job["status"] = job["result"].get("status", "done")
         if prog.stage != job["status"]:  # the stage always ends equal to the final status
             prog.set(job["status"])
+        if job["status"] == "done":      # automatic target links (T2): never fails the job
+            res = job["result"]
+            items = link(res) if link else ([("render", res["key"])] if work is None and res.get("key") else [])
+            for kind, key in items:
+                target_links.notify(kind, key)
     except Exception as e:  # noqa: BLE001
         job["status"] = "error"
         job["error"] = str(e)
@@ -142,13 +151,13 @@ def _run(job_id: str, req: BoxRequest, work=None) -> None:
     job["finished"] = time.time()
 
 
-def _start(req: BoxRequest, requested: dict | None = None, work=None) -> dict:
+def _start(req: BoxRequest, requested: dict | None = None, work=None, link=None) -> dict:
     job_id = uuid.uuid4().hex[:12]
     JOBS[job_id] = {"id": job_id, "status": "queued", "request": asdict(req), "progress": Progress(job=job_id),
                     "created": time.time()}
     if requested is not None:          # the request before grid snapping
         JOBS[job_id]["requested"] = requested
-    POOL.submit(_run, job_id, req, work)
+    POOL.submit(_run, job_id, req, work, link)
     return _job_view(job_id)
 
 
@@ -661,7 +670,7 @@ def render_fits(key: str):
     r = info.get("request") or {}
     req = BoxRequest(ra=r["ra"], dec=r["dec"], width_arcmin=r["width_arcmin"], height_arcmin=r["height_arcmin"],
                      scale_arcsec=r["scale_arcsec"], filters=tuple(r.get("filters") or ()) or None)
-    return _start(req, work=lambda prog: render_fits(CFG, _man(), key, prog))
+    return _start(req, work=lambda prog: render_fits(CFG, _man(), key, prog), link=lambda res: [("fits", key)])
 
 
 RE_HASH = re.compile(r"[0-9a-f]{12}")
@@ -713,7 +722,7 @@ def render_analyze(key: str, body: dict | None = None):
     r = info.get("request") or {}
     req = BoxRequest(ra=r["ra"], dec=r["dec"], width_arcmin=r["width_arcmin"], height_arcmin=r["height_arcmin"],
                      scale_arcsec=r["scale_arcsec"], filters=tuple(r.get("filters") or ()) or None)
-    return _start(req, work=work)
+    return _start(req, work=work, link=lambda res: [("analysis", res["analysis_id"])])
 
 
 @app.get("/files/analysis/{key}/{h}/{name}")
@@ -879,6 +888,7 @@ def composite(body: dict):
                                float(body.get("opacity", 0.7)), str(body.get("mode", "overlay")))
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+    target_links.notify("composite", res["key"])
     return {**res, "png_url": f"/files/{res['png']}"}
 
 
@@ -910,7 +920,7 @@ def _targets_store():
     return _TSTORE["s"]
 
 
-def _target_render_info(kind: str, key: str) -> dict | None:
+def _target_render_info(kind: str, key: str, link: bool = False) -> dict | None:
     """Footprint, filters and programs of a local render, composite, analysis (its render) or export."""
     from .cloud.targets import footprint_from_wcs
 
@@ -924,7 +934,13 @@ def _target_render_info(kind: str, key: str) -> dict | None:
         return None
     req = m.get("request") or {}
     fp = footprint_from_wcs(m.get("wcs") or {})
-    return {"footprint": fp, "filters": req.get("filters"), "programs": m.get("programs")} if fp else None
+    if not fp:
+        return None
+    info = {"footprint": fp, "filters": req.get("filters"), "programs": m.get("programs")}
+    lk = target_links._LINKER.get("l")
+    if lk is not None and link:         # a manual link from here also gets its public thumbnail
+        info["thumb"] = lk.ensure_thumb(kind, key)
+    return info
 
 
 @app.api_route("/targets", methods=["GET", "POST"])
