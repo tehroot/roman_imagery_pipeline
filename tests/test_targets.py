@@ -1,0 +1,341 @@
+"""Target registry T1 (docs/targets-design.md): TargetStore and the shared handler, on moto."""
+
+import json
+
+import boto3
+import moto
+import pytest
+
+from roman_pipeline.cloud import targets as T
+
+OWNER = {"owner": "sub-owner-1111", "admin": False}
+OTHER = {"owner": "sub-other-2222", "admin": False}
+ADMIN = {"owner": "sub-admin-3333", "admin": True}
+WCS_2716 = {"crval": [69.22535535213211, -61.813155555555554], "crpix": [640.5, 384.5],
+            "cdelt": [1.5277777777777777e-05, 1.5277777777777777e-05], "pc": [[-1.0, 0.0], [0.0, 1.0]],
+            "naxis": [1280, 768]}
+
+
+def _corners(w):
+    from roman_pipeline.skybox import tan_inverse_deg
+
+    W, H = w["naxis"]
+    s = w["cdelt"][0]
+    cx, cy = (W - 1) / 2, (H - 1) / 2
+    return [list(tan_inverse_deg(-(x - cx) * s, (y - cy) * s, *w["crval"]))
+            for x, y in ((0, H - 1), (W - 1, H - 1), (W - 1, 0), (0, 0))]
+
+
+WCS_2716["corners_display_order"] = _corners(WCS_2716)
+
+
+class Clock:
+    def __init__(self, t=1_765_500_000.0):
+        self.t = t
+
+    def __call__(self):
+        self.t += 0.01
+        return self.t
+
+
+@pytest.fixture
+def store(monkeypatch):
+    for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "testing",
+                 "AWS_DEFAULT_REGION": "us-east-1", "AWS_CONFIG_FILE": "/dev/null",
+                 "AWS_SHARED_CREDENTIALS_FILE": "/dev/null"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    with moto.mock_aws():
+        s = boto3.Session(region_name="us-east-1")
+        s.client("dynamodb").create_table(
+            TableName="targets", BillingMode="PAY_PER_REQUEST",
+            AttributeDefinitions=[{"AttributeName": n, "AttributeType": t} for n, t in
+                                  (("pk", "S"), ("sk", "S"), ("owner", "S"), ("all", "S"), ("updated", "N"))],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+            GlobalSecondaryIndexes=[
+                {"IndexName": "owner-updated", "Projection": {"ProjectionType": "ALL"},
+                 "KeySchema": [{"AttributeName": "owner", "KeyType": "HASH"},
+                               {"AttributeName": "updated", "KeyType": "RANGE"}]},
+                {"IndexName": "all-updated", "Projection": {"ProjectionType": "ALL"},
+                 "KeySchema": [{"AttributeName": "all", "KeyType": "HASH"},
+                               {"AttributeName": "updated", "KeyType": "RANGE"}]}])
+        st = T.TargetStore("targets", session=s, now=Clock())
+        yield st
+
+
+def render_info(kind, key):
+    if key == "2716747e3c5ccceb":
+        return {"footprint": T.footprint_from_wcs(WCS_2716), "filters": ["F146"], "programs": [1023]}
+    return None
+
+
+def call(store, method, path, caller, body=None, query=None, **kw):
+    parts = [p for p in path.strip("/").split("/") if p][1:]           # after "targets"
+    code, out = T.handle(store, method, parts, query or {}, body, caller, render_info=render_info, **kw)
+    json.dumps(out)                                                      # JSON-safe
+    return code, out
+
+
+def no_subs(out):
+    txt = json.dumps(out)
+    for c in (OWNER, OTHER, ADMIN):
+        assert c["owner"] not in txt, txt[:300]
+
+
+PAIR = {"name": "Interacting pair behind Abell 3266", "position": [69.229706, -61.813353], "primary": "IG",
+        "features": ["bridge", "tail"], "confidence": "probable", "tags": ["behind-A3266"],
+        "components": [{"name": "north", "position": [69.230295, -61.811695]},
+                       {"name": "south", "position": [69.229116, -61.815010]}]}
+
+
+def make(store, caller=OWNER, body=PAIR):
+    call(store, "PUT", "/targets/me", caller, {"licence": "CC-BY-4.0"})
+    code, t = call(store, "POST", "/targets", caller, body)
+    assert code == 201, t
+    return t
+
+
+def test_designation_truncates():
+    assert T.designation(69.229706, -61.813353) == "RJS J043655.12-614848.0"
+    assert T.designation(359.9999999, 89.99999999) == "RJS J235959.99+895959.9"
+    assert T.designation(0.0, -0.0000001) == "RJS J000000.00-000000.0"
+
+
+def test_footprint_from_wcs():
+    f = T.footprint_from_wcs(WCS_2716)
+    assert f["pa"] == pytest.approx(0) and f["width"] == pytest.approx(1280 * 0.055 / 60)
+    bl, br, tr, tl = f["corners"]
+    assert bl[1] < tl[1] and bl[0] > br[0]          # north up; east left (RA larger at the left)
+
+
+def test_licence_first_then_create_and_read(store):
+    code, out = call(store, "POST", "/targets", OWNER, PAIR)
+    assert code == 403 and out["code"] == "licence_required"
+    assert call(store, "GET", "/targets/me", OWNER)[1] == {"contributor_id": None, "licence": None, "accepted_at": None}
+    code, me = call(store, "PUT", "/targets/me", OWNER, {"licence": "CC-BY-4.0"})
+    assert code == 200 and me["contributor_id"].startswith("contributor-") and len(me["contributor_id"]) == 18
+    assert call(store, "PUT", "/targets/me", OWNER, {"licence": "CC-BY-4.0"})[1]["contributor_id"] == me["contributor_id"]
+    assert call(store, "PUT", "/targets/me", OTHER, {"licence": "MIT"})[0] == 400
+    code, t = call(store, "POST", "/targets", OWNER, PAIR)
+    assert code == 201 and t["designation"] == "RJS J043655.12-614848.0" and t["version"] == 1
+    assert t["mine"] and t["can_edit"] and t["owner_display"] == me["contributor_id"] and "owner" not in t
+    code, full = call(store, "GET", f"/targets/{t['id']}", OTHER)
+    assert code == 200 and not full["target"]["mine"] and full["target"]["can_note"]
+    assert [e["type"] for e in full["events"]] == ["created"]
+    no_subs(full)
+
+
+def test_searches(store):
+    t = make(store)
+    ids = lambda r: [x["id"] for x in r[1]["targets"]]  # noqa: E731
+    assert ids(call(store, "GET", "/targets", OTHER, query={"near": "69.2297,-61.8134,0.01"})) == [t["id"]]
+    assert ids(call(store, "GET", "/targets", OTHER, query={"render": "2716747e3c5ccceb"})) == [t["id"]]
+    assert call(store, "GET", "/targets", OTHER, query={"render": "0000000000000000"})[0] == 404
+    assert ids(call(store, "GET", "/targets", OTHER, query={"near": "71.3,-61.8134,0.5"})) == []   # ~1 deg away
+    assert call(store, "GET", "/targets", OTHER, query={"near": "69,-61,2"})[0] == 400
+    assert call(store, "GET", "/targets", OTHER, query={"poly": "10,0,12.5,0,12.5,1,10,1"})[0] == 400
+    r = call(store, "GET", "/targets", OTHER, query={"visible": "1"})
+    assert ids(r) == [t["id"]] and r[1]["next"] is None and set(r[1]["targets"][0]) >= {"designation", "mine", "can_edit"}
+    assert ids(call(store, "GET", "/targets", OWNER, query={"mine": "1"})) == [t["id"]]
+    assert ids(call(store, "GET", "/targets", OTHER, query={"mine": "1"})) == []
+
+
+def test_ra_zero_and_pole_targets(store):
+    a = make(store, body={"polygon": [[359.95, 10.0], [0.05, 10.0], [0.05, 10.1], [359.95, 10.1]], "primary": "G"})
+    b = make(store, body={"position": [123.0, 89.7], "primary": "*"})
+    q = lambda **k: [x["id"] for x in call(store, "GET", "/targets", OTHER, query=k)[1]["targets"]]  # noqa: E731
+    assert q(near="0.0,10.05,0.01") == [a["id"]]
+    assert q(poly="359.99,10.04,0.01,10.04,0.01,10.06,359.99,10.06") == [a["id"]]
+    assert q(near="303.0,89.7,0.7") == [b["id"]]                 # across the pole
+    assert q(poly="0,89.5,90,89.5,180,89.5,270,89.5") == [b["id"]]
+
+
+def test_patch_rights_version_and_events(store):
+    t = make(store)
+    code, out = call(store, "PATCH", f"/targets/{t['id']}", OWNER, {"version": 1, "status": "documented",
+                                                                    "features": ["bridge", "stream"]})
+    assert code == 200 and out["target"]["version"] == 2 and {e["type"] for e in out["events"]} == {"status", "classification"}
+    code, stale = call(store, "PATCH", f"/targets/{t['id']}", OWNER, {"version": 1, "name": "x"})
+    assert code == 409 and stale["current"]["version"] == 2
+    evs = call(store, "GET", f"/targets/{t['id']}", OWNER)[1]["events"]
+    assert len(evs) == 3 and all(e["type"] != "edited" for e in evs)          # nothing from the stale write
+    make(store, OTHER, {"position": [1.0, 1.0], "primary": "G"})
+    assert call(store, "PATCH", f"/targets/{t['id']}", OTHER, {"version": 2, "name": "mine now"})[0] == 403
+    call(store, "PUT", "/targets/me", ADMIN, {"licence": "CC-BY-4.0"})
+    assert call(store, "PATCH", f"/targets/{t['id']}", ADMIN, {"version": 2, "name": "spam"})[0] == 403
+    code, out = call(store, "PATCH", f"/targets/{t['id']}", ADMIN,
+                     {"version": 2, "status": "closed", "close_reason": "not_of_interest"})
+    assert code == 200 and out["target"]["status"] == "closed"
+    assert call(store, "PATCH", f"/targets/{t['id']}", OWNER,
+                {"version": 3, "status": "closed", "close_reason": "bored"})[0] == 400
+    for bad in ({"primary": "XX"}, {"features": ["art_seam"]}, {"lens_grade": "A"}, {"tags": ["a b"]},
+                {"polygon": [[0, 0], [1, 1]]}, {"owner": "x"}):
+        assert call(store, "PATCH", f"/targets/{t['id']}", OWNER, {"version": 3, **bad})[0] == 400, bad
+
+
+def test_notes_hide_links_checks(store):
+    t = make(store)
+    call(store, "PUT", "/targets/me", OTHER, {"licence": "CC-BY-4.0"})
+    call(store, "PUT", "/targets/me", ADMIN, {"licence": "CC-BY-4.0"})
+    code, note = call(store, "POST", f"/targets/{t['id']}/notes", OTHER, {"text": "LEDA 127174 is foreground."})
+    assert code == 201 and note["type"] == "note"
+    assert call(store, "POST", f"/targets/{t['id']}/notes/{note['event']}/hide", OTHER, {"reason": "x"})[0] == 403
+    code, h = call(store, "POST", f"/targets/{t['id']}/notes/{note['event']}/hide", ADMIN, {"reason": "test"})
+    assert code == 200 and h["type"] == "note_hidden"
+    assert call(store, "POST", f"/targets/{t['id']}/notes/{note['event']}/hide", ADMIN, {"reason": "again"})[0] == 409
+    ev_m = next(e for e in call(store, "GET", f"/targets/{t['id']}", OWNER)[1]["events"] if e["type"] == "note")
+    ev_a = next(e for e in call(store, "GET", f"/targets/{t['id']}", ADMIN)[1]["events"] if e["type"] == "note")
+    assert ev_m["data"]["text"] is None and ev_m["hidden"]["reason"] == "test"
+    assert ev_a["data"]["text"] == "LEDA 127174 is foreground."            # the text stays in the table
+    # links: owner and other member add; other member removes own manual link only; admin not
+    code, ln = call(store, "POST", f"/targets/{t['id']}/links", OWNER, {"kind": "render", "key": "2716747e3c5ccceb"},
+                    where="local")
+    assert code == 201 and ln["where"] == ["local"] and ln["footprint"]["corners"] and ln["can_remove"]
+    assert call(store, "POST", f"/targets/{t['id']}/links", OWNER, {"kind": "render", "key": "2716747e3c5ccceb"})[0] == 409
+    code, ln2 = call(store, "POST", f"/targets/{t['id']}/links", OTHER,
+                     {"kind": "analysis", "key": "2716747e3c5ccceb/6aa563026824", "region": "stream_ridge"})
+    assert code == 201 and ln2["region"] == "stream_ridge"
+    assert call(store, "POST", f"/targets/{t['id']}/links", ADMIN, {"kind": "render", "key": "96dd376d58ff0bc0"})[0] == 403
+    assert call(store, "DELETE", f"/targets/{t['id']}/links/render/2716747e3c5ccceb", OTHER)[0] == 403
+    assert call(store, "DELETE", f"/targets/{t['id']}/links/analysis/2716747e3c5ccceb/6aa563026824", OTHER)[0] == 200
+    code, again = call(store, "POST", f"/targets/{t['id']}/links", OWNER,
+                       {"kind": "analysis", "key": "2716747e3c5ccceb/6aa563026824"}, where="cloud")
+    assert code == 201 and again["removed"] is False                      # a removed link can come back
+    for bad in ({"kind": "render", "key": "zz"}, {"kind": "x", "key": "a"},
+                {"kind": "render", "key": "2716747e3c5ccceb", "region": "r"}):
+        assert call(store, "POST", f"/targets/{t['id']}/links", OWNER, bad)[0] == 400
+    code, ck = call(store, "POST", f"/targets/{t['id']}/checks", OTHER,
+                    {"service": "SIMBAD", "mirror": "Harvard", "status": "no_match",
+                     "query": {"ra": 69.2297, "dec": -61.8134, "radius_arcsec": 10}})
+    assert code == 201 and ck["manual"] and ck["status"] == "no_match"
+    full = call(store, "GET", f"/targets/{t['id']}", OTHER)[1]
+    assert len(full["links"]) == 2 and len(full["checks"]) == 1
+    types = [e["type"] for e in full["events"]]
+    assert types.count("linked") == 3 and "unlinked" in types and "check" in types
+    no_subs(full)
+    no_subs(call(store, "GET", f"/targets/{t['id']}", ADMIN)[1])
+
+
+def test_limits_rate_count_events(store):
+    t = make(store)
+    store.now = lambda: 1_765_600_000.0                      # one minute
+    codes = [call(store, "POST", f"/targets/{t['id']}/notes", OWNER, {"text": f"n{i}"})[0] for i in range(61)]
+    assert codes[:60] == [201] * 60 and codes[60] == 429
+    store.now = Clock(1_765_700_000.0)
+    store.table.put_item(Item={"pk": f"u#{OWNER['owner']}", "sk": "count", "n": 2000})
+    assert call(store, "POST", "/targets", OWNER, PAIR)[0] == 429
+    store.table.update_item(Key={"pk": f"t#{t['id']}", "sk": "meta"}, UpdateExpression="SET n_events = :n",
+                            ExpressionAttributeValues={":n": 5000})
+    assert call(store, "POST", f"/targets/{t['id']}/notes", OWNER, {"text": "one more"})[0] == 429
+    # events paging
+    code, p1 = call(store, "GET", f"/targets/{t['id']}/events", OWNER, query={"limit": "25"})
+    code, p2 = call(store, "GET", f"/targets/{t['id']}/events", OWNER, query={"limit": "25", "cursor": p1["next"]})
+    assert code == 200 and len(p1["events"]) == 25 and len(p2["events"]) == 25
+    assert p1["events"][-1]["time"] >= p2["events"][0]["time"]
+
+
+def test_vocab_gate_and_unconfigured(store):
+    code, v = call(store, "GET", "/targets/vocab", OWNER)
+    assert code == 200 and any(p["code"] == "IG" for p in v["primary"]) and v["limits"]["writes_per_minute"] == 60
+    code, v = call(store, "GET", "/targets/vocab", OWNER, vocab_public=False)
+    assert code == 503 and v["code"] == "vocab_pending"
+    assert T.handle(None, "GET", [], {}, None, OWNER)[0] == 503
+    bad = T.TargetStore("no-such-table", session=boto3.Session(region_name="us-east-1"))
+    assert T.handle(bad, "GET", [], {}, None, OWNER)[0] == 503
+
+
+# --- the two entry points: the API Lambda and the local API ------------------------------------------
+
+def test_lambda_routes(store, monkeypatch):
+    from roman_pipeline.cloud import api
+    from roman_pipeline.cloud.aws import Cloud
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket="roman-test-targets")
+    s3.put_object(Bucket="roman-test-targets", Key="data/skybox/2716747e3c5ccceb.json",
+                  Body=json.dumps({"wcs": WCS_2716, "request": {"filters": ["F146"]}, "programs": [1023]}).encode())
+    monkeypatch.setattr(api, "_CLOUD", Cloud("jobs", "roman-test-targets", session=boto3.Session(region_name="us-east-1")))
+    monkeypatch.setattr(api, "_TSTORE", store)
+    monkeypatch.setenv("ROMAN_TARGETS_TABLE", "targets")
+
+    def lam(method, path, claims=None, body=None, query=None):
+        e = {"rawPath": path, "requestContext": {"http": {"method": method}}}
+        if claims:
+            e["requestContext"]["authorizer"] = {"jwt": {"claims": claims}}
+        if body is not None:
+            e["body"] = json.dumps(body)
+        if query:
+            e["queryStringParameters"] = query
+        r = api.handler(e)
+        return r["statusCode"], json.loads(r["body"])
+
+    member = {"sub": OWNER["owner"], "email": "m@example.org", "cognito:groups": "[members]"}
+    assert lam("GET", "/api/targets")[0] == 401
+    assert lam("GET", "/api/targets", {"sub": "x", "cognito:groups": "[]"})[0] == 403
+    assert lam("GET", "/api/targets/vocab", member) == (503, lam("GET", "/api/targets/vocab", member)[1])
+    assert lam("GET", "/api/targets/vocab", member)[1]["code"] == "vocab_pending"      # not approved yet
+    assert lam("PUT", "/api/targets/me", member, {"licence": "CC-BY-4.0"})[0] == 200
+    code, t = lam("POST", "/api/targets", member, PAIR)
+    assert code == 201 and "m@example.org" not in json.dumps(t)
+    code, r = lam("GET", "/api/targets", member, query={"render": "2716747e3c5ccceb"})
+    assert code == 200 and [x["id"] for x in r["targets"]] == [t["id"]]
+    code, ln = lam("POST", f"/api/targets/{t['id']}/links", member, {"kind": "analysis",
+                                                                     "key": "2716747e3c5ccceb/6aa563026824"})
+    assert code == 201 and ln["where"] == ["cloud"] and ln["filters"] == ["F146"]
+    assert lam("DELETE", f"/api/targets/{t['id']}/links/analysis/2716747e3c5ccceb/6aa563026824", member)[0] == 200
+    assert lam("POST", "/api/targets", member, None)[0] == 400                   # no body: no position
+    r = api.handler({"rawPath": "/api/targets", "requestContext": {"http": {"method": "POST"},
+                     "authorizer": {"jwt": {"claims": member}}}, "body": "x" * 70000})
+    assert r["statusCode"] == 413
+
+
+def test_local_routes(store, monkeypatch):
+    import anyio
+
+    from roman_pipeline import server
+
+    tok = "test-token-0123456789abcdef"
+    monkeypatch.setattr(server, "_API_TOKEN", tok)
+    monkeypatch.setattr(server, "_target_render_info", render_info)
+
+    def local(method, path, body=None, query="", token=tok):
+        raw = json.dumps(body).encode() if body is not None else b""
+        hdr = [(b"x-rp-token", token.encode())] + ([(b"content-type", b"application/json")] if raw else [])
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
+                 "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": query.encode(),
+                 "root_path": "", "server": ("t", 80), "client": ("127.0.0.1", 5), "headers": hdr}
+        out = {"status": None, "body": b""}
+
+        async def receive():
+            return {"type": "http.request", "body": raw, "more_body": False}
+
+        async def send(m):
+            if m["type"] == "http.response.start":
+                out["status"] = m["status"]
+            elif m["type"] == "http.response.body":
+                out["body"] += m.get("body", b"")
+
+        anyio.run(server.app, scope, receive, send)
+        return out["status"], json.loads(out["body"] or b"null")
+
+    assert local("GET", "/targets", token="wrong")[0] == 401
+    for k in ("ROMAN_TARGETS_TABLE", "ROMAN_LOCAL_OWNER", "ROMAN_TARGETS_KEY_ID", "ROMAN_TARGETS_KEY_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(server, "_TSTORE", {})
+    code, out = local("GET", "/targets")
+    assert code == 503 and out["code"] == "not_configured"
+    assert local("GET", "/targets/vocab")[0] == 200                        # local: the codes for development
+    for k, v in {"ROMAN_TARGETS_TABLE": "targets", "ROMAN_LOCAL_OWNER": OWNER["owner"], "ROMAN_TARGETS_KEY_ID": "k",
+                 "ROMAN_TARGETS_KEY_SECRET": "s"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(server, "_TSTORE", {"s": store})
+    assert local("PUT", "/targets/me", {"licence": "CC-BY-4.0"})[0] == 200
+    code, t = local("POST", "/targets", PAIR)
+    assert code == 201 and t["mine"]
+    code, r = local("GET", "/targets", query="render=2716747e3c5ccceb")
+    assert code == 200 and [x["id"] for x in r["targets"]] == [t["id"]]
+    code, out = local("PATCH", f"/targets/{t['id']}", {"version": 1, "status": "documented"})
+    assert code == 200 and out["target"]["version"] == 2
+    code, ln = local("POST", f"/targets/{t['id']}/links", {"kind": "render", "key": "2716747e3c5ccceb"})
+    assert code == 201 and ln["where"] == ["local"]
+    assert local("GET", "/targets/zzzz")[0] == 404

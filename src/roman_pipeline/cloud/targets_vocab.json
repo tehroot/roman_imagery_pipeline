@@ -1,0 +1,460 @@
+{
+ "version": "0.1",
+ "approved": false,
+ "note": "Codes per docs/targets-design.md section 5. Feature definitions and sources are pending the owner's review; until 'approved' is true, GET /targets/vocab answers 503 (code vocab_pending). Codes are never renamed or removed, only marked deprecated.",
+ "primary": [
+  {
+   "code": "G",
+   "name": "Galaxy",
+   "group": "extragalactic",
+   "simbad": "G",
+   "deprecated": false
+  },
+  {
+   "code": "IG",
+   "name": "Interacting galaxies",
+   "group": "extragalactic",
+   "simbad": "IG",
+   "deprecated": false
+  },
+  {
+   "code": "PaG",
+   "name": "Pair of galaxies",
+   "group": "extragalactic",
+   "simbad": "PaG",
+   "deprecated": false
+  },
+  {
+   "code": "GrG",
+   "name": "Group of galaxies",
+   "group": "extragalactic",
+   "simbad": "GrG",
+   "deprecated": false
+  },
+  {
+   "code": "CGG",
+   "name": "Compact group of galaxies",
+   "group": "extragalactic",
+   "simbad": "CGG",
+   "deprecated": false
+  },
+  {
+   "code": "ClG",
+   "name": "Cluster of galaxies",
+   "group": "extragalactic",
+   "simbad": "ClG",
+   "deprecated": false
+  },
+  {
+   "code": "PCG",
+   "name": "Proto-cluster of galaxies",
+   "group": "extragalactic",
+   "simbad": "PCG",
+   "deprecated": false
+  },
+  {
+   "code": "BiC",
+   "name": "Brightest galaxy in a cluster",
+   "group": "extragalactic",
+   "simbad": "BiC",
+   "deprecated": false
+  },
+  {
+   "code": "LSB",
+   "name": "Low-surface-brightness galaxy",
+   "group": "extragalactic",
+   "simbad": "LSB",
+   "deprecated": false
+  },
+  {
+   "code": "bCG",
+   "name": "Blue compact galaxy",
+   "group": "extragalactic",
+   "simbad": "bCG",
+   "deprecated": false
+  },
+  {
+   "code": "gLS",
+   "name": "Gravitational lens system",
+   "group": "extragalactic",
+   "simbad": "gLS",
+   "deprecated": false
+  },
+  {
+   "code": "LeG",
+   "name": "Gravitationally lensed image of a galaxy",
+   "group": "extragalactic",
+   "simbad": "LeG",
+   "deprecated": false
+  },
+  {
+   "code": "LeQ",
+   "name": "Gravitationally lensed image of a quasar",
+   "group": "extragalactic",
+   "simbad": "LeQ",
+   "deprecated": false
+  },
+  {
+   "code": "*",
+   "name": "Star",
+   "group": "galactic",
+   "simbad": "*",
+   "deprecated": false
+  },
+  {
+   "code": "**",
+   "name": "Double or multiple star",
+   "group": "galactic",
+   "simbad": "**",
+   "deprecated": false
+  },
+  {
+   "code": "BD*",
+   "name": "Brown dwarf",
+   "group": "galactic",
+   "simbad": "BD*",
+   "deprecated": false
+  },
+  {
+   "code": "Y*O",
+   "name": "Young stellar object",
+   "group": "galactic",
+   "simbad": "Y*O",
+   "deprecated": false
+  },
+  {
+   "code": "HH",
+   "name": "Herbig-Haro object",
+   "group": "galactic",
+   "simbad": "HH",
+   "deprecated": false
+  },
+  {
+   "code": "Cl*",
+   "name": "Cluster of stars",
+   "group": "galactic",
+   "simbad": "Cl*",
+   "deprecated": false
+  },
+  {
+   "code": "GlC",
+   "name": "Globular cluster",
+   "group": "galactic",
+   "simbad": "GlC",
+   "deprecated": false
+  },
+  {
+   "code": "OpC",
+   "name": "Open cluster",
+   "group": "galactic",
+   "simbad": "OpC",
+   "deprecated": false
+  },
+  {
+   "code": "As*",
+   "name": "Association of stars",
+   "group": "galactic",
+   "simbad": "As*",
+   "deprecated": false
+  },
+  {
+   "code": "St*",
+   "name": "Stellar stream",
+   "group": "galactic",
+   "simbad": "St*",
+   "deprecated": false
+  },
+  {
+   "code": "PN",
+   "name": "Planetary nebula",
+   "group": "galactic",
+   "simbad": "PN",
+   "deprecated": false
+  },
+  {
+   "code": "HII",
+   "name": "HII region",
+   "group": "galactic",
+   "simbad": "HII",
+   "deprecated": false
+  },
+  {
+   "code": "SFR",
+   "name": "Star-forming region",
+   "group": "galactic",
+   "simbad": "SFR",
+   "deprecated": false
+  },
+  {
+   "code": "SNR",
+   "name": "Supernova remnant",
+   "group": "galactic",
+   "simbad": "SNR",
+   "deprecated": false
+  },
+  {
+   "code": "DNe",
+   "name": "Dark cloud (nebula)",
+   "group": "galactic",
+   "simbad": "DNe",
+   "deprecated": false
+  },
+  {
+   "code": "RNe",
+   "name": "Reflection nebula",
+   "group": "galactic",
+   "simbad": "RNe",
+   "deprecated": false
+  },
+  {
+   "code": "GNe",
+   "name": "Nebula",
+   "group": "galactic",
+   "simbad": "GNe",
+   "deprecated": false
+  },
+  {
+   "code": "bub",
+   "name": "Bubble",
+   "group": "galactic",
+   "simbad": "bub",
+   "deprecated": false
+  },
+  {
+   "code": "err",
+   "name": "Not an object (error, artefact)",
+   "group": "artefact",
+   "simbad": "err",
+   "deprecated": false
+  }
+ ],
+ "features": [
+  {
+   "code": "tail",
+   "name": "Tidal tail",
+   "family": "tidal",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "stream",
+   "name": "Tidal stream",
+   "family": "tidal",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "shell",
+   "name": "Shell",
+   "family": "tidal",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "plume",
+   "name": "Plume or fan",
+   "family": "tidal",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "bridge",
+   "name": "Bridge",
+   "family": "tidal",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "ring",
+   "name": "Ring",
+   "family": "galaxy_zoo",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "lens_arc",
+   "name": "Lens or arc",
+   "family": "galaxy_zoo",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "dust_lane",
+   "name": "Dust lane",
+   "family": "galaxy_zoo",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "irregular",
+   "name": "Irregular",
+   "family": "galaxy_zoo",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "major_disturbance",
+   "name": "Major disturbance",
+   "family": "galaxy_zoo",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "minor_disturbance",
+   "name": "Minor disturbance",
+   "family": "galaxy_zoo",
+   "group": null,
+   "only_with_primary": null,
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "art_persistence",
+   "name": "Detector persistence",
+   "family": "artefact",
+   "group": "artefact",
+   "only_with_primary": [
+    "err"
+   ],
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "art_bright_star",
+   "name": "Bright-star spikes, halo or ghost",
+   "family": "artefact",
+   "group": "artefact",
+   "only_with_primary": [
+    "err"
+   ],
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "art_trail",
+   "name": "Trail",
+   "family": "artefact",
+   "group": "artefact",
+   "only_with_primary": [
+    "err"
+   ],
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "art_seam",
+   "name": "Mosaic seam or skycell edge",
+   "family": "artefact",
+   "group": "artefact",
+   "only_with_primary": [
+    "err"
+   ],
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "art_detector",
+   "name": "Detector defect",
+   "family": "artefact",
+   "group": "artefact",
+   "only_with_primary": [
+    "err"
+   ],
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  },
+  {
+   "code": "art_other",
+   "name": "Other artefact",
+   "family": "artefact",
+   "group": "artefact",
+   "only_with_primary": [
+    "err"
+   ],
+   "definition": null,
+   "source": null,
+   "deprecated": false
+  }
+ ],
+ "max_features": 3,
+ "confidence": [
+  {
+   "code": "candidate",
+   "guidance": "Seen in imagery only."
+  },
+  {
+   "code": "probable",
+   "guidance": "A measurement supports it, for example a region excess above 5 sigma that also stays above 5x its background_systematic, or two photo-z values that agree."
+  },
+  {
+   "code": "confirmed",
+   "guidance": "A spectrum or a refereed publication supports it."
+  }
+ ],
+ "lens_grades": {
+  "codes": [
+   "A",
+   "B",
+   "C"
+  ],
+  "names": {
+   "A": "definite",
+   "B": "probable",
+   "C": "possible"
+  },
+  "only_with_primary": [
+   "gLS",
+   "LeG",
+   "LeQ"
+  ]
+ },
+ "statuses": [
+  "new",
+  "in_analysis",
+  "documented",
+  "closed"
+ ],
+ "close_reasons": [
+  "known_object",
+  "artefact",
+  "not_of_interest",
+  "published",
+  "duplicate"
+ ]
+}

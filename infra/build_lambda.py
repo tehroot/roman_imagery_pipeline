@@ -1,4 +1,5 @@
-"""Build the API Lambda zip: roman_pipeline/__init__.py and roman_pipeline/cloud/*.py except worker.py.
+"""Build the API Lambda zip: roman_pipeline/__init__.py, roman_pipeline/cloud/*.py except worker.py,
+and roman_pipeline/cloud/*.json.
 
 Reproducible: sorted entries, fixed timestamps and modes, so the same source gives the same
 bytes (and the same SHA-256) on a Mac and in GitHub Actions. The Lambda runtime has boto3;
@@ -24,6 +25,7 @@ def files() -> list[Path]:
     pkg = SRC / "roman_pipeline"
     # worker.py runs on the C240 and imports the pipeline: not part of the Lambda.
     out = [pkg / "__init__.py"] + sorted(p for p in (pkg / "cloud").glob("*.py") if p.name != "worker.py")
+    out += sorted((pkg / "cloud").glob("*.json"))      # data files of the cloud code (targets_vocab.json)
     missing = [p for p in out if not p.is_file()]
     if missing:
         sys.exit(f"missing: {missing}")

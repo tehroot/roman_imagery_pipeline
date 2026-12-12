@@ -38,7 +38,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 
 import anyio
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
@@ -85,7 +85,7 @@ app.add_middleware(GZipMiddleware, minimum_size=4096,
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.30\.0\.\d{1,3})(:\d+)?$",
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -880,3 +880,62 @@ def composite(body: dict):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {**res, "png_url": f"/files/{res['png']}"}
+
+
+# --- target registry, T1 (docs/targets-design.md) -------------------------------------------------
+# The records live in the cloud table (owner decision D1). Every local write acts as ROMAN_LOCAL_OWNER
+# (D5, accepted risk). Settings in /etc/roman/api.env: ROMAN_TARGETS_TABLE, ROMAN_LOCAL_OWNER (Cognito
+# sub), ROMAN_LOCAL_ADMIN ("1" = the owner is an admin), ROMAN_TARGETS_KEY_ID / ROMAN_TARGETS_KEY_SECRET
+# (the IAM key of the local API: this table and the thumbnail path only). Missing: 503 not_configured.
+# Cloud down: 503 (D6; no local queue, no stale cache). Plain def: boto3 blocks.
+_TSTORE: dict = {}
+
+
+def _targets_store():
+    table, owner = os.environ.get("ROMAN_TARGETS_TABLE"), os.environ.get("ROMAN_LOCAL_OWNER")
+    kid, secret = os.environ.get("ROMAN_TARGETS_KEY_ID"), os.environ.get("ROMAN_TARGETS_KEY_SECRET")
+    if not (table and owner and kid and secret):
+        return None
+    if "s" not in _TSTORE:
+        import boto3
+        from botocore.config import Config as BotoConfig
+
+        from .cloud.targets import TargetStore
+
+        sess = boto3.Session(aws_access_key_id=kid, aws_secret_access_key=secret, region_name="us-east-1")
+        # account_id_endpoint_mode disabled: dynamodb.us-east-1.amazonaws.com, the name the LAB allow-list has
+        cfg = BotoConfig(connect_timeout=5, read_timeout=10, retries={"mode": "standard", "max_attempts": 2},
+                         account_id_endpoint_mode="disabled")
+        _TSTORE["s"] = TargetStore(table, session=sess, client_config=cfg)
+    return _TSTORE["s"]
+
+
+def _target_render_info(kind: str, key: str) -> dict | None:
+    """Footprint, filters and programs of a local render, composite, analysis (its render) or export."""
+    from .cloud.targets import footprint_from_wcs
+
+    if kind == "export":
+        p = CFG.products_dir / "exports" / key / "meta.json"
+    else:
+        p = CFG.products_dir / "skybox" / f"{key.split('/')[0]}.json"
+    try:
+        m = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    req = m.get("request") or {}
+    fp = footprint_from_wcs(m.get("wcs") or {})
+    return {"footprint": fp, "filters": req.get("filters"), "programs": m.get("programs")} if fp else None
+
+
+@app.api_route("/targets", methods=["GET", "POST"])
+@app.api_route("/targets/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+def targets_route(request: Request, rest: str = "", body: dict | None = Body(None)):
+    """The target routes of docs/targets-design.md section 10.1, the same answers as /api/targets on the
+    site (one handler: cloud/targets.handle)."""
+    from .cloud.targets import handle
+
+    caller = {"owner": os.environ.get("ROMAN_LOCAL_OWNER", ""), "admin": os.environ.get("ROMAN_LOCAL_ADMIN") == "1"}
+    parts = [x for x in rest.split("/") if x]
+    code, out = handle(_targets_store(), request.method, parts, dict(request.query_params), body, caller,
+                       render_info=_target_render_info, where="local", vocab_public=True)
+    return JSONResponse(status_code=code, content=out, headers={"Cache-Control": "no-store"})

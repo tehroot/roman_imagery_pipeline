@@ -6,6 +6,7 @@ Routes (CloudFront sends /api/* here; the JWT authorizer guards all but health):
   GET  /api/jobs/{id}             one job (owner or admin)
   POST /api/jobs/{id}/cancel
   GET  /api/me                    the caller: sub, email, groups, member, tier and its limits
+  *    /api/targets...            the target registry (members; cloud/targets.py, docs/targets-design.md)
   GET  /api/health                public: {"ok", "status": "online"|"offline", "public": "open"|"busy"|"closed"}
   POST /api/public/jobs           no login: a public skybox render (local data only); 202 view + "token" (once)
   GET  /api/public/jobs/{id}      header X-Job-Token; a wrong or missing token gives 404
@@ -276,6 +277,53 @@ def handler(event: dict, context=None) -> dict:
         return _resp(500, {"error": f"internal error ({type(e).__name__})"})
 
 
+_TSTORE = None
+
+
+def _target_render_info(kind: str, key: str) -> dict | None:
+    """Footprint of a cloud render or composite (its JSON in data/skybox/); None if S3 has none."""
+    from .targets import footprint_from_wcs
+
+    if kind not in ("render", "fits", "composite", "analysis"):
+        return None
+    c = cloud()
+    try:
+        o = c.s3.get_object(Bucket=c.bucket, Key=f"data/skybox/{key.split('/')[0]}.json")
+        m = json.loads(o["Body"].read())
+    except Exception:  # noqa: BLE001 - missing or unreadable: no footprint
+        return None
+    fp = footprint_from_wcs(m.get("wcs") or {})
+    return {"footprint": fp, "filters": (m.get("request") or {}).get("filters"), "programs": m.get("programs")} \
+        if fp else None
+
+
+def _targets(event: dict, method: str, rest: list[str]) -> dict:
+    """/api/targets*: members only (docs/targets-design.md 10.2); one handler with the local API."""
+    global _TSTORE
+    from .targets import TargetStore, handle
+
+    who = _caller(event)
+    if who is None:
+        return _resp(401, {"error": "login required"})
+    if not who["member"]:
+        return _resp(403, {"error": "your account is not in the members group"})
+    raw = event.get("body") or ""
+    if event.get("isBase64Encoded") and raw:
+        raw = base64.b64decode(raw).decode()
+    if len(raw) > 64 * 1024:
+        return _resp(413, {"error": "request too large"})
+    try:
+        body = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return _resp(400, {"error": "body must be JSON"})
+    if _TSTORE is None and os.environ.get("ROMAN_TARGETS_TABLE"):
+        _TSTORE = TargetStore(os.environ["ROMAN_TARGETS_TABLE"], region=os.environ.get("AWS_REGION", "us-east-1"))
+    code, out = handle(_TSTORE, method, rest, event.get("queryStringParameters") or {}, body,
+                       {"owner": who["sub"], "admin": who["admin"]}, render_info=_target_render_info,
+                       where="cloud", vocab_public=False)
+    return _resp(code, out)
+
+
 def _route(event: dict) -> dict:
     if not _origin_ok(event):
         return _resp(403, {"error": "forbidden"})
@@ -303,6 +351,8 @@ def _route(event: dict) -> dict:
                            "groups": sorted(_groups(claims)), "member": who["member"],
                            "tier": ("trusted" if who["trusted"] else "member") if who["member"] else None,
                            "limits": _tier(who) if who["member"] else None})
+    if parts[:2] == ["api", "targets"]:
+        return _targets(event, method, parts[2:])
     if parts[:2] != ["api", "jobs"]:
         return _resp(404, {"error": "not found"})
     who = _caller(event)
