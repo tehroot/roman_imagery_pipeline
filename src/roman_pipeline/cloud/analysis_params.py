@@ -8,7 +8,7 @@ import json
 import math
 
 ANALYSIS_VERSION = "1"        # part of the cache key: a changed method gives new results
-FILES = ("result.json", "sb_map.png", "sources.ecsv", "segm.fits")
+FILES = ("result.json", "sb_map.png", "sources.ecsv", "segm.fits", "sb_figure.png")
 DEFAULTS = {"nsigma": 1.5, "npixels": 5, "deblend": False, "n_apertures": 2000, "aperture_min_valid": 0.8,
             "aperture_arcsec": [0.25, 0.5, 1.0, 2.0, 5.0, 10.0], "smooth_px": 2.0, "block_px": 64,
             "sb_levels": [24.0, 25.0, 26.0, 27.0], "black_mu": 28.5, "white_mu": 21.0, "seed": 0}

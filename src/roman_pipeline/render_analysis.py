@@ -129,6 +129,40 @@ def _smooth_nan(a: np.ndarray, sigma: float) -> np.ndarray:
     return out
 
 
+def bkg_box(H: int, W: int) -> int:
+    """The Background2D box of the detection image and the SB map (px)."""
+    return int(max(32, min(128, min(H, W) // 4)))
+
+
+def subtract_backgrounds(bands: list, H: int, W: int) -> tuple[dict, dict, int]:
+    """Per band: data minus a Background2D (box bkg_box, NaN masked only, exclude_percentile 50).
+    Phase 1 and the SB figure both use this, so the figure shows exactly the data of sb_map.png."""
+    from photutils.background import Background2D, MedianBackground
+
+    subs, bkgs, box = {}, {}, bkg_box(H, W)
+    for f, d, _h in bands:
+        m = ~np.isfinite(d)
+        bk = Background2D(d, box, mask=m, filter_size=3, bkg_estimator=MedianBackground(), exclude_percentile=50)
+        subs[f] = np.where(m, np.nan, d - bk.background)
+        bkgs[f] = bk
+    return subs, bkgs, box
+
+
+def sb_source(subs: dict, filters: list) -> np.ndarray:
+    """The image of the SB map: the one band, or the mean of the bands (NaN where any band is NaN)."""
+    if len(filters) == 1:
+        return subs[filters[0]]
+    nan = np.zeros(subs[filters[0]].shape, bool)
+    for f in filters:
+        nan |= ~np.isfinite(subs[f])
+    return np.where(nan, np.nan, sum(np.nan_to_num(subs[f]) for f in filters) / len(filters))
+
+
+def sb_background_text(box: int) -> str:
+    return (f"Background2D median per band, box {box} px, 3x3 filter of the boxes, no-data pixels masked "
+            "(sources not masked)")
+
+
 def sb_map_png(sub: np.ndarray, params: dict, path: Path) -> dict:
     """The background-subtracted, smoothed image in AB mag/arcsec2 as an RGBA PNG on the render's
     grid and row order (north up, east left: FITS row 0 = south is flipped), no margins; NaN is
@@ -166,7 +200,6 @@ def analyze_render_fits(fits_path: Path, render_info: dict, params: dict, out_di
     from astropy.io import fits
     from astropy.table import Table
     from astropy.wcs import WCS
-    from photutils.background import Background2D, MedianBackground
     from photutils.segmentation import SourceCatalog, deblend_sources, detect_sources, make_2dgaussian_kernel
     from scipy.ndimage import binary_dilation
 
@@ -185,7 +218,10 @@ def analyze_render_fits(fits_path: Path, render_info: dict, params: dict, out_di
     H, W = bands[0][1].shape
     fwhm_px = max(1.5, 0.15 / scale)
     filters = [b[0] for b in bands]
+    import datetime as _dt
+
     result = {"render": render_info.get("key"), "params": params,
+              "created": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "versions": {"analysis": ANALYSIS_VERSION, "photutils": photutils.__version__},
               "units": {"intensity": "MJy/sr", "sb": "AB mag/arcsec2", "mag": "AB", "flux": "uJy"},
               "status": {"fits": "ok", "phase1": "ok", "phase2": "not run", "phase3": "not run"},
@@ -195,13 +231,7 @@ def analyze_render_fits(fits_path: Path, render_info: dict, params: dict, out_di
               "files": list(FILES)}
 
     # Detection on the sum of the background-subtracted bands (one segmentation for all bands).
-    subs, bkgs = {}, {}
-    box = int(max(32, min(128, min(H, W) // 4)))
-    for f, d, _h in bands:
-        m = ~np.isfinite(d)
-        bk = Background2D(d, box, mask=m, filter_size=3, bkg_estimator=MedianBackground(), exclude_percentile=50)
-        subs[f] = np.where(m, np.nan, d - bk.background)
-        bkgs[f] = bk
+    subs, bkgs, box = subtract_backgrounds(bands, H, W)
     nanmask = np.zeros((H, W), bool)
     for f in filters:
         nanmask |= ~np.isfinite(subs[f])
@@ -301,10 +331,9 @@ def analyze_render_fits(fits_path: Path, render_info: dict, params: dict, out_di
     hdr["RENDKEY"] = result["render"] or ""
     fits.PrimaryHDU(seg, hdr).writeto(out_dir / "segm.fits", overwrite=True)
 
-    det_sub = subs[filters[0]] if len(filters) == 1 else np.where(
-        nanmask, np.nan, sum(np.nan_to_num(subs[f]) for f in filters) / len(filters))
-    sb = sb_map_png(det_sub, params, out_dir / "sb_map.png")
+    sb = sb_map_png(sb_source(subs, filters), params, out_dir / "sb_map.png")
     sb["band"] = filters[0] if len(filters) == 1 else "mean of " + "+".join(filters)
+    sb["background"] = sb_background_text(box)
     result["sb_map"] = sb
     for f in filters:
         if "noise" in result["bands"].get(f, {}):
@@ -479,12 +508,18 @@ def run_analysis(products_dir: Path, key: str, info: dict, params: dict, regions
         p1_cached = False
     else:
         p1_cached = True
+    from .sb_figure import ensure_sb_figure
+
     phase1 = json.loads((p1 / "result.json").read_text())
     if not regions:
-        return phase1, p1, p1_cached
+        if prog and not (p1 / "sb_figure.png").exists():
+            prog.set("figure", "SB figure")
+        return ensure_sb_figure(p1, fits_path, info, phase1), p1, p1_cached
     out = products_dir / "analysis" / key / full_hash(params, regions)
     if (out / "result.json").exists():
-        return json.loads((out / "result.json").read_text()), out, True
+        if prog and not (out / "sb_figure.png").exists():
+            prog.set("figure", "SB figure")
+        return ensure_sb_figure(out, fits_path, info, json.loads((out / "result.json").read_text())), out, True
     if prog:
         prog.set("regions", f"{len(regions)} regions")
     res = dict(phase1)
@@ -494,7 +529,10 @@ def run_analysis(products_dir: Path, key: str, info: dict, params: dict, regions
     res["status"] = {**phase1["status"], "phase2": "ok"}
     out.mkdir(parents=True, exist_ok=True)
     for name in FILES:
-        if name != "result.json":
+        if name not in ("result.json", "sb_figure.png"):        # the figure differs: it shows the regions
             _link_or_copy(p1 / name, out / name)
+    (out / "sb_figure.png").unlink(missing_ok=True)
     (out / "result.json").write_text(json.dumps(res, default=float))
-    return res, out, False
+    if prog:
+        prog.set("figure", "SB figure")
+    return ensure_sb_figure(out, fits_path, info, res), out, False

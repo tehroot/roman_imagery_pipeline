@@ -89,8 +89,8 @@ def test_end_to_end_two_bands(tmp_path):
     assert b["noise"]["pixel_rms"] == pytest.approx(0.005, rel=0.15)
     assert b["sources"]["n"] >= 1 and b["depth"]["point_5sigma"] > 20
     assert res["colours"]["pairs"][0]["colour"] == "F158-F213" and res["colours"]["psf_matched"] is False
-    for f in ra.FILES:
-        assert (tmp_path / "out" / f).exists()
+    for f in ra.FILES:                                   # run_analysis makes the figure
+        assert (tmp_path / "out" / f).exists() or f == "sb_figure.png"
     png = Image.open(tmp_path / "out" / "sb_map.png")
     assert png.size == (320, 256) and png.mode == "RGBA"
     assert png.getpixel((5, 255 - 5))[3] == 0                     # the NaN corner (FITS row 0..9) is transparent
@@ -189,3 +189,17 @@ def test_regions_recover_a_faint_stripe(tmp_path):
     assert s["large_model"] == "plane" and s["background_systematic"] >= 0 and s["mu"] is not None
     res2, out2, cached2 = ra.run_analysis(tmp_path, "k", {"key": "k", "wcs": wcs}, params, regions)
     assert cached2 and out2 == out and (out / "segm.fits").exists()
+    # The export figure: made with the result, listed in its files; a stored result without it gets it
+    # on demand (no new analysis).
+    from PIL import Image
+
+    fig = out / "sb_figure.png"
+    assert fig.exists() and "sb_figure.png" in res["files"]
+    w, h = Image.open(fig).size
+    assert w > 1000 and h > 600
+    fig.unlink()
+    res3, _, cached3 = ra.run_analysis(tmp_path, "k", {"key": "k", "wcs": wcs}, params, regions)
+    assert cached3 and fig.exists() and "sb_figure.png" in res3["files"]
+    assert (tmp_path / "analysis" / "k" / ra.params_hash(params) / "sb_figure.png").exists() is False  # phase-1 dir: not asked
+    r1, d1, _ = ra.run_analysis(tmp_path, "k", {"key": "k", "wcs": wcs}, params, [])
+    assert (d1 / "sb_figure.png").exists() and d1 != out
