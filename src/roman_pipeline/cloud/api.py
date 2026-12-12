@@ -251,8 +251,14 @@ def _caller(event: dict) -> dict | None:
 
 
 def _url_for(c):
+    """Member files: a CloudFront signed URL on the site (route /members/*, 1 h) when the signing key is
+    configured, else an S3 presigned URL; public files: their site path."""
+    from . import cfsign
+
     def url(key: str) -> str:
-        return c.presign(key) if key.startswith("members/") else "/" + key
+        if not key.startswith("members/"):
+            return "/" + key
+        return cfsign.signed_member_url(key) if cfsign.configured() else c.presign(key)
     return url
 
 

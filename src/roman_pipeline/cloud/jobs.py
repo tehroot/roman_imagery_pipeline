@@ -15,7 +15,7 @@ import re
 import time
 import uuid
 
-KINDS = ("skybox", "batch", "export", "composite")
+KINDS = ("skybox", "batch", "export", "composite", "analyze")
 FINAL = ("done", "empty", "error", "cancelled")
 STATUSES = ("queued", "running") + FINAL
 TELESCOPES = ("roman", "jwst", "mix")
@@ -38,7 +38,7 @@ PROFILE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 # "max_upload_bytes") into the job item; the worker enforces what the item says.
 MEMBER = {"tier": "member", "jobs_per_day": 50, "active_jobs": 3, "max_budget_gb": 20.0,
           "max_export_side": 16384, "max_upload_bytes": 2 * 10**9,
-          "runtime_s": {"skybox": 600, "composite": 600, "batch": 3600, "export": 3600}}
+          "runtime_s": {"skybox": 600, "composite": 600, "batch": 3600, "export": 3600, "analyze": 600}}
 # Anonymous public renders (owner decisions 2026-12-11): skybox only, local data only (budget 0:
 # no downloads, no MAST partial reads), member box limits, 5 min, the lowest priority.
 PUBLIC = {"tier": "public", "jobs_per_day": 1000, "active_jobs": 20, "max_budget_gb": 0.0,
@@ -75,7 +75,7 @@ def token_ok(item: dict, token: str | None) -> bool:
 
 TRUSTED = {"tier": "trusted", "jobs_per_day": 500, "active_jobs": 10, "max_budget_gb": 100.0,
            "max_export_side": MAX_EXPORT_SIDE, "max_upload_bytes": 25 * 10**9,
-           "runtime_s": {"skybox": 21600, "composite": 21600, "batch": 21600, "export": 21600}}
+           "runtime_s": {"skybox": 21600, "composite": 21600, "batch": 21600, "export": 21600, "analyze": 21600}}
 
 
 def worker_limits(tier: dict, kind: str) -> dict:
@@ -249,6 +249,22 @@ def check_spec(kind: str, spec, limits: dict) -> dict:
         raise JobError("spec must be an object")
     if len(json.dumps(spec, default=str)) > MAX_BODY_BYTES:
         raise JobError(f"spec larger than {MAX_BODY_BYTES} bytes")
+    if kind == "analyze":
+        # Phase 1 of the render analysis (docs/analysis-design.md): a render key and parameters.
+        from .analysis_params import AnalysisError, normalise_params
+
+        if limits.get("tier") == "public":
+            raise JobError("analysis is for members")
+        key = str(spec.get("render", ""))
+        if not KEY_RE.match(key):
+            raise JobError("render must be a render key (16 hex characters)")
+        if spec.get("regions"):
+            raise JobError("regions are not available yet (phase 2)")
+        try:
+            params = normalise_params(spec.get("params"))
+        except AnalysisError as e:
+            raise JobError(str(e)) from None
+        return {"render": key, "params": params}
     if kind == "composite":
         base, top = str(spec.get("base", "")), str(spec.get("top", ""))
         if not (KEY_RE.match(base) and KEY_RE.match(top)):

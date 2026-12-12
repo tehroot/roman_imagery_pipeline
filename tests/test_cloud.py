@@ -919,3 +919,58 @@ def test_write_fits_records_the_render(tmp_path):
     h = fits.getheader(tmp_path / "x.fits", 1)
     assert h["RENDKEY"] == "2716747e3c5ccceb" and h["BUNIT"] == "MJy/sr"
     assert [h["CRPIX1"], h["CRPIX2"]] == RENDER_JSON["wcs"]["crpix"] and h["NAXIS1"] == 1280
+
+
+# --- CloudFront signed member URLs; the analyze job kind ---------------------------------------------
+
+def _rsa_key():
+    crypto = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.rsa")
+    k = crypto.generate_private_key(public_exponent=65537, key_size=2048)
+    nums = k.private_numbers()
+    return k, nums.public_numbers.n, nums.d
+
+
+def test_cloudfront_signature_equals_botocore():
+    from botocore.signers import CloudFrontSigner
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    from roman_pipeline.cloud import cfsign
+
+    k, n, d = _rsa_key()
+    now = 1_800_000_000
+    mine = cfsign.sign_path("members/analysis/j1/result.json", "site.example.org", "KXYZ", n, d, now=now)
+    signer = CloudFrontSigner("KXYZ", lambda m: k.sign(m, padding.PKCS1v15(), hashes.SHA1()))
+    import datetime as dt
+    ref = signer.generate_presigned_url("https://site.example.org/members/analysis/j1/result.json",
+                                        date_less_than=dt.datetime.fromtimestamp(now + cfsign.LIFETIME_S, dt.timezone.utc))
+    assert mine.startswith("/members/analysis/j1/result.json?Expires=")
+    assert mine.split("?", 1)[1] == ref.split("?", 1)[1]                   # identical query: policy, signature, id
+
+
+def test_member_urls_use_cloudfront_when_configured(aws, monkeypatch):
+    from roman_pipeline.cloud import cfsign
+
+    k, n, d = _rsa_key()
+    monkeypatch.setenv("CF_KEY_PAIR_ID", "KXYZ")
+    monkeypatch.setenv("CF_SIGNING_PARAM", "/test/key")
+    monkeypatch.setenv("SITE_DOMAIN", "site.example.org")
+    monkeypatch.setattr(cfsign, "_KEY", {"n": n, "d": d, "t": time.time()})
+    url = api._url_for(aws)("members/exports/j1/x.fits")
+    assert url.startswith("/members/exports/j1/x.fits?Expires=") and "Key-Pair-Id=KXYZ" in url
+    assert api._url_for(aws)("data/skybox/a.png") == "/data/skybox/a.png"
+    monkeypatch.delenv("CF_KEY_PAIR_ID")
+    assert api._url_for(aws)("members/exports/j1/x.fits").startswith("https://roman-test-bucket.s3")  # S3 presign
+
+
+def test_analyze_job_spec(aws):
+    code, v = call("POST", "/api/jobs", MEMBER, {"kind": "analyze", "spec": {"render": "2716747e3c5ccceb",
+                                                                             "params": {"nsigma": 2}}})
+    assert code == 202 and v["kind"] == "analyze" and v["spec"]["params"]["nsigma"] == 2.0
+    assert v["spec"]["params"]["aperture_min_valid"] == 0.8
+    for bad in ({"render": "../x"}, {"render": "2716747e3c5ccceb", "params": {"nsigma": 99}},
+                {"render": "2716747e3c5ccceb", "regions": [[1, 2]]}, {"render": "2716747e3c5ccceb", "params": {"x": 1}}):
+        assert call("POST", "/api/jobs", MEMBER, {"kind": "analyze", "spec": bad})[0] == 400
+    with pytest.raises(jobs.JobError):
+        jobs.check_spec("analyze", {"render": "2716747e3c5ccceb"}, jobs.PUBLIC)
+    assert jobs.worker_limits(jobs.MEMBER, "analyze")["runtime_s"] == 600

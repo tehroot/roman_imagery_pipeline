@@ -40,7 +40,7 @@ BATCH_PARALLEL = 2        # as the local queue (batch.BATCH_PARALLEL)
 HARD_STOP_S = 120         # after the time limit: if the job has not stopped by then, the process exits
 PNG_RE = re.compile(r"^[0-9a-f]{16}\.png$")   # render PNG names (content keys)
 CONTENT_TYPES = {".png": "image/png", ".json": "application/json", ".tif": "image/tiff",
-                 ".fits": "application/fits", ".bin": "application/octet-stream"}
+                 ".fits": "application/fits", ".bin": "application/octet-stream", ".ecsv": "text/plain; charset=utf-8"}
 
 
 def worker_client_config():
@@ -464,4 +464,35 @@ def run_composite(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
     return {"key": info["key"], "files": files}
 
 
-RUNNERS = {"skybox": run_skybox, "batch": run_batch, "export": run_export, "composite": run_composite}
+def run_analyze(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
+    """Phase 1 of the render analysis: the render's FITS (made if missing, through the render path),
+    then render_analysis on the C240 CPU; files to members/analysis/<job id>/, the summary inline."""
+    from ..diskguard import check as disk_check
+    from ..render_analysis import FILES, analyze_render_fits, params_hash, summary
+    from ..skybox import render_fits
+
+    disk_check(w.cfg.root, 0, what="Analyses")
+    key, params = spec["render"], spec["params"]
+    w.fetch_render(key)
+    prog.set("fits", "render FITS")
+    render_fits(w.cfg, w.man(), key, prog)
+    d = w.cfg.products_dir / "skybox"
+    out_dir = w.cfg.products_dir / "analysis" / key / params_hash(params)
+    cached = (out_dir / "result.json").exists()
+    if cached:
+        res = json.loads((out_dir / "result.json").read_text())
+    else:
+        prog.set("analyze", "phase 1 (CPU)")
+        res = analyze_render_fits(d / f"{key}.fits", json.loads((d / f"{key}.json").read_text()), params, out_dir)
+    prog.set("upload", "S3")
+    files = []
+    for name in FILES:
+        p = out_dir / name
+        s3key = f"members/analysis/{jid}/{name}"
+        w.upload(p, s3key)
+        files.append({"name": name, "s3_key": s3key, "bytes": p.stat().st_size})
+    return {"files": files, "render_key": key, "analysis": summary(res), "cached": cached}
+
+
+RUNNERS = {"skybox": run_skybox, "batch": run_batch, "export": run_export, "composite": run_composite,
+           "analyze": run_analyze}

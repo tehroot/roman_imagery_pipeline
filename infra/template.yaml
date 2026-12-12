@@ -81,6 +81,16 @@ Parameters:
     Description: >
       The API Lambda's check of X-Origin-Verify. log: count and log requests without it; enforce:
       refuse them (403). Order: deploy with log, confirm CloudFront sends it, then enforce.
+  CloudFrontSigningPublicKey:
+    Type: String
+    Default: ""
+    Description: >
+      PEM public key for CloudFront signed URLs of the private member files (route /members/*; owner
+      decision 2026-12-11). The private key is in SSM (CfSigningParam) as JSON {"n", "d"}. Empty: no route.
+  CfSigningParam:
+    Type: String
+    Default: /roman-sky/cf-signing-key
+    AllowedPattern: "^/[A-Za-z0-9/_.-]+$"
   PublicJobsPerDay:
     Type: Number
     Default: 1000
@@ -112,6 +122,7 @@ Conditions:
   RegionLockBlock: !Equals [!Ref RegionLockMode, block]
   HasBreaker: !And [!Condition HasWebAcl, !Condition HasBudgetEmail]
   HasOriginSecret: !Not [!Equals [!Ref OriginSecret, ""]]
+  HasSigningKey: !And [!Condition UseCloudFront, !Not [!Equals [!Ref CloudFrontSigningPublicKey, ""]]]
   HasAuthDomain: !And [!Not [!Equals [!Ref AuthDomain, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
 
 Globals:
@@ -191,13 +202,14 @@ Resources:
         Statement:
           - !If
             - UseCloudFront
-            - Sid: CloudFrontReadsSiteAndPublicData   # not members/
+            - Sid: CloudFrontReadsSiteAndPublicData   # members/ only through signed URLs (route /members/*)
               Effect: Allow
               Principal: {Service: cloudfront.amazonaws.com}
               Action: s3:GetObject
               Resource:
                 - !Sub "${DataBucket.Arn}/site/*"
                 - !Sub "${DataBucket.Arn}/data/*"
+                - !Sub "${DataBucket.Arn}/members/*"
               Condition:
                 StringEquals:
                   AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
@@ -327,6 +339,19 @@ Resources:
               FunctionAssociations:
                 - {EventType: viewer-response, FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN}
             - !Ref AWS::NoValue
+          - !If
+            - HasSigningKey
+            - PathPattern: /members/*                               # private member files: CloudFront signed URLs only
+              TargetOriginId: data
+              ViewerProtocolPolicy: https-only
+              AllowedMethods: [GET, HEAD]
+              CachedMethods: [GET, HEAD]
+              Compress: true
+              CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6   # Managed-CachingOptimized (query string not in the key)
+              TrustedKeyGroups: [!Ref SigningKeyGroup]
+              FunctionAssociations:
+                - {EventType: viewer-response, FunctionARN: !GetAtt SandboxHeadersFunction.FunctionMetadata.FunctionARN}
+            - !Ref AWS::NoValue
           - PathPattern: /api/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
@@ -362,6 +387,24 @@ Resources:
           h['x-robots-tag'] = {value: 'noindex, nofollow'};
           return event.response;
         }
+
+  SigningPublicKey:
+    Type: AWS::CloudFront::PublicKey
+    Condition: HasSigningKey
+    Properties:
+      PublicKeyConfig:
+        Name: !Sub "${AWS::StackName}-members"
+        CallerReference: !Sub "${AWS::StackName}-members-1"
+        EncodedKey: !Ref CloudFrontSigningPublicKey
+        Comment: Signs URLs of the private member files (/members/*); private key in SSM
+
+  SigningKeyGroup:
+    Type: AWS::CloudFront::KeyGroup
+    Condition: HasSigningKey
+    Properties:
+      KeyGroupConfig:
+        Name: !Sub "${AWS::StackName}-members"
+        Items: [!Ref SigningPublicKey]
 
   SandboxHeadersFunction:
     Type: AWS::CloudFront::Function
@@ -602,6 +645,8 @@ Resources:
           PUBLIC_JOBS_PER_DAY: !Ref PublicJobsPerDay
           SITE_DOMAIN: !Ref SiteDomain
           ORIGIN_SECRET: !Ref OriginSecret
+          CF_KEY_PAIR_ID: !If [HasSigningKey, !Ref SigningPublicKey, ""]
+          CF_SIGNING_PARAM: !Ref CfSigningParam
           ORIGIN_CHECK: !Ref OriginCheck
       Policies:
         - !Ref ApiPolicy          # a managed policy: SAM attaches it by ARN, nothing inline
@@ -641,6 +686,9 @@ Resources:
           - Effect: Allow                                       # local coverage for public renders
             Action: s3:GetObject
             Resource: !Sub "${DataBucket.Arn}/data/catalog/local_cells.json"
+          - Effect: Allow                                       # CloudFront signing key (SecureString, aws/ssm key)
+            Action: ssm:GetParameter
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CfSigningParam}"
           - Effect: Allow                                       # FITS of a render: its box (public data)
             Action: s3:GetObject
             Resource: !Sub "${DataBucket.Arn}/data/skybox/*.json"

@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import re
 import logging
 import math
 import os
@@ -657,6 +658,71 @@ def render_fits(key: str):
     req = BoxRequest(ra=r["ra"], dec=r["dec"], width_arcmin=r["width_arcmin"], height_arcmin=r["height_arcmin"],
                      scale_arcsec=r["scale_arcsec"], filters=tuple(r.get("filters") or ()) or None)
     return _start(req, work=lambda prog: render_fits(CFG, _man(), key, prog))
+
+
+RE_HASH = re.compile(r"[0-9a-f]{12}")
+
+
+@app.post("/renders/{key}/analyze")
+def render_analyze(key: str, body: dict | None = None):
+    """Phase 1 analysis of a stored render (docs/analysis-design.md): the render's FITS (made if
+    missing), then background, empty-aperture noise, depth, sources, SB map and colours on the CPU.
+    Body {"params": {...}} (optional). The answer is a job (GET /jobs/{id}); its result names the
+    files under /files/analysis/<key>/<hash>/ and holds the summary inline."""
+    from .cloud.analysis_params import AnalysisError, normalise_params, params_hash
+    from .cloud.jobs import KEY_RE
+
+    if not KEY_RE.fullmatch(key):
+        raise HTTPException(400, "render key: 16 hex characters")
+    p = CFG.products_dir / "skybox" / f"{key}.json"
+    if not p.exists():
+        raise HTTPException(404, "no such render on this host")
+    try:
+        params = normalise_params((body or {}).get("params"))
+    except AnalysisError as e:
+        raise HTTPException(400, str(e)) from e
+    if (body or {}).get("regions"):
+        raise HTTPException(400, "regions are not available yet (phase 2)")
+    h = params_hash(params)
+
+    def work(prog):
+        from .render_analysis import FILES, analyze_render_fits, summary
+        from .skybox import render_fits
+
+        render_fits(CFG, _man(), key, prog)
+        out_dir = CFG.products_dir / "analysis" / key / h
+        cached = (out_dir / "result.json").exists()
+        if cached:
+            res = json.loads((out_dir / "result.json").read_text())
+        else:
+            prog.set("analyze", "phase 1 (CPU)")
+            d = CFG.products_dir / "skybox"
+            res = analyze_render_fits(d / f"{key}.fits", json.loads(p.read_text()), params, out_dir)
+        prog.set("done", "analysis")
+        return {"status": "done", "key": key, "hash": h, "dir": f"analysis/{key}/{h}",
+                "files": {n: f"/files/analysis/{key}/{h}/{n}" for n in FILES}, "analysis": summary(res),
+                "cached": cached}
+
+    info = json.loads(p.read_text())
+    r = info.get("request") or {}
+    req = BoxRequest(ra=r["ra"], dec=r["dec"], width_arcmin=r["width_arcmin"], height_arcmin=r["height_arcmin"],
+                     scale_arcsec=r["scale_arcsec"], filters=tuple(r.get("filters") or ()) or None)
+    return _start(req, work=work)
+
+
+@app.get("/files/analysis/{key}/{h}/{name}")
+def analysis_file(key: str, h: str, name: str):
+    from .cloud.analysis_params import FILES
+    from .cloud.jobs import KEY_RE
+
+    if not (KEY_RE.fullmatch(key) and RE_HASH.fullmatch(h) and name in FILES):
+        raise HTTPException(400, "bad name")
+    p = CFG.products_dir / "analysis" / key / h / name
+    if not p.exists():
+        raise HTTPException(404, "not found")
+    mt = {".json": "application/json", ".png": "image/png", ".ecsv": "text/plain; charset=utf-8",
+          ".fits": "application/fits"}[p.suffix]
+    return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 @app.get("/exports")
