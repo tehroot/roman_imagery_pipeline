@@ -907,6 +907,8 @@ export const composite = (base: string, top: string, opacity: number) => send<Co
 
 /** FITS of a stored render (science values on its pixel grid): a job; follow it, the file is /files/<key>.fits (src/fits.ts). */
 export const startRenderFits = (key: string) => send<JobView>('POST', `/renders/${encodeURIComponent(key)}/fits`)
+/** Analysis of a stored render (phase 1, default parameters): a job; the result has the analysis inline (src/analysis.ts). */
+export const startRenderAnalysis = (key: string) => send<JobView>('POST', `/renders/${encodeURIComponent(key)}/analyze`, {})
 
 export const fmtBytes = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(b / 1e3))} kB`)
 

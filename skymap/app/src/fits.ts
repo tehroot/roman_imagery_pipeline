@@ -2,7 +2,8 @@
 // extension per filter (EXTNAME = filter), the render's WCS, header RENDKEY; no display stretch, NaN where there is no
 // data. Local API: POST /renders/{key}/fits starts a job, the file is /files/<key>.fits (a second request answers at
 // once). Site, signed-in members: a cloud job {"kind": "export", "spec": {"render": key}}; the file URL in the job
-// result is presigned for 15 minutes, so the app asks the job again for a new URL after 10 minutes.
+// result is a signed same-origin link /members/... (valid 1 hour; before 2026-12-11 evening a presigned S3 URL of 15
+// minutes); each GET of the job makes a new one, so the app asks the job again after 50 minutes.
 // The state is per render key and outside React: the list row and the selection card of one render show the same
 // state, and a job continues when its row leaves the page.
 
@@ -17,8 +18,8 @@ export type FitsState =
   | { s: 'done'; url: string; bytes?: number; at: number; job?: string }
   | { s: 'error'; msg: string; job?: string }
 
-/** A cloud file URL older than this gets a new one from the job (the URL is valid for 15 minutes). */
-export const CLOUD_URL_TTL_MS = 10 * 60_000
+/** A cloud file URL older than this gets a new one from the job (the URL is valid for 1 hour). */
+export const CLOUD_URL_TTL_MS = 50 * 60_000
 const POLL_MS = 5000
 
 const states = new Map<string, FitsState>()
@@ -62,7 +63,7 @@ async function local(key: string) {
   set(key, { s: 'done', url: skybox.fileUrl(`/files/${encodeURIComponent(r.fits)}`), bytes: r.bytes, at: Date.now() })
 }
 
-/** The .fits file of a finished cloud job; only an https URL (the presigned S3 address). */
+/** The .fits file of a finished cloud job: a same-origin link (/members/...) or an https URL (an older presigned S3 one). */
 function cloudFile(j: auth.CloudJob): { url: string; bytes?: number } {
   const f = j.result?.files?.find((x) => x.name?.endsWith('.fits') && x.url)
   if (!f?.url) throw new Error('the FITS job has no file')

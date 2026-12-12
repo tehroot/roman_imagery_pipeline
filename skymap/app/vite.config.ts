@@ -110,6 +110,8 @@ export default defineConfig(({ mode }) => {
           // the shared renders catalogue and the render files of the site (src/gallery.ts; public files, no token)
           '/data/catalog/renders.json': { target: cloudApiTarget, changeOrigin: true, secure: true },
           '/data/skybox': { target: cloudApiTarget, changeOrigin: true, secure: true },
+          // member files (FITS, analysis) through the site's signed route; the signature covers the site's own URL
+          '/members': { target: cloudApiTarget, changeOrigin: true, secure: true },
         }
       : {}),
   }

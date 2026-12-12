@@ -7,6 +7,7 @@ import * as zipdl from './zipdl'
 import * as auth from './auth'
 import * as gallery from './gallery'
 import * as fits from './fits'
+import * as analysis from './analysis'
 import { Tour, type TourStep } from './Tour'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
@@ -803,9 +804,14 @@ export default function App() {
   )
   const cancelExport = useCallback((id: string) => skybox.cancelExport(id).catch(() => {}), [])
   const removeExport = useCallback((id: string) => setExports((es) => es.filter((e) => e.id !== id)), [])
+  // stitched exports and the surface-brightness maps of analyses: image layers on their own WCS
+  const sbMaps = analysis.useSbMaps()
   const exportImages = useMemo(
-    () => exports.filter((e) => e.wcs && e.view.files?.['image.png']).map((e) => ({ id: e.id, url: skybox.fileUrl(e.view.files!['image.png'].url), wcs: e.wcs!, shown: e.shown })),
-    [exports],
+    () => [
+      ...exports.filter((e) => e.wcs && e.view.files?.['image.png']).map((e) => ({ id: e.id, url: skybox.fileUrl(e.view.files!['image.png'].url), wcs: e.wcs!, shown: e.shown })),
+      ...sbMaps.map((m) => ({ ...m, name: `Surface-brightness map ${m.id.slice(3)}` })),
+    ],
+    [exports, sbMaps],
   )
 
   const programTitle = useMemo(() => {
@@ -2414,12 +2420,14 @@ function StoredList({ renders, setRenders, goto }: { renders: RenderJob[]; setRe
                       </a>
                     )}
                     {s.kind === 'render' && <FitsButton k={s.key} mode="local" />}
+                    {s.kind === 'render' && <AnalyzeButton k={s.key} mode="local" />}
                     {Object.entries(s.files ?? {}).map(([name, f]) => (
                       <a key={name} className="link-btn" href={skybox.fileUrl(f.url)} target="_blank" rel="noreferrer" title={skybox.fmtBytes(f.bytes)}>
                         {name}
                       </a>
                     ))}
                   </span>
+                  {s.kind === 'render' && <AnalysisPanel k={s.key} mode="local" />}
                 </div>
               </li>
             )
@@ -2487,6 +2495,235 @@ function FitsButton({ k, mode, card }: { k: string; mode: fits.FitsMode | null; 
   )
 }
 
+const ANALYZE_HINT = 'Background, noise from empty apertures, depth, a source list and a surface-brightness map, from the science values (FITS) of the render.'
+
+/** MJy/sr: small values in e-notation, so that a range and a noise value read alike. */
+const fmtI = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? 'none' : v === 0 ? '0' : Math.abs(v) < 0.01 ? v.toExponential(2) : v.toPrecision(4))
+const fmtMag = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? 'none' : v.toFixed(2))
+
+/** Analysis of one render: start it, then a toggle for the result panel (AnalysisPanel). */
+function AnalyzeButton({ k, mode, card }: { k: string; mode: analysis.AnalysisMode | null; card?: boolean }) {
+  const v = analysis.useAnalysis(k)
+  const open = analysis.useOpen(k)
+  if (!mode) return null
+  const cls = card ? 'action' : 'link-btn'
+  if (v?.s === 'working')
+    return (
+      <button className={cls} disabled>
+        Analyze: {v.text}…
+      </button>
+    )
+  if (v?.s === 'done')
+    return (
+      <button className={cls} onClick={() => analysis.setOpen(k, !open)} aria-expanded={open}>
+        {open ? 'Hide analysis' : 'Analysis'}
+      </button>
+    )
+  return (
+    <>
+      <button className={cls} onClick={() => analysis.requestAnalysis(k, mode)} title={ANALYZE_HINT + (mode === 'member' ? ' This is one cloud job: it counts toward your daily jobs.' : '')}>
+        Analyze
+      </button>
+      {v?.s === 'error' && <span className="row-meta warn">Analyze: {v.msg}</span>}
+    </>
+  )
+}
+
+/** The result of an analysis: numbers with their units and methods, no verdicts (docs/analysis-design.md). */
+function AnalysisPanel({ k, mode }: { k: string; mode: analysis.AnalysisMode | null }) {
+  const v = analysis.useAnalysis(k)
+  const open = analysis.useOpen(k)
+  const onMap = analysis.useSbMap(k)
+  const mapState = analysis.useSbMapBusy(k)
+  if (!mode || v?.s !== 'done' || !open) return null
+  const a = v.a
+  const scale = a.grid?.scale_arcsec ?? null
+  const bands = Object.entries(a.bands)
+  const failed = Object.entries(a.status ?? {}).filter(([, s]) => s !== 'ok' && s !== 'not run')
+  const fresh = analysis.linksFresh(v)
+  const sb = a.sb_map
+  return (
+    <div className="analysis">
+      {failed.map(([step, s]) => (
+        <p key={step} className="warn">
+          {step}: {s}
+        </p>
+      ))}
+      {bands.map(([f, b]) => (
+        <div key={f}>
+          <h4>{bands.length > 1 ? `Analysis, ${f}` : `Analysis (${f})`}</h4>
+          <dl>
+            {b.background && (
+              <div>
+                <dt>Background</dt>
+                <dd>
+                  {fmtI(b.background.median)} MJy/sr{b.background.median_mu != null ? ` (${fmtMag(b.background.median_mu)} mag/arcsec²)` : ''}
+                </dd>
+              </div>
+            )}
+            {b.background?.range && (
+              <div>
+                <dt>Background range</dt>
+                <dd>
+                  {fmtI(b.background.range[0])} to {fmtI(b.background.range[1])} MJy/sr from the median{b.background.block_px ? `, in ${b.background.block_px} px blocks` : ''}
+                </dd>
+              </div>
+            )}
+            {b.noise && (
+              <div>
+                <dt>Pixel noise</dt>
+                <dd>
+                  {fmtI(b.noise.pixel_rms)} MJy/sr (robust RMS){b.noise.pixel_std != null ? `, ${fmtI(b.noise.pixel_std)} (standard deviation)` : ''}
+                </dd>
+              </div>
+            )}
+            {b.depth && (
+              <div>
+                <dt>Point source, 5σ</dt>
+                <dd>
+                  {fmtMag(b.depth.point_5sigma)} AB
+                  {b.depth.point_aperture_px ? ` in a ${b.depth.point_aperture_px} px box${scale ? ` (${(b.depth.point_aperture_px * scale).toFixed(2)}″)` : ''}` : ''}; with the pixel noise only:{' '}
+                  {fmtMag(b.depth.point_5sigma_white_noise)} AB
+                </dd>
+              </div>
+            )}
+            {b.depth?.sb_1sigma && (
+              <div>
+                <dt>Surface brightness, 1σ</dt>
+                <dd>
+                  {Object.entries(b.depth.sb_1sigma)
+                    .map(([s, m]) => `${fmtMag(m)} (${s.replace('arcsec', '″')} scale)`)
+                    .join(', ')}{' '}
+                  mag/arcsec²
+                </dd>
+              </div>
+            )}
+            {b.sources && (
+              <div>
+                <dt>Sources</dt>
+                <dd>{b.sources.n.toLocaleString()}</dd>
+              </div>
+            )}
+            {b.finite_fraction != null && (
+              <div>
+                <dt>Pixels with data</dt>
+                <dd>{(b.finite_fraction * 100).toFixed(1)} %</dd>
+              </div>
+            )}
+          </dl>
+          {!!b.noise?.empty_apertures?.length && (
+            <table className="cov-table">
+              <caption className="fine" style={{ textAlign: 'left' }}>
+                Empty apertures: the scatter of the aperture means
+              </caption>
+              <thead>
+                <tr>
+                  <th>Box side</th>
+                  <th>σ of the mean (MJy/sr)</th>
+                  <th>Apertures</th>
+                </tr>
+              </thead>
+              <tbody>
+                {b.noise.empty_apertures.map((e) => (
+                  <tr key={e.side_px}>
+                    <td>
+                      {e.side_px} px{scale ? ` (${(e.side_px * scale).toFixed(2)}″)` : ''}
+                    </td>
+                    <td>{fmtI(e.sigma_mean)}</td>
+                    <td>{e.n.toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      ))}
+      {!!a.colours?.pairs?.length && (
+        <table className="cov-table">
+          <caption className="fine" style={{ textAlign: 'left' }}>
+            Colours of the sources (AB){a.colours.psf_matched === false ? '; the bands are not PSF-matched' : ''}
+          </caption>
+          <thead>
+            <tr>
+              <th>Colour</th>
+              <th>Median</th>
+              <th>Scatter</th>
+              <th>Sources</th>
+            </tr>
+          </thead>
+          <tbody>
+            {a.colours.pairs.map((c) => (
+              <tr key={c.colour}>
+                <td>{c.colour}</td>
+                <td>{fmtMag(c.median)}</td>
+                <td>{fmtMag(c.scatter)}</td>
+                <td>{c.n_good.toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {sb && (
+        <div className="sb-legend">
+          <span>
+            Surface-brightness map{sb.band ? ` (${sb.band})` : ''}: white at {sb.white_mu.toFixed(1)}, black at {sb.black_mu.toFixed(1)} mag/arcsec² <span className="ramp" aria-hidden="true" />
+          </span>
+          {sb.contours.map((c) => (
+            <span key={c.mu}>
+              <i style={{ borderColor: analysis.contourColour(c.colour) }} />
+              {c.mu.toFixed(1)}
+            </span>
+          ))}
+        </div>
+      )}
+      {typeof mapState === 'string' && <p className="warn">SB map: {mapState}</p>}
+      <span className="render-actions">
+        {v.files['sb_map.png'] && (
+          <button className="link-btn" onClick={() => void analysis.toggleSbMap(k, mode)} disabled={mapState === null} aria-pressed={onMap}>
+            {mapState === null ? 'Loading…' : onMap ? 'Hide SB map' : 'Show SB map'}
+          </button>
+        )}
+        {fresh ? (
+          ['sources.ecsv', 'segm.fits', 'result.json'].map(
+            (n) =>
+              v.files[n] && (
+                <a key={n} className="link-btn" href={v.files[n]} target="_blank" rel="noreferrer" download={`${k}-${n}`}>
+                  {n}
+                </a>
+              ),
+          )
+        ) : (
+          <button className="link-btn" onClick={() => analysis.requestAnalysis(k, mode)}>
+            Files: new links
+          </button>
+        )}
+      </span>
+      <details>
+        <summary>Methods</summary>
+        {bands.map(([f, b]) =>
+          [b.background?.method && `Background: ${b.background.method}.`, b.noise?.method && `Noise: ${b.noise.method}.`, b.depth?.method && `Depth: ${b.depth.method}.`]
+            .filter(Boolean)
+            .map((t) => (
+              <p key={`${f}${t}`}>
+                {bands.length > 1 ? `${f}, ` : ''}
+                {t}
+              </p>
+            )),
+        )}
+        {a.colours?.method && <p>Colours: {a.colours.method}.</p>}
+        {a.versions && (
+          <p>
+            Versions: {Object.entries(a.versions)
+              .map(([n, x]) => `${n} ${x}`)
+              .join(', ')}
+            .
+          </p>
+        )}
+      </details>
+    </div>
+  )
+}
+
 function SharedImageButton({ s, ctl }: { s: gallery.SharedRender; ctl: SharedCtl }) {
   const on = !!ctl.on[s.key]
   return (
@@ -2533,7 +2770,9 @@ const SharedList = memo(function SharedList({ shared, ctl, goto, select, fitsMod
                   JSON
                 </a>
                 <FitsButton k={s.key} mode={fitsMode} />
+                <AnalyzeButton k={s.key} mode={fitsMode} />
               </span>
+              <AnalysisPanel k={s.key} mode={fitsMode} />
             </div>
           </li>
         ))}
@@ -2628,6 +2867,9 @@ const RenderPanel = memo(function RenderPanel(p: {
               : ''
             const ended = skybox.isEnded(r.status)
             const secs = ended ? r.elapsedS : Math.round((now - r.started) / 1000)
+            // FITS and analysis: the local API for local renders, a cloud job for a member's own cloud renders
+            const rowMode: 'local' | 'member' | null = r.publicToken ? null : r.cloud ? (p.member ? 'member' : null) : p.cloud ? null : 'local'
+            const rowKey = r.key ?? r.result?.key
             return (
               <li key={r.id} className="render-row">
                 {r.status === 'done' && (
@@ -2669,7 +2911,10 @@ const RenderPanel = memo(function RenderPanel(p: {
                       </a>
                     )}
                     {r.status === 'done' && (r.key ?? r.result?.key) && (
-                      <FitsButton k={(r.key ?? r.result?.key)!} mode={r.publicToken ? null : r.cloud ? (p.member ? 'member' : null) : p.cloud ? null : 'local'} />
+                      <>
+                        <FitsButton k={(r.key ?? r.result?.key)!} mode={rowMode} />
+                        <AnalyzeButton k={(r.key ?? r.result?.key)!} mode={rowMode} />
+                      </>
                     )}
                     {ended && (
                       <button className="link-btn" onClick={() => p.setRenders((rs) => rs.filter((x) => x.id !== r.id))}>
@@ -2677,6 +2922,7 @@ const RenderPanel = memo(function RenderPanel(p: {
                       </button>
                     )}
                   </span>
+                  {r.status === 'done' && rowKey && <AnalysisPanel k={rowKey} mode={rowMode} />}
                 </div>
               </li>
             )
@@ -3747,6 +3993,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
               PNG
             </a>
             <FitsButton k={sel.item.key} mode={fitsMode} card />
+            <AnalyzeButton k={sel.item.key} mode={fitsMode} card />
           </>
         )}
         {link && (
@@ -3755,6 +4002,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
           </a>
         )}
       </div>
+      {sel.kind === 'shared' && <AnalysisPanel k={sel.item.key} mode={fitsMode} />}
     </div>
   )
 }
@@ -4013,6 +4261,22 @@ const Help = memo(function Help(p: {
           {mode === 'local'
             ? ' The file stays on the pipeline server; a second request gives it at once.'
             : ' Signed-in members get it as a cloud job, which counts toward the daily jobs; its download link works for 15 minutes, then the button gets a new link. Visitors who are not signed in cannot make FITS files.'}
+        </p>
+      </details>
+      <details>
+        <summary>Analysis of a render</summary>
+        <p>
+          Analyze measures the science values (the FITS) of a finished render: the background and its range, the pixel noise, the noise of empty
+          apertures of several sizes (it includes the correlated noise of the resampled pixels), the 5σ depth for a point source and the 1σ
+          surface-brightness limit, and a list of the sources. With more than one filter it also gives the colours of the sources. The values have
+          their units and methods; the analysis does not classify objects.
+        </p>
+        <p>
+          Show SB map puts a surface-brightness map on the map, on the pixels of the render: white at 21 and black at 28.5 mag/arcsec², with
+          contours at 24, 25, 26 and 27 mag/arcsec². The files (source list, segmentation map, all values as JSON) download from the result.
+          {mode === 'local'
+            ? ' The result stays on the pipeline server; the same request gives it again at once.'
+            : ' Analysis is for signed-in members: each analysis is a cloud job that counts toward the daily jobs, one at a time. The result of an analysis of a shared render is private to the member.'}
         </p>
       </details>
       <details>

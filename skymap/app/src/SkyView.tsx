@@ -189,7 +189,7 @@ interface Props {
   region: Region | null
   planTiles: Box[]
   /** Stitched export PNGs with their WCS (from meta.json); `shown` puts the image on the map. */
-  exportImages: { id: string; url: string; wcs: SkyboxWcs; shown: boolean }[]
+  exportImages: { id: string; url: string; wcs: SkyboxWcs; shown: boolean; name?: string }[]
   onSelect: (s: Selection) => void
   onFov: (fov: number) => void
 }
@@ -238,7 +238,39 @@ const layerAdds = new Map<string, number>()
 function versionedUrl(url: string, adds: Map<string, number>, key: string): string {
   const n = adds.get(key) ?? 0
   adds.set(key, n + 1)
-  return n === 0 ? url : `${url}${url.includes('?') ? '&' : '?'}v=${n}`
+  if (n === 0) return url
+  // a data: URL (an SB map from a signed link) takes the count as a media type parameter
+  if (url.startsWith('data:')) return url.replace(/^data:([^;,]*)/, `data:$1;v=${n}`)
+  return `${url}${url.includes('?') ? '&' : '?'}v=${n}`
+}
+/** Image layers on a WCS (renders, shown shared renders, stitched exports, SB maps of analyses). */
+const isImageLayer = (name: string) => /^(skybox|export):/.test(name)
+/**
+ * A survey layer (HiPS) added after an image layer would draw over it: Aladin draws the overlay layers in the order
+ * of addition. This moves the new survey below the image layers, as soon as Aladin has added it (its properties load
+ * first). Seen 2026-12-11: an SB map shown at a wide view was hidden by the detail survey of a later zoom-in.
+ */
+function surveyBelowImages(aladin: Any, name: string) {
+  const v = aladin.view
+  let tries = 0
+  const step = () => {
+    const l = v.imageLayers?.get(name)
+    if (!l) return
+    if (!l.added) {
+      if (tries++ < 900) requestAnimationFrame(step)
+      return
+    }
+    try {
+      let i = v.overlayLayers.indexOf(name)
+      while (i > 0 && isImageLayer(v.overlayLayers[i - 1])) {
+        v.swapLayers(v.overlayLayers[i - 1], name)
+        i--
+      }
+    } catch {
+      // the order stays as Aladin made it
+    }
+  }
+  requestAnimationFrame(step)
 }
 /** Remove an image layer by its layer name. (aladin.removeLayer removes only graphic overlays and catalogues.) */
 function dropImageLayer(aladin: Any, name: string) {
@@ -974,6 +1006,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         // and erased the survey below around the image (36 % of a 1.4 deg view; 0 % with these options).
         const h = A.HiPS(productUrl(data.imagery.base, p), { name: p.title, imgFormat: p.format || 'webp' })
         aladin.setOverlayImageLayer(h, name)
+        surveyBelowImages(aladin, name)
         have[p.id] = h
       }
       have[p.id]?.setOpacity(on.has(p.id) ? imageryOpacity : 0)
@@ -989,6 +1022,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       // only name and format: see the comment at the mosaic layers (Aladin reads the rest from properties)
       const h = A.HiPS(dynUrl, { name: `Roman live tiles ${dynUrl.split('/').pop()}`, imgFormat: 'webp' })
       al.current.setOverlayImageLayer(h, `dyn:${dynUrl}`)
+      surveyBelowImages(al.current, `dyn:${dynUrl}`)
       dynLayers.current[dynUrl] = h
     }
     for (const [u, h] of Object.entries(dynLayers.current)) h.setOpacity(u === dynUrl && layers.imagery && fov < DYN_MAX_FOV ? imageryOpacity : 0)
@@ -1292,7 +1326,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     for (const e of exportImages) {
       if (e.shown && !exportLayers.current[e.id]) {
         // the export WCS has the skybox convention (FITS rows): the same call as a render (see skybox.ts aladinWcs)
-        const img = A.image(versionedUrl(e.url, layerAdds, `export:${e.id}`), { name: `Stitched export ${e.id}`, wcs: aladinWcs(e.wcs, false), imgFormat: 'png' })
+        const img = A.image(versionedUrl(e.url, layerAdds, `export:${e.id}`), { name: e.name ?? `Stitched export ${e.id}`, wcs: aladinWcs(e.wcs, false), imgFormat: 'png' })
         al.current.setOverlayImageLayer(img, `export:${e.id}`)
         exportLayers.current[e.id] = img
       }
@@ -1373,6 +1407,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     if (opacity > 0 && (!o.detail || o.detailId !== survey)) {
       const l = surveyLayer(survey)
       al.current.setOverlayImageLayer(l, 'detail')
+      surveyBelowImages(al.current, 'detail')
       o.detail = l
       o.detailId = survey
     }

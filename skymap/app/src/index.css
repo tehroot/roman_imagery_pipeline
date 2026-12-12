@@ -109,6 +109,8 @@ select { background: var(--panel-2); color: var(--fg); border: 1px solid var(--l
   position: absolute; right: calc(14px + env(safe-area-inset-right, 0px)); bottom: calc(66px + env(safe-area-inset-bottom, 0px));
   width: min(380px, calc(100% - 28px)); background: rgba(13, 20, 34, 0.96); border: 1px solid var(--line);
   border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  /* a card with an analysis result is tall: it scrolls inside the map (top bar and bottom bar stay free) */
+  max-height: calc(100% - 140px - env(safe-area-inset-bottom, 0px)); overflow-y: auto;
 }
 .sel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .sel-head h3 { margin: 0; font: 600 15px var(--font-display); overflow-wrap: anywhere; }
@@ -152,7 +154,7 @@ a.action { text-decoration: none; }
 .render-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .render-row .count { color: #7dffb0; }
 .render-row .count.bad, .row-meta.warn { color: var(--warn); }
-.render-actions { display: flex; gap: 10px; margin-top: 2px; }
+.render-actions { display: flex; flex-wrap: wrap; column-gap: 10px; row-gap: 2px; margin-top: 2px; }
 .link-btn { all: unset; cursor: pointer; color: var(--jwst); font-size: 12px; text-decoration: none; }
 .link-btn:hover { text-decoration: underline; }
 .link-btn:focus-visible { outline: 2px solid var(--jwst); outline-offset: 2px; }
@@ -326,3 +328,17 @@ a.action { text-decoration: none; }
 .chip-x { all: unset; cursor: pointer; color: var(--muted); padding: 0 4px; font-size: 14px; }
 .save-view { display: inline-flex; gap: 6px; align-items: center; }
 .save-view input { background: var(--panel-2); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; font: 12px var(--font-body); width: 140px; }
+
+/* Analysis result of a render (src/analysis.ts): under the render row and on the card */
+.analysis { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 12px; }
+.analysis h4 { margin: 2px 0 0; font: 600 12px var(--font-display); }
+.analysis dl { margin: 0; display: grid; gap: 3px; }
+.analysis dl div { display: grid; grid-template-columns: 108px 1fr; gap: 8px; }
+.analysis dt { color: var(--muted); }
+.analysis dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.analysis .cov-table td, .analysis .cov-table th { padding-right: 10px; }
+.analysis details summary { cursor: pointer; color: var(--muted); }
+.analysis details p { margin: 4px 0 0; color: var(--muted); }
+.sb-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--muted); }
+.sb-legend .ramp { display: inline-block; width: 64px; height: 8px; vertical-align: middle; background: linear-gradient(90deg, #fff, #000); border: 1px solid var(--line); }
+.sb-legend i { display: inline-block; width: 14px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 4px; }

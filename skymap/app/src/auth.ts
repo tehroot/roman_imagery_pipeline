@@ -289,7 +289,7 @@ export async function cloudMe(signal?: AbortSignal): Promise<CloudMe> {
 }
 
 /** Send a job to the cloud job API (POST /api/jobs). The API checks the spec and the member's limits. */
-export async function submitCloudJob(kind: 'skybox' | 'batch' | 'export' | 'composite', spec: Record<string, unknown>, label: string): Promise<CloudJob> {
+export async function submitCloudJob(kind: 'skybox' | 'batch' | 'export' | 'composite' | 'analyze', spec: Record<string, unknown>, label: string): Promise<CloudJob> {
   const r = await cloudFetch('jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, spec, label }) })
   const { body, error, fromApi } = await readAnswer<CloudJob>(r, '/api/jobs')
   if (!r.ok) throw new AuthError(error, r.status, fromApi)

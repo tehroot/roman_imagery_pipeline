@@ -651,6 +651,47 @@ Backend: commit `bbff188` (pipeline session).
   and progress text, done link, 404 text, failed job then a new job, new
   link from the same job after 10 minutes; one POST per click.
 
+### Analysis of a render, phase 1 (2026-12-11)
+
+An Analyze action next to FITS (same places; members and local only) runs
+the phase-1 analysis of `docs/analysis-design.md` on the render's science
+FITS: background and range, pixel noise, empty-aperture noise, depth, a
+source list, colours (more than one filter) and a surface-brightness (SB)
+map. Backend: commit `7d4d733` (pipeline session).
+
+- `src/analysis.ts`: per render key outside React, as `src/fits.ts`. Local:
+  `POST /renders/{key}/analyze` (body `{}`, default parameters), follow
+  `GET /jobs/{id}`; `result.analysis` inline and `result.files` under
+  `/files/analysis/<key>/<hash>/`. Site: cloud job `{"kind": "analyze",
+  "spec": {"render": key}}` (label `Analyze <key>`); `result.analysis`
+  inline; `result.files[].url` are signed root-relative `/members/...` links
+  (1 hour; each GET of the job makes new ones). The app accepts only
+  same-origin links and renews them from the same job after 50 minutes. A
+  429 text (one analysis at a time) shows as it is.
+- The result panel (under the row and on the shared card) shows numbers with
+  units; the method texts and versions are under "Methods"; a step whose
+  status is not "ok" or "not run" shows as a warning. No verdict words.
+- SB map on the map: the PNG has the render's pixel grid, so it is an image
+  layer on the render's WCS (from `/files/<key>.json` locally, from
+  `data/skybox/<key>.json` on the site), through the export image layers of
+  `SkyView`. A signed link is loaded once as a `data:` URL: the layer can then
+  be added again with a count (`;v=n` in the media type) without a change to
+  the signed query (CloudFront refuses an added `v=` parameter).
+- Layer order fix: a survey (detail sky, pipeline mosaic, live tiles) that
+  Aladin adds after an image layer drew over it. `surveyBelowImages` moves
+  such a survey below the `skybox:` and `export:` layers when Aladin has
+  added it. Seen with an SB map shown at a wide view before the first zoom-in;
+  the same applied to a shared render image.
+- FITS links: since `7d4d733` member FITS links are also signed `/members/...`
+  links of 1 hour; `src/fits.ts` now renews after 50 minutes (was 10). The
+  dev proxy has `/members` to the site (`CLOUD_API_PROXY`).
+- `.render-actions` wraps (a row has up to seven actions).
+- Test (dev server, local API): the shared row of `2716747e3c5ccceb` gave the
+  full panel (background 0.1958 MJy/sr, 592 sources, 6 aperture sizes) and
+  the SB map on the render box. Member path with mocked `/api/jobs` and
+  `/members` answers: queue and progress text, done, SB map as a data URL
+  (shown, hidden, shown again with `;v=1`), signed query unchanged, 429 text.
+
 ### Member login (Phase 1c, first step: 2026-12-11)
 
 Members sign in with Cognito's hosted pages (password and TOTP; `docs/login-and-mfa.md`).
