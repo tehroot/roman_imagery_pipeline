@@ -705,7 +705,7 @@ def render_analyze(key: str, body: dict | None = None):
         render_fits(CFG, _man(), key, prog)
         res, _out_dir, cached = run_analysis(CFG.products_dir, key, rinfo, params, regions, prog)
         prog.set("done", "analysis")
-        return {"status": "done", "key": key, "hash": h, "dir": f"analysis/{key}/{h}",
+        return {"status": "done", "key": key, "hash": h, "analysis_id": res["analysis_id"], "dir": f"analysis/{key}/{h}",
                 "files": {n: f"/files/analysis/{key}/{h}/{n}" for n in FILES}, "analysis": summary(res),
                 "cached": cached}
 

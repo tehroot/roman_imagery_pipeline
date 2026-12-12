@@ -496,7 +496,19 @@ def _link_or_copy(src: Path, dst: Path) -> None:
 def run_analysis(products_dir: Path, key: str, info: dict, params: dict, regions: list,
                  prog=None) -> tuple[dict, Path, bool]:
     """Phase 1 (stored per params) and, with regions, phase 2 (stored per params + regions).
-    Returns (result, directory of the files, cached)."""
+    Returns (result, directory of the files, cached). The result carries analysis_id =
+    "<render key>/<hash of params (+ regions)>" (docs/targets-design.md 7.2), the same locally and in
+    the cloud; a stored result without it gets it here (written back once)."""
+    res, out, cached = _run_analysis(products_dir, key, info, params, regions, prog)
+    aid = f"{key}/{out.name}"
+    if res.get("analysis_id") != aid:            # also a regions result copied from its phase-1 result
+        res = {**res, "analysis_id": aid}
+        (out / "result.json").write_text(json.dumps(res, default=float))
+    return res, out, cached
+
+
+def _run_analysis(products_dir: Path, key: str, info: dict, params: dict, regions: list,
+                  prog=None) -> tuple[dict, Path, bool]:
     from .cloud.analysis_params import full_hash
 
     fits_path = products_dir / "skybox" / f"{key}.fits"

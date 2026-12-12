@@ -491,7 +491,8 @@ def run_analyze(w: Worker, jid: str, spec: dict, prog, cancelled) -> dict:
         s3key = f"members/analysis/{jid}/{name}"
         w.upload(p, s3key)
         files.append({"name": name, "s3_key": s3key, "bytes": p.stat().st_size})
-    return {"files": files, "render_key": key, "analysis": summary(res), "cached": cached}
+    return {"files": files, "render_key": key, "analysis_id": res["analysis_id"], "analysis": summary(res),
+            "cached": cached}
 
 
 RUNNERS = {"skybox": run_skybox, "batch": run_batch, "export": run_export, "composite": run_composite,

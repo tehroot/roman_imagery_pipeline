@@ -182,6 +182,9 @@ def test_regions_recover_a_faint_stripe(tmp_path):
     (tmp_path / "k.fits").rename(tmp_path / "skybox" / "k.fits")
     res, out, cached = ra.run_analysis(tmp_path, "k", {"key": "k", "wcs": wcs}, params, regions)
     assert res["status"]["phase2"] == "ok" and not cached
+    from roman_pipeline.cloud.analysis_params import full_hash
+    assert res["analysis_id"] == f"k/{full_hash(params, regions)}" == f"k/{out.name}"
+    assert json.loads((out / "result.json").read_text())["analysis_id"] == res["analysis_id"]
     s, c = (next(r for r in res["regions"] if r["name"] == n)["bands"]["F146"] for n in ("stripe", "ctl"))
     assert s["excess"] == pytest.approx(amp, abs=2 * s["error"]) and s["snr"] > 3
     assert abs(c["snr"]) < 3
@@ -203,3 +206,10 @@ def test_regions_recover_a_faint_stripe(tmp_path):
     assert (tmp_path / "analysis" / "k" / ra.params_hash(params) / "sb_figure.png").exists() is False  # phase-1 dir: not asked
     r1, d1, _ = ra.run_analysis(tmp_path, "k", {"key": "k", "wcs": wcs}, params, [])
     assert (d1 / "sb_figure.png").exists() and d1 != out
+    assert r1["analysis_id"] == f"k/{ra.params_hash(params)}"          # phase 1: its own id
+    old = json.loads((d1 / "result.json").read_text())
+    old.pop("analysis_id")
+    (d1 / "result.json").write_text(json.dumps(old))                     # a result from before the field
+    r1b, _, c1b = ra.run_analysis(tmp_path, "k", {"key": "k", "wcs": wcs}, params, [])
+    assert c1b and r1b["analysis_id"] == r1["analysis_id"]
+    assert json.loads((d1 / "result.json").read_text())["analysis_id"] == r1["analysis_id"]
