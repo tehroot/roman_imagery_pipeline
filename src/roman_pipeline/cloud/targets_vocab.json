@@ -1,7 +1,7 @@
 {
- "version": "0.1",
- "approved": false,
- "note": "Codes per docs/targets-design.md section 5. Feature definitions and sources are pending the owner's review; until 'approved' is true, GET /targets/vocab answers 503 (code vocab_pending). Codes are never renamed or removed, only marked deprecated.",
+ "version": "1.0",
+ "approved": true,
+ "note": "docs/targets-design.md section 5 (owner approval 2026-12-12). Codes are never renamed or removed, only marked deprecated. SIMBAD codes checked against otypedef (Cld added 2026-12-12).",
  "primary": [
   {
    "code": "G",
@@ -193,6 +193,13 @@
    "deprecated": false
   },
   {
+   "code": "Cld",
+   "name": "Cloud (interstellar; for example Galactic cirrus)",
+   "group": "galactic",
+   "simbad": "Cld",
+   "deprecated": false
+  },
+  {
    "code": "DNe",
    "name": "Dark cloud (nebula)",
    "group": "galactic",
@@ -235,8 +242,8 @@
    "family": "tidal",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "An elongated stellar feature whose material comes from the galaxy that it is attached to. A tidal encounter pulls it out.",
+   "source": "Sola et al. 2022, A&A 662, A124 (2022A&A...662A.124S), §3.2; Toomre & Toomre 1972, ApJ 178, 623 (1972ApJ...178..623T)",
    "deprecated": false
   },
   {
@@ -245,8 +252,8 @@
    "family": "tidal",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "A thin elongated stellar feature whose material does not come from the host galaxy: the debris of a disrupted smaller companion.",
+   "source": "Sola et al. 2022, §3.2; Bílek et al. 2020, MNRAS 498, 2138 (2020MNRAS.498.2138B), §3",
    "deprecated": false
   },
   {
@@ -255,18 +262,18 @@
    "family": "tidal",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "An arc centred on the galaxy core with a sharp outer edge, often in a concentric set.",
+   "source": "Bílek et al. 2020, §3; Sola et al. 2022, §3.2; Malin & Carter 1983, ApJ 274, 534 (1983ApJ...274..534M)",
    "deprecated": false
   },
   {
-   "code": "plume",
-   "name": "Plume or fan",
+   "code": "fan",
+   "name": "Fan",
    "family": "tidal",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "A diffuse fan-shaped spread of light from a galaxy, wider than a tail.",
+   "source": "Atkinson, Abraham & Ferguson 2013, ApJ 765, 28 (2013ApJ...765...28A), §2.3 (\"diffuse fans\")",
    "deprecated": false
   },
   {
@@ -275,8 +282,18 @@
    "family": "tidal",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "A link of stars or gas between two galaxies, made by the tidal pull on the near side.",
+   "source": "Toomre & Toomre 1972",
+   "deprecated": false
+  },
+  {
+   "code": "cirrus",
+   "name": "Galactic cirrus",
+   "family": "contaminant",
+   "group": "galactic",
+   "only_with_primary": null,
+   "definition": "Galactic dust cirrus in the field: diffuse, filamentary light from Milky Way dust. It can look like a tidal feature.",
+   "source": "Bílek et al. 2020, §3; Sola et al. 2022, §3.2",
    "deprecated": false
   },
   {
@@ -285,8 +302,8 @@
    "family": "galaxy_zoo",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "A ring of stars or star formation around the galaxy centre",
+   "source": "Galaxy Zoo DECaLS GZD-5 decision tree, Walmsley et al. 2022, MNRAS 509, 3966 (2022MNRAS.509.3966W), Fig. 4 (the tree of Zoobot, Walmsley et al. 2023, JOSS 8, 5312, doi:10.21105/joss.05312); Galaxy Zoo 2, Willett et al. 2013, MNRAS 435, 2835 (2013MNRAS.435.2835W), Table 2, task T08; GZD-5 answer: Rare features: Ring",
    "deprecated": false
   },
   {
@@ -295,18 +312,8 @@
    "family": "galaxy_zoo",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
-   "deprecated": false
-  },
-  {
-   "code": "dust_lane",
-   "name": "Dust lane",
-   "family": "galaxy_zoo",
-   "group": null,
-   "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "An arc or ring around a foreground galaxy: a possible lensed background source. Lens grades A/B/C apply (section 5.3).",
+   "source": "Galaxy Zoo DECaLS GZD-5 decision tree, Walmsley et al. 2022, MNRAS 509, 3966 (2022MNRAS.509.3966W), Fig. 4 (the tree of Zoobot, Walmsley et al. 2023, JOSS 8, 5312, doi:10.21105/joss.05312); Galaxy Zoo 2, Willett et al. 2013, MNRAS 435, 2835 (2013MNRAS.435.2835W), Table 2, task T08; GZD-5 answer: Rare features: Lens or arc",
    "deprecated": false
   },
   {
@@ -315,8 +322,28 @@
    "family": "galaxy_zoo",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "No regular shape: no clear disc or bulge",
+   "source": "Galaxy Zoo DECaLS GZD-5 decision tree, Walmsley et al. 2022, MNRAS 509, 3966 (2022MNRAS.509.3966W), Fig. 4 (the tree of Zoobot, Walmsley et al. 2023, JOSS 8, 5312, doi:10.21105/joss.05312); Galaxy Zoo 2, Willett et al. 2013, MNRAS 435, 2835 (2013MNRAS.435.2835W), Table 2, task T08; GZD-5 answer: Rare features: Irregular",
+   "deprecated": false
+  },
+  {
+   "code": "dust_lane",
+   "name": "Dust lane",
+   "family": "galaxy_zoo",
+   "group": null,
+   "only_with_primary": null,
+   "definition": "A dark band of dust across the galaxy",
+   "source": "Galaxy Zoo DECaLS GZD-5 decision tree, Walmsley et al. 2022, MNRAS 509, 3966 (2022MNRAS.509.3966W), Fig. 4 (the tree of Zoobot, Walmsley et al. 2023, JOSS 8, 5312, doi:10.21105/joss.05312); Galaxy Zoo 2, Willett et al. 2013, MNRAS 435, 2835 (2013MNRAS.435.2835W), Table 2, task T08; GZD-5 answer: Rare features: Dust lane",
+   "deprecated": false
+  },
+  {
+   "code": "overlapping",
+   "name": "Overlapping",
+   "family": "galaxy_zoo",
+   "group": null,
+   "only_with_primary": null,
+   "definition": "Two or more objects overlap in projection. A physical link is not shown.",
+   "source": "Galaxy Zoo DECaLS GZD-5 decision tree, Walmsley et al. 2022, MNRAS 509, 3966 (2022MNRAS.509.3966W), Fig. 4 (the tree of Zoobot, Walmsley et al. 2023, JOSS 8, 5312, doi:10.21105/joss.05312); Galaxy Zoo 2, Willett et al. 2013, MNRAS 435, 2835 (2013MNRAS.435.2835W), Table 2, task T08; GZD-5 answer: Rare features: Overlapping",
    "deprecated": false
   },
   {
@@ -325,8 +352,8 @@
    "family": "galaxy_zoo",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "A clearly disturbed shape",
+   "source": "Galaxy Zoo DECaLS GZD-5 decision tree, Walmsley et al. 2022, MNRAS 509, 3966 (2022MNRAS.509.3966W), Fig. 4 (the tree of Zoobot, Walmsley et al. 2023, JOSS 8, 5312, doi:10.21105/joss.05312); Galaxy Zoo 2, Willett et al. 2013, MNRAS 435, 2835 (2013MNRAS.435.2835W), Table 2, task T08; GZD-5 answer: Merging or disturbed: Major Disturbance",
    "deprecated": false
   },
   {
@@ -335,8 +362,28 @@
    "family": "galaxy_zoo",
    "group": null,
    "only_with_primary": null,
-   "definition": null,
-   "source": null,
+   "definition": "A slightly disturbed shape",
+   "source": "Galaxy Zoo DECaLS GZD-5 decision tree, Walmsley et al. 2022, MNRAS 509, 3966 (2022MNRAS.509.3966W), Fig. 4 (the tree of Zoobot, Walmsley et al. 2023, JOSS 8, 5312, doi:10.21105/joss.05312); Galaxy Zoo 2, Willett et al. 2013, MNRAS 435, 2835 (2013MNRAS.435.2835W), Table 2, task T08; GZD-5 answer: Merging or disturbed: Minor Disturbance",
+   "deprecated": false
+  },
+  {
+   "code": "jet",
+   "name": "Jet",
+   "family": "milky_way",
+   "group": "galactic",
+   "only_with_primary": null,
+   "definition": "A collimated outflow from a young star, often with Herbig-Haro knots",
+   "source": "Reipurth & Bally 2001, ARA&A 39, 403 (2001ARA&A..39..403R), §2",
+   "deprecated": false
+  },
+  {
+   "code": "bow_shock",
+   "name": "Bow shock",
+   "family": "milky_way",
+   "group": "galactic",
+   "only_with_primary": null,
+   "definition": "A curved shock front at the head of an outflow",
+   "source": "Reipurth & Bally 2001, §2",
    "deprecated": false
   },
   {
@@ -347,20 +394,20 @@
    "only_with_primary": [
     "err"
    ],
-   "definition": null,
-   "source": null,
+   "definition": "An after-image of an earlier bright source in an H4RG detector",
+   "source": "Roman Documentation (RDox), \"Non-Ideal Detector Effects\", section \"Persistence and Burn-In\"; Mosby et al. 2020, JATIS 6, 046001 (doi:10.1117/1.JATIS.6.4.046001), §2.7.1; romancal flag `PERSISTENCE`",
    "deprecated": false
   },
   {
    "code": "art_bright_star",
-   "name": "Bright-star spikes, halo or ghost",
+   "name": "Bright-star spikes, ghost or halo",
    "family": "artefact",
    "group": "artefact",
    "only_with_primary": [
     "err"
    ],
-   "definition": null,
-   "source": null,
+   "definition": "Diffraction spikes (12 for Roman), filter ghost reflections, or the extended scattering tail of a bright star",
+   "source": "Dalal et al., arXiv:2609.28821 (preprint, not refereed), §6.1–6.2; NASA GSFC Roman \"PSF tails\" page; Sola et al. 2022 (\"Ghost reflections\", ground-based layers)",
    "deprecated": false
   },
   {
@@ -371,20 +418,20 @@
    "only_with_primary": [
     "err"
    ],
-   "definition": null,
-   "source": null,
+   "definition": "A streak of a moving object: an asteroid in Roman data, a satellite in ground-based layers",
+   "source": "Masiero, arXiv:2509.20469 (preprint); Sola et al. 2022 (\"Satellite Trail\")",
    "deprecated": false
   },
   {
    "code": "art_seam",
-   "name": "Mosaic seam or skycell edge",
+   "name": "Mosaic seam or tile edge",
    "family": "artefact",
    "group": "artefact",
    "only_with_primary": [
     "err"
    ],
-   "definition": null,
-   "source": null,
+   "definition": "A mosaic seam, a skycell edge, or a survey tile edge",
+   "source": "RDox, \"Skymap Tessellation\" (skycells 4.6′ per side; the page gives the overlap as 5″ and as about 10″)",
    "deprecated": false
   },
   {
@@ -395,8 +442,8 @@
    "only_with_primary": [
     "err"
    ],
-   "definition": null,
-   "source": null,
+   "definition": "Dead, hot, warm, low-QE, telegraph or other bad pixels, or a gap between detectors",
+   "source": "`roman_datamodels` `dqflags.py`: `DEAD`, `HOT`, `WARM`, `LOW_QE`, `TELEGRAPH`, `OTHER_BAD_PIXEL`; Sola et al. 2022 (\"Instrument\", CCD gap)",
    "deprecated": false
   },
   {
@@ -407,7 +454,7 @@
    "only_with_primary": [
     "err"
    ],
-   "definition": null,
+   "definition": "Another artefact. The note must say what it is.",
    "source": null,
    "deprecated": false
   }
@@ -456,5 +503,7 @@
   "not_of_interest",
   "published",
   "duplicate"
- ]
+ ],
+ "approved_on": "2026-12-12",
+ "galaxy_zoo_mapping": "GZD-5 'Merging' maps to the primary class IG (no feature); 'Something Else' maps to a free tag; 'None' and 'Nothing Unusual' map to no feature."
 }

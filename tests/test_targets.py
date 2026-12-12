@@ -237,8 +237,18 @@ def test_limits_rate_count_events(store):
 def test_vocab_gate_and_unconfigured(store):
     code, v = call(store, "GET", "/targets/vocab", OWNER)
     assert code == 200 and any(p["code"] == "IG" for p in v["primary"]) and v["limits"]["writes_per_minute"] == 60
-    code, v = call(store, "GET", "/targets/vocab", OWNER, vocab_public=False)
-    assert code == 503 and v["code"] == "vocab_pending"
+    assert v["approved"] and {"fan", "cirrus", "jet"} <= {f["code"] for f in v["features"]}
+    assert all(f["definition"] for f in v["features"]) and any(p["code"] == "Cld" for p in v["primary"])
+    assert call(store, "GET", "/targets/vocab", OWNER, vocab_public=False)[0] == 200       # approved: on the site
+    unapproved = {**T.vocab(), "approved": False}
+    import pytest as _pt
+    mp = _pt.MonkeyPatch()
+    mp.setattr(T, "_VOCAB", unapproved)
+    try:
+        code, v = call(store, "GET", "/targets/vocab", OWNER, vocab_public=False)
+        assert code == 503 and v["code"] == "vocab_pending"
+    finally:
+        mp.undo()
     assert T.handle(None, "GET", [], {}, None, OWNER)[0] == 503
     bad = T.TargetStore("no-such-table", session=boto3.Session(region_name="us-east-1"))
     assert T.handle(bad, "GET", [], {}, None, OWNER)[0] == 503
@@ -272,8 +282,8 @@ def test_lambda_routes(store, monkeypatch):
     member = {"sub": OWNER["owner"], "email": "m@example.org", "cognito:groups": "[members]"}
     assert lam("GET", "/api/targets")[0] == 401
     assert lam("GET", "/api/targets", {"sub": "x", "cognito:groups": "[]"})[0] == 403
-    assert lam("GET", "/api/targets/vocab", member) == (503, lam("GET", "/api/targets/vocab", member)[1])
-    assert lam("GET", "/api/targets/vocab", member)[1]["code"] == "vocab_pending"      # not approved yet
+    code, v = lam("GET", "/api/targets/vocab", member)
+    assert code == 200 and v["approved"] and v["version"] == "1.0"
     assert lam("PUT", "/api/targets/me", member, {"licence": "CC-BY-4.0"})[0] == 200
     code, t = lam("POST", "/api/targets", member, PAIR)
     assert code == 201 and "m@example.org" not in json.dumps(t)
