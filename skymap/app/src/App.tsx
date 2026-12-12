@@ -2529,6 +2529,18 @@ function AnalyzeButton({ k, mode, card }: { k: string; mode: analysis.AnalysisMo
   )
 }
 
+/**
+ * Download links of an analysis result, in this order, when the result has the file. The SB map PNG is the map layer
+ * (no labels); the SB figure has a colour bar, contour labels, scale bar, N/E arrows, title and region outlines.
+ */
+const ANALYSIS_FILES: [string, string][] = [
+  ['sb_figure.png', 'SB figure (PNG)'],
+  ['sb_map.png', 'SB map (overlay PNG)'],
+  ['sources.ecsv', 'sources.ecsv'],
+  ['segm.fits', 'segm.fits'],
+  ['result.json', 'result.json'],
+]
+
 /** The result of an analysis: numbers with their units and methods, no verdicts (docs/analysis-design.md). */
 function AnalysisPanel({ k, mode }: { k: string; mode: analysis.AnalysisMode | null }) {
   const v = analysis.useAnalysis(k)
@@ -2684,11 +2696,11 @@ function AnalysisPanel({ k, mode }: { k: string; mode: analysis.AnalysisMode | n
           </button>
         )}
         {fresh ? (
-          ['sources.ecsv', 'segm.fits', 'result.json'].map(
-            (n) =>
+          ANALYSIS_FILES.map(
+            ([n, label]) =>
               v.files[n] && (
                 <a key={n} className="link-btn" href={v.files[n]} target="_blank" rel="noreferrer" download={`${k}-${n}`}>
-                  {n}
+                  {label}
                 </a>
               ),
           )

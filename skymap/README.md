@@ -686,6 +686,11 @@ map. Backend: commit `7d4d733` (pipeline session).
   links of 1 hour; `src/fits.ts` now renews after 50 minutes (was 10). The
   dev proxy has `/members` to the site (`CLOUD_API_PROXY`).
 - `.render-actions` wraps (a row has up to seven actions).
+- 0.9.1: download links "SB figure (PNG)" (`sb_figure.png`, backend `84c84a2`:
+  colour bar, contour labels, scale bar, N/E arrows, title; a download only,
+  never a map layer, because it has margins) and "SB map (overlay PNG)"
+  (`sb_map.png`, the map layer). A link shows when the result has the file;
+  an old result gets the figure at its next Analyze request (stage `figure`).
 - Test (dev server, local API): the shared row of `2716747e3c5ccceb` gave the
   full panel (background 0.1958 MJy/sr, 592 sources, 6 aperture sizes) and
   the SB map on the render box. Member path with mocked `/api/jobs` and

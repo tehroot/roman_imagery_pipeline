@@ -66,6 +66,8 @@ const STAGES: Record<string, string> = {
   background: 'background',
   apertures: 'empty apertures',
   detect: 'finding sources',
+  analyze: 'analysis',
+  figure: 'making the SB figure',
   regions: 'regions',
   catalogs: 'catalogues',
 }
