@@ -907,8 +907,19 @@ export const composite = (base: string, top: string, opacity: number) => send<Co
 
 /** FITS of a stored render (science values on its pixel grid): a job; follow it, the file is /files/<key>.fits (src/fits.ts). */
 export const startRenderFits = (key: string) => send<JobView>('POST', `/renders/${encodeURIComponent(key)}/fits`)
-/** Analysis of a stored render (phase 1, default parameters): a job; the result has the analysis inline (src/analysis.ts). */
-export const startRenderAnalysis = (key: string) => send<JobView>('POST', `/renders/${encodeURIComponent(key)}/analyze`, {})
+/**
+ * Analysis of a stored render (default parameters; with regions: phase 2): a job; the result has the analysis inline
+ * (src/analysis.ts). A refused region list answers 400 {"error", "region"}: the error carries `region` (null for a
+ * problem of the whole list).
+ */
+export async function startRenderAnalysis(key: string, regions?: unknown[]): Promise<JobView> {
+  const path = `/renders/${encodeURIComponent(key)}/analyze`
+  const r = await fetch(`${SKYBOX_URL}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(regions ? { regions } : {}) })
+  const j = (await r.json().catch(() => ({}))) as JobView & { detail?: unknown; error?: unknown; region?: string | null }
+  if (r.ok) return j
+  if (typeof j.error === 'string') throw Object.assign(new Error(j.error), { region: j.region ?? null })
+  throw new Error(typeof j.detail === 'string' ? j.detail : apiError(path, r.status))
+}
 
 export const fmtBytes = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(b / 1e3))} kB`)
 

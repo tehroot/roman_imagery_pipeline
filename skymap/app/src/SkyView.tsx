@@ -8,6 +8,7 @@ import { ellipseRing, objectsNear, typeText, type CatObject } from './objects'
 import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, type RenderJob, type SkyboxWcs } from './skybox'
 import type { Box, Region } from './batch'
 import type { SharedRender } from './gallery'
+import type { Region as AnalysisRegion } from './regions'
 import type { Layers, Ring, RomanProduct, Selection, SkyData, ScheduleVisit } from './types'
 
 export const COLORS = {
@@ -21,6 +22,8 @@ export const COLORS = {
   render: '#7dffb0',
   /** The shared renders of all visitors (catalogue). */
   shared: '#d9b8ff',
+  /** Regions of a render analysis (cyan, as in the SB figure). */
+  region: '#3ee6e6',
   object: '#d7dcea',
 }
 
@@ -183,6 +186,11 @@ interface Props {
   viewRef: MutableRefObject<(() => ViewState) | null>
   /** Region tool on: a drag on the map draws a box instead of moving the view. */
   regionMode: boolean
+  /** The analysis box tool: a drag gives its 4 sky corners (onBox), not a batch region. */
+  boxTool: boolean
+  onBox: (corners: [number, number][] | null, why?: string) => void
+  /** The regions of the open analysis panels: outlines with names (controls dashed). */
+  analysisRegions: { key: string; regions: AnalysisRegion[] }[]
   /** A finished drag: the region, or null and the reason. */
   onRegion: (r: Region | null, why?: string) => void
   /** The selected region and its planned tiles (drawn until the batch starts or the plan closes). */
@@ -277,7 +285,7 @@ function dropImageLayer(aladin: Any, name: string) {
   aladin.removeImageLayer(name)
 }
 
-export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, shared, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
+export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, shared, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, boxTool, onBox, analysisRegions, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
   const divRef = useRef<HTMLDivElement>(null)
   const al = useRef<Any>(null)
   const objs = useRef<Record<string, Any>>({})
@@ -703,6 +711,15 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       aladin.addOverlay(so)
       const sm = cat('Shared renders: markers', COLORS.shared, 11, 'triangle')
       Object.assign(objs.current, { sharedOutline: so, sharedMarks: sm })
+
+      // Analysis regions of the open result panels: measured regions solid, control regions dashed, names as labels
+      const ar = A.graphicOverlay({ name: 'Analysis regions', color: COLORS.region, lineWidth: 2 })
+      aladin.addOverlay(ar)
+      const ac = A.graphicOverlay({ name: 'Analysis control regions', color: COLORS.region, lineWidth: 1.5, lineDash: [5, 4] })
+      aladin.addOverlay(ac)
+      const an = A.catalog({ name: 'Analysis region names', color: COLORS.region, sourceSize: 6, shape: 'circle', displayLabel: true, labelColumn: 'label', labelColor: COLORS.region, labelFont: '600 12px Inter, system-ui, sans-serif' })
+      aladin.addCatalog(an)
+      Object.assign(objs.current, { regionOutline: ar, regionControl: ac, regionNames: an })
 
       // Skybox renders: a dashed box per request (running or finished)
       const rb = A.graphicOverlay({ name: 'Skybox render boxes', color: COLORS.render, lineWidth: 2, lineDash: [6, 4] })
@@ -1313,6 +1330,24 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     sm.addSources(shared.map((s) => A.source(s.ra, s.dec, { name: s.key, __sel: { kind: 'shared', item: s } })))
   }, [ready, shared])
 
+  // ---- analysis regions (phase 2): the regions of the open result panels
+  useEffect(() => {
+    if (!ready) return
+    const { regionOutline: ar, regionControl: ac, regionNames: an } = objs.current
+    ar.removeAll()
+    ac.removeAll()
+    an.removeAll()
+    for (const { regions } of analysisRegions) {
+      const controls = new Set(regions.map((r) => r.control).filter(Boolean))
+      for (const r of regions) {
+        const p = A.polygon(r.poly, { color: COLORS.region, lineWidth: controls.has(r.name) ? 1.5 : 2 })
+        ;(controls.has(r.name) ? ac : ar).addFootprints([p])
+      }
+      // the label at the first vertex (RA max, Dec max: the top left of a box, north up)
+      an.addSources(regions.map((r) => A.source(r.poly[0][0], r.poly[0][1], { label: r.name })))
+    }
+  }, [ready, analysisRegions])
+
   // ---- stitched exports: one image layer per shown export PNG; a hidden export gives its layer back (as the renders)
   const exportLayers = useRef<Record<string, Any>>({})
   useEffect(() => {
@@ -1368,7 +1403,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     const xb = Math.max(d.x0, d.x1)
     const ya = Math.min(d.y0, d.y1)
     const yb = Math.max(d.y0, d.y1)
-    if (xb - xa < 8 || yb - ya < 8) return onRegion(null, 'The box is too small. Drag a larger box.')
+    const fail = (why: string) => (boxTool ? onBox(null, why) : onRegion(null, why))
+    if (xb - xa < 8 || yb - ya < 8) return fail('The box is too small. Drag a larger box.')
     const w2p = (x: number, y: number): [number, number] | null => {
       try {
         const v = a.pix2world(x, y, 'icrs')
@@ -1379,7 +1415,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     }
     const corners = [w2p(xa, ya), w2p(xb, ya), w2p(xb, yb), w2p(xa, yb)]
     const center = w2p((xa + xb) / 2, (ya + yb) / 2)
-    if (!center || corners.some((c) => !c)) return onRegion(null, 'All of the box must be on the sky.')
+    if (!center || corners.some((c) => !c)) return fail('All of the box must be on the sky.')
+    if (boxTool) return onBox(corners as [number, number][])
     const radius = Math.max(...corners.map((c) => sepDeg(center[0], center[1], c![0], c![1]))) + 0.1
     const inside = cells.filter((c) => {
       if (sepDeg(center[0], center[1], c.ra, c.dec) > radius) return false
@@ -1449,7 +1486,7 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
     // images (an Aladin compositing problem, see README); with a black ground they read as the black sky.
     <div className="sky" style={sky ? undefined : { background: '#000' }}>
       <div ref={divRef} className="aladin" />
-      {regionMode && (
+      {(regionMode || boxTool) && (
         <div
           className="region-capture"
           onPointerDown={(e) => {
@@ -1483,6 +1520,8 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       {building && <div className="sky-loading">Loading visit footprints…</div>}
       {regionMode ? (
         <div className="sky-hint">Drag a box over the Roman skycells. Esc cancels.</div>
+      ) : boxTool ? (
+        <div className="sky-hint">Drag a box for an analysis region. Each box becomes a region with RA and Dec edges. Esc stops.</div>
       ) : ready && fov > POLY_MAX_FOV && (
         <div className="sky-hint">
           Coverage maps show at this scale. Zoom in below {POLY_MAX_FOV}° to see each visit footprint.

@@ -176,6 +176,8 @@ export class AuthError extends Error {
   readonly status: number
   /** The answer came from the API (JSON); false: from CloudFront's WAF (plain text: region, rate limit, breaker). */
   readonly fromApi: boolean
+  /** A 400 of an analysis with regions: the refused region (null: a problem of the whole list); else undefined. */
+  region?: string | null
   constructor(message: string, status: number, fromApi = true) {
     super(message)
     this.status = status
@@ -252,6 +254,8 @@ export interface CloudJob {
   stage?: string
   detail?: string
   error?: string
+  /** An analysis job that failed on a region: its name. */
+  error_region?: string
   elapsed_s?: number
   cancel_requested?: boolean
   /** Progress of the running step (same fields as the local API's; the worker writes it at most every 10 s). */
@@ -291,8 +295,12 @@ export async function cloudMe(signal?: AbortSignal): Promise<CloudMe> {
 /** Send a job to the cloud job API (POST /api/jobs). The API checks the spec and the member's limits. */
 export async function submitCloudJob(kind: 'skybox' | 'batch' | 'export' | 'composite' | 'analyze', spec: Record<string, unknown>, label: string): Promise<CloudJob> {
   const r = await cloudFetch('jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, spec, label }) })
-  const { body, error, fromApi } = await readAnswer<CloudJob>(r, '/api/jobs')
-  if (!r.ok) throw new AuthError(error, r.status, fromApi)
+  const { body, error, fromApi } = await readAnswer<CloudJob & { region?: string | null }>(r, '/api/jobs')
+  if (!r.ok) {
+    const e = new AuthError(error, r.status, fromApi)
+    if (r.status === 400 && 'region' in body) e.region = body.region ?? null
+    throw e
+  }
   return body
 }
 

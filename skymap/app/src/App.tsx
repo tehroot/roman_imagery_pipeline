@@ -8,6 +8,7 @@ import * as auth from './auth'
 import * as gallery from './gallery'
 import * as fits from './fits'
 import * as analysis from './analysis'
+import * as regionsLib from './regions'
 import { Tour, type TourStep } from './Tour'
 import { DEPTH_COLORS, GROUP_YEARS, groupYearColor } from './depth'
 import type { Box, Region, SplitMode } from './batch'
@@ -634,6 +635,31 @@ export default function App() {
     [reloadCellsSoon],
   )
   const [regionMode, setRegionMode] = useState(false)
+  // the analysis box tool (phase 2): a drawn box becomes a region of that render; Esc stops it
+  const drawFor = regionsLib.useDrawFor()
+  const onBox = useCallback(
+    (corners: [number, number][] | null, why?: string) => {
+      if (!drawFor) return
+      if (!corners) return regionsLib.setMark(drawFor.key, { name: '', msg: why ?? 'The box was not taken.' })
+      const rs = regionsLib.getRegions(drawFor.key)
+      if (rs.length >= regionsLib.UI_MAX_REGIONS) return regionsLib.setDrawFor(null)
+      regionsLib.setRegions(drawFor.key, [...rs, { name: regionsLib.newName(rs), poly: regionsLib.boxFromCorners(corners), control: null, mask_sources: true }])
+      if (rs.length + 1 >= regionsLib.UI_MAX_REGIONS) regionsLib.setDrawFor(null)
+    },
+    [drawFor],
+  )
+  useEffect(() => {
+    if (!drawFor) return
+    const k = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') regionsLib.setDrawFor(null)
+    }
+    window.addEventListener('keydown', k)
+    return () => window.removeEventListener('keydown', k)
+  }, [drawFor])
+  // the regions of the open analysis panels, for the map
+  const openKeys = analysis.useOpenKeys()
+  const allRegions = regionsLib.useAllRegions()
+  const mapRegions = useMemo(() => allRegions.filter((x) => openKeys.includes(x.key)), [allRegions, openKeys])
   const [region, setRegion] = useState<Region | null>(null)
   const [regionMsg, setRegionMsg] = useState<string | null>(null)
   const [split, setSplit] = useState<SplitMode>('skycell')
@@ -1149,7 +1175,10 @@ export default function App() {
           cells={cells}
           fields={fields}
           viewRef={viewRef}
-          regionMode={regionMode}
+          regionMode={regionMode && !drawFor}
+          boxTool={!!drawFor}
+          onBox={onBox}
+          analysisRegions={mapRegions}
           onRegion={onRegion}
           region={region}
           planTiles={planTiles}
@@ -2529,6 +2558,298 @@ function AnalyzeButton({ k, mode, card }: { k: string; mode: analysis.AnalysisMo
   )
 }
 
+/** A number field that keeps the typed text until it is committed (blur or Enter). */
+function NumField({ value, label, onCommit }: { value: number; label: string; onCommit: (v: number) => void }) {
+  const [text, setText] = useState(value.toFixed(6))
+  // a new value from outside (another field, an import) replaces the text (React's "adjust state on a prop change")
+  const [seen, setSeen] = useState(value)
+  if (seen !== value) {
+    setSeen(value)
+    setText(value.toFixed(6))
+  }
+  const commit = () => {
+    const v = Number(text)
+    if (Number.isFinite(v) && v !== value) onCommit(v)
+    else setText(value.toFixed(6))
+  }
+  return (
+    <input
+      className="rg-num"
+      type="text"
+      inputMode="decimal"
+      aria-label={label}
+      title={label}
+      value={text}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === 'Enter' && commit()}
+    />
+  )
+}
+
+/** A text field that commits on blur or Enter (a region name: the controls that name it follow). */
+function NameField({ value, onCommit }: { value: string; onCommit: (v: string) => void }) {
+  const [text, setText] = useState(value)
+  const [seen, setSeen] = useState(value)
+  if (seen !== value) {
+    setSeen(value)
+    setText(value)
+  }
+  const commit = () => (text !== value ? onCommit(text) : undefined)
+  return <input className="rg-name" type="text" aria-label="Region name" maxLength={40} value={text} onChange={(e) => setText(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === 'Enter' && commit()} />
+}
+
+/** Regions of one render (phase 2): boxes with RA/Dec edges, drawn on the map or typed, with JSON import and export. */
+function RegionEditor({ k, mode, busy }: { k: string; mode: analysis.AnalysisMode; busy?: string }) {
+  const rs = regionsLib.useRegions(k)
+  const mark = regionsLib.useMark(k)
+  const drawing = regionsLib.useDrawFor()?.key === k
+  const [wcs, setWcs] = useState<skybox.SkyboxWcs | null>(null)
+  const [json, setJson] = useState<string | null>(null)
+  const [jsonErr, setJsonErr] = useState<string | null>(null)
+  useEffect(() => {
+    let live = true
+    analysis.renderWcs(k, mode).then(
+      (w) => live && setWcs(w),
+      () => {},
+    )
+    return () => {
+      live = false
+    }
+  }, [k, mode])
+  const problems = regionsLib.check(rs, wcs)
+  const put = (next: regionsLib.Region[]) => regionsLib.setRegions(k, next)
+  const patch = (i: number, f: (r: regionsLib.Region) => regionsLib.Region) => put(rs.map((r, j) => (j === i ? f(r) : r)))
+  const rename = (i: number, name: string) => {
+    const old = rs[i].name
+    put(rs.map((r, j) => (j === i ? { ...r, name } : r.control === old ? { ...r, control: name } : r)))
+  }
+  const remove = (i: number) => {
+    const old = rs[i].name
+    put(rs.filter((_, j) => j !== i).map((r) => (r.control === old ? { ...r, control: null } : r)))
+  }
+  const addCentreBox = () => {
+    if (!wcs) return
+    // a box of a tenth of the render's smaller side, at the render centre
+    const half = (Math.min(wcs.naxis[0], wcs.naxis[1]) * Math.abs(wcs.cdelt[1])) / 20
+    const [ra, dec] = wcs.crval
+    const dra = half / Math.max(0.01, Math.cos((dec * Math.PI) / 180))
+    put([...rs, { name: regionsLib.newName(rs), poly: regionsLib.boxPoly(ra - dra, ra + dra, dec - half, dec + half), control: null, mask_sources: true }])
+  }
+  const full = rs.length >= regionsLib.UI_MAX_REGIONS
+  const listProblem = problems.get('') ?? (mark && !mark.name ? mark.msg : null)
+  return (
+    <div className="rg">
+      <h4>Regions</h4>
+      <p className="fine">
+        Boxes with RA and Dec edges in degrees, at most {regionsLib.UI_MAX_REGIONS}. The excess of a region is its mean over the sky median of the render; a
+        control region gives the difference of the two.
+      </p>
+      {rs.map((r, i) => {
+        const e = regionsLib.boxEdges(r.poly)
+        const bad = (mark?.name === r.name ? mark.msg : null) ?? problems.get(r.name)
+        const px = regionsLib.areaPx(r, wcs)
+        return (
+          <div key={i} className={`rg-row${bad ? ' bad' : ''}`}>
+            <div className="rg-line">
+              <NameField value={r.name} onCommit={(v) => rename(i, v)} />
+              <label className="fine">
+                control{' '}
+                <select value={r.control ?? ''} onChange={(ev) => patch(i, (x) => ({ ...x, control: ev.target.value || null }))}>
+                  <option value="">none</option>
+                  {rs
+                    .filter((o) => o.name !== r.name)
+                    .map((o) => (
+                      <option key={o.name} value={o.name}>
+                        {o.name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label className="fine" title="Mask compact sources inside the region (pixels more than 4 × the pixel noise above a 15 px median)">
+                <input type="checkbox" checked={r.mask_sources} onChange={() => patch(i, (x) => ({ ...x, mask_sources: !x.mask_sources }))} /> mask sources
+              </label>
+              <button className="link-btn" onClick={() => remove(i)} aria-label={`Remove region ${r.name}`}>
+                Remove
+              </button>
+            </div>
+            {e ? (
+              <div className="rg-line">
+                <span className="fine">RA</span>
+                <NumField value={e.raMin} label={`${r.name}: RA min (degrees)`} onCommit={(v) => patch(i, (x) => ({ ...x, poly: regionsLib.boxPoly(v, e.raMax, e.decMin, e.decMax) }))} />
+                <NumField value={e.raMax} label={`${r.name}: RA max (degrees)`} onCommit={(v) => patch(i, (x) => ({ ...x, poly: regionsLib.boxPoly(e.raMin, v, e.decMin, e.decMax) }))} />
+                <span className="fine">Dec</span>
+                <NumField value={e.decMin} label={`${r.name}: Dec min (degrees)`} onCommit={(v) => patch(i, (x) => ({ ...x, poly: regionsLib.boxPoly(e.raMin, e.raMax, v, e.decMax) }))} />
+                <NumField value={e.decMax} label={`${r.name}: Dec max (degrees)`} onCommit={(v) => patch(i, (x) => ({ ...x, poly: regionsLib.boxPoly(e.raMin, e.raMax, e.decMin, v) }))} />
+              </div>
+            ) : (
+              <span className="fine">Polygon with {r.poly.length} vertices (edit it as JSON).</span>
+            )}
+            <span className="fine">{px != null ? `${Math.round(px).toLocaleString()} px on the render grid` : ''}</span>
+            {bad && <span className="row-meta warn">{bad}</span>}
+          </div>
+        )
+      })}
+      {listProblem && <p className="warn">{listProblem}</p>}
+      <span className="render-actions">
+        <button className="link-btn" onClick={() => regionsLib.setDrawFor(drawing ? null : k)} aria-pressed={drawing} disabled={full}>
+          {drawing ? 'Drawing: drag a box on the map (Esc stops)' : 'Draw a box'}
+        </button>
+        <button className="link-btn" onClick={addCentreBox} disabled={full || !wcs}>
+          Add a box
+        </button>
+        <button
+          className="link-btn"
+          onClick={() => {
+            setJsonErr(null)
+            setJson(json == null ? JSON.stringify(regionsLib.specRegions(rs), null, 1) : null)
+          }}
+          aria-expanded={json != null}
+        >
+          JSON
+        </button>
+        {rs.length > 0 && (
+          <button className="link-btn" onClick={() => put([])}>
+            Remove all
+          </button>
+        )}
+      </span>
+      {json != null && (
+        <div className="rg-json">
+          <textarea aria-label="Regions as JSON" value={json} onChange={(e) => setJson(e.target.value)} rows={8} spellCheck={false} />
+          <span className="render-actions">
+            <button
+              className="link-btn"
+              onClick={() => {
+                try {
+                  put(regionsLib.parseRegions(json))
+                  setJsonErr(null)
+                } catch (e) {
+                  setJsonErr(e instanceof Error ? e.message : String(e))
+                }
+              }}
+            >
+              Use this JSON
+            </button>
+            <span className="fine">The same list as the job spec ("regions").</span>
+          </span>
+          {jsonErr && <span className="row-meta warn">{jsonErr}</span>}
+        </div>
+      )}
+      <span className="render-actions">
+        <button className="action" onClick={() => analysis.requestAnalysis(k, mode, rs)} disabled={!rs.length || problems.size > 0 || !!busy || !wcs}>
+          {busy ? `Measuring: ${busy}…` : `Measure ${rs.length === 1 ? 'the region' : `${rs.length} regions`}`}
+        </button>
+        {mode === 'member' && <span className="fine">One cloud job; it counts toward your daily jobs.</span>}
+      </span>
+    </div>
+  )
+}
+
+/** 1e-4 MJy/sr, the unit of the region table. */
+const e4 = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? 'none' : (v * 1e4).toFixed(1))
+
+/** Phase-2 results: per band, one row per region; values in 1e-4 MJy/sr; the systematic error stays a separate column. */
+function RegionTable({ a }: { a: analysis.Analysis }) {
+  const rs = a.regions ?? []
+  if (!rs.length) return null
+  const bands = [...new Set(rs.flatMap((r) => Object.keys(r.bands)))]
+  return (
+    <>
+      {bands.map((f) => {
+        const models = [...new Set(rs.map((r) => r.bands[f]?.large_model).filter(Boolean))]
+        const pairs = rs.filter((r) => r.bands[f]?.minus_control)
+        return (
+          <div key={f} className="rg-result">
+            <h4>Regions{bands.length > 1 ? `, ${f}` : ` (${f})`}</h4>
+            <div className="table-scroll">
+              <table className="cov-table">
+                <caption className="fine" style={{ textAlign: 'left' }}>
+                  Excess over the sky median, in 10⁻⁴ MJy/sr: ± the statistical error; the background systematic is a separate number.
+                </caption>
+                <thead>
+                  <tr>
+                    <th>Region</th>
+                    <th>Excess ± stat</th>
+                    <th>± bkg</th>
+                    <th>S/N</th>
+                    <th>μ (mag/″²)</th>
+                    <th>Local bkg</th>
+                    <th>Pixels</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rs.map((r) => {
+                    const b = r.bands[f]
+                    if (!b) return null
+                    if (b.status !== 'ok')
+                      return (
+                        <tr key={r.name}>
+                          <td>{r.name}</td>
+                          <td colSpan={6} className="warn">
+                            {b.status}
+                          </td>
+                        </tr>
+                      )
+                    return (
+                      <tr key={r.name}>
+                        <td>{r.name}</td>
+                        <td>
+                          {e4(b.excess)} ± {e4(b.error)}
+                        </td>
+                        <td title={b.excess_large != null ? `Excess over the large-scale background model: ${e4(b.excess_large)}` : undefined}>{e4(b.background_systematic)}</td>
+                        <td>{b.snr != null ? b.snr.toFixed(1) : 'none'}</td>
+                        <td>{fmtMag(b.mu)}</td>
+                        <td>{e4(b.local_background)}</td>
+                        <td title={`${b.n_masked ?? 0} masked; ${b.finite_fraction != null ? (b.finite_fraction * 100).toFixed(1) : '?'} % with data`}>{b.npix?.toLocaleString() ?? 'none'}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {pairs.length > 0 && (
+              <table className="cov-table">
+                <caption className="fine" style={{ textAlign: 'left' }}>
+                  Region minus its control, in 10⁻⁴ MJy/sr (the two statistical errors in quadrature)
+                </caption>
+                <thead>
+                  <tr>
+                    <th>Region − control</th>
+                    <th>Difference ± error</th>
+                    <th>S/N</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pairs.map((r) => {
+                    const m = r.bands[f].minus_control!
+                    return (
+                      <tr key={r.name}>
+                        <td>
+                          {r.name} − {r.control}
+                        </td>
+                        <td>
+                          {e4(m.value)} ± {e4(m.error)}
+                        </td>
+                        <td>{m.snr.toFixed(1)}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            )}
+            <p className="fine">
+              {a.regions_method ? `${a.regions_method}${a.regions_method.endsWith('.') ? '' : '.'} ` : ''}
+              {models.length ? `Large-scale background model for the systematic: ${models.join(', ')}. ` : ''}Local bkg: the mean of the phase-1 background map over the region,
+              relative to the sky median (none: too few sky pixels under the region).
+            </p>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
 /**
  * Download links of an analysis result, in this order, when the result has the file. The SB map PNG is the map layer
  * (no labels); the SB figure has a colour bar, contour labels, scale bar, N/E arrows, title and region outlines.
@@ -2675,6 +2996,7 @@ function AnalysisPanel({ k, mode }: { k: string; mode: analysis.AnalysisMode | n
           </tbody>
         </table>
       )}
+      <RegionTable a={a} />
       {sb && (
         <div className="sb-legend">
           <span>
@@ -2710,6 +3032,7 @@ function AnalysisPanel({ k, mode }: { k: string; mode: analysis.AnalysisMode | n
           </button>
         )}
       </span>
+      <RegionEditor k={k} mode={mode} busy={v.busy} />
       <details>
         <summary>Methods</summary>
         {bands.map(([f, b]) =>
@@ -4289,6 +4612,12 @@ const Help = memo(function Help(p: {
           {mode === 'local'
             ? ' The result stays on the pipeline server; the same request gives it again at once.'
             : ' Analysis is for signed-in members: each analysis is a cloud job that counts toward the daily jobs, one at a time. The result of an analysis of a shared render is private to the member.'}
+        </p>
+        <p>
+          Regions: under the result, add boxes (Draw a box on the map, Add a box, or JSON), at most 20. Each region gets its mean over the sky median of the
+          render, ± the statistical error from the empty apertures, the background systematic as a separate number, S/N and the surface brightness. A
+          control region gives the difference of the two. Compact sources inside a region are masked unless you turn the mask off. The regions of each
+          render stay in this browser; the same regions give the stored result at once.
         </p>
       </details>
       <details>

@@ -697,6 +697,41 @@ map. Backend: commit `7d4d733` (pipeline session).
   `/members` answers: queue and progress text, done, SB map as a data URL
   (shown, hidden, shown again with `;v=1`), signed query unchanged, 429 text.
 
+### Analysis regions, phase 2 (2026-12-12)
+
+Region tool of `docs/analysis-design.md` sections 4, 4.1 and 11 (backend
+`27a614b`): boxes with RA/Dec edges, measured against the sky median of the
+render.
+
+- `src/regions.ts`: the regions of each render key in localStorage
+  (`skymap.regions.v1.<key>`); the server's checks ported (names
+  `[A-Za-z0-9_ -]{1,40}` and unique, 3 to 64 vertices, control = another
+  region, inside the render pixel grid via the render's TAN WCS, simple
+  polygon, area at least 100 px) plus the UI limit of 20 regions. A list with
+  a problem cannot be sent; the row shows the text.
+- Entry: "Draw a box" (the map's drag tool; the drawn corners become a box
+  with the RA/Dec extent of the corners), "Add a box" (a tenth of the render
+  at its centre), typed RA/Dec edges (6 decimals), and JSON import/export of
+  the same `regions` array as the job spec. An imported polygon that is not a
+  box keeps its vertices (edit it as JSON).
+- Job: `regions` in the local POST body and in the cloud spec; the server
+  reuses the stored phase-1 result. While it runs, the earlier result stays on
+  show. A 400 `{"error", "region"}` or a job error with `error_region` marks
+  that row; the earlier result stays.
+- Result: per band a table in 1e-4 MJy/sr: excess ± statistical error, the
+  background systematic as its own column (never added), S/N, mu, local
+  background, good pixels; a second table for region minus control; the
+  method text and the large-scale model in the footnote.
+- Map: the regions of the open result panels in cyan with their names;
+  control regions dashed.
+- Test (dev server, local API): the 9 regions of section 8 imported as JSON
+  gave the stored result (`cached: true`, so the same parameter hash as the
+  pipeline session's run) with its values (stream_ridge 53.9 ± 9.3, ridge
+  minus control 62.9 ± 13.1, 4.8 sigma); 21 regions: the 21st is marked and
+  Measure is off; a region outside the render: server 400, row marked, result
+  kept; a drawn box became a region with RA/Dec edges. Member path with
+  mocked `/api/jobs`: 400 with region, job error with `error_region`, success.
+
 ### Member login (Phase 1c, first step: 2026-12-11)
 
 Members sign in with Cognito's hosted pages (password and TOTP; `docs/login-and-mfa.md`).

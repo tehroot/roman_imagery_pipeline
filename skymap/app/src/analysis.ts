@@ -12,6 +12,7 @@ import * as auth from './auth'
 import * as gallery from './gallery'
 import * as skybox from './skybox'
 import type { SkyboxWcs } from './skybox'
+import { setMark, specRegions, type Region } from './regions'
 
 export type AnalysisMode = 'local' | 'member'
 
@@ -50,11 +51,38 @@ export interface Analysis {
   bands: Record<string, BandResult>
   colours?: { pairs: { colour: string; n_good: number; median: number | null; scatter: number | null }[]; psf_matched?: boolean; method?: string }
   sb_map?: SbMapInfo
+  regions?: RegionResult[]
+  regions_method?: string
+}
+
+/** Phase 2: one band of one region. Values in MJy/sr; mu in AB mag/arcsec² (null when the excess is not positive). */
+export interface RegionBand {
+  status: string
+  npix?: number
+  finite_fraction?: number
+  n_masked?: number
+  excess?: number
+  error?: number
+  snr?: number
+  mu?: number | null
+  local_background?: number | null
+  excess_large?: number | null
+  background_systematic?: number | null
+  large_model?: string
+  minus_control?: { value: number; error: number; snr: number } | null
+}
+
+export interface RegionResult {
+  name: string
+  control: string | null
+  mask_sources: boolean
+  npix_region?: number
+  bands: Record<string, RegionBand>
 }
 
 export type AnalysisState =
   | { s: 'working'; text: string }
-  | { s: 'done'; a: Analysis; files: Record<string, string>; at: number; job?: string }
+  | { s: 'done'; a: Analysis; files: Record<string, string>; at: number; job?: string; /** A run with regions is on its way. */ busy?: string }
   | { s: 'error'; msg: string; job?: string }
 
 /** A signed link older than this gets new ones from the job (they are valid for 1 hour). */
@@ -100,10 +128,14 @@ export const useSbMap = (key: string) => useSyncExternalStore(subscribe, () => m
 export const useSbMapBusy = (key: string) => useSyncExternalStore(subscribe, () => mapBusy.get(key))
 /** The result panel of a render is open (the row and the card share it). */
 const open = new Set<string>()
+let openList: string[] = []
 export const useOpen = (key: string) => useSyncExternalStore(subscribe, () => open.has(key))
+/** The render keys whose result panel is open (their regions show on the map). */
+export const useOpenKeys = () => useSyncExternalStore(subscribe, () => openList)
 export function setOpen(key: string, on: boolean) {
   if (on) open.add(key)
   else open.delete(key)
+  openList = [...open]
   changed()
 }
 /** All SB maps on the map, for SkyView (the same list until a map is added or removed). */
@@ -135,24 +167,60 @@ function siteLink(u: string | undefined): string | null {
   return x.origin === window.location.origin ? x.toString() : null
 }
 
-async function local(key: string) {
-  set(key, { s: 'working', text: 'starting' })
-  let v = await skybox.startRenderAnalysis(key)
-  if (!skybox.isEnded(v.status)) v = await skybox.follow(v.job, (u) => set(key, { s: 'working', text: stepText(u.stage, u.progress) }))
+/** A region list that the server refused (HTTP 400 with the region name, or a job error with error_region). */
+export class RegionRefused extends Error {
+  readonly region: string | null
+  constructor(msg: string, region: string | null) {
+    super(msg)
+    this.region = region
+  }
+}
+
+/** Progress of a run: a first analysis shows it in place of the button; a run with regions keeps the result on show. */
+function progress(key: string, prev: AnalysisState | undefined) {
+  return (text: string) => set(key, prev?.s === 'done' ? { ...prev, busy: text } : { s: 'working', text })
+}
+
+async function local(key: string, prev: AnalysisState | undefined, rs?: Region[]) {
+  const say = progress(key, prev)
+  say('starting')
+  let v: skybox.JobView
+  try {
+    v = await skybox.startRenderAnalysis(key, rs?.length ? specRegions(rs) : undefined)
+  } catch (e) {
+    if (rs?.length && e instanceof Error && 'region' in e) throw new RegionRefused(e.message, (e as { region: string | null }).region)
+    throw e
+  }
+  if (!skybox.isEnded(v.status)) v = await skybox.follow(v.job, (u) => say(stepText(u.stage, u.progress)))
   const r = v.result as unknown as { analysis?: unknown; files?: Record<string, string> } | undefined
+  const er = (v as { error_region?: string }).error_region
+  if (er) throw new RegionRefused(v.error || 'the region was refused', er)
   if (v.status !== 'done' || !r?.analysis) throw new Error(v.error || v.message || `the analysis job ended: ${v.status}`)
   const files: Record<string, string> = {}
   for (const [name, path] of Object.entries(r.files ?? {})) if (typeof path === 'string' && path.startsWith('/files/')) files[name] = skybox.fileUrl(path)
   set(key, { s: 'done', a: checked(r.analysis), files, at: Date.now() })
 }
 
-async function cloud(key: string, job?: string) {
-  set(key, { s: 'working', text: job ? 'new links' : 'starting' })
-  let j = job ? await auth.getCloudJob(job) : await auth.submitCloudJob('analyze', { render: key }, `Analyze ${key}`)
+async function cloud(key: string, prev: AnalysisState | undefined, job?: string, rs?: Region[]) {
+  const say = progress(key, prev)
+  say(job ? 'new links' : 'starting')
+  let j: auth.CloudJob
+  if (job) j = await auth.getCloudJob(job)
+  else
+    try {
+      j = await auth.submitCloudJob('analyze', rs?.length ? { render: key, regions: specRegions(rs) } : { render: key }, `Analyze ${key}`)
+    } catch (e) {
+      // a 400 that names a region (or a list problem: region null)
+      if (rs?.length && e instanceof auth.AuthError && e.status === 400 && e.region !== undefined) throw new RegionRefused(e.message, e.region)
+      throw e
+    }
   for (;;) {
     if (j.status === 'done') break
-    if (j.status === 'error' || j.status === 'cancelled') throw new JobFailed(j.error || `the analysis job ended: ${j.status}`)
-    set(key, { s: 'working', text: j.status === 'queued' ? (j.queue_position ? `number ${j.queue_position} in the queue` : 'queued') : stepText(j.stage, j.progress) })
+    if (j.status === 'error' || j.status === 'cancelled') {
+      if (j.error_region) throw new RegionRefused(j.error || 'the region was refused', j.error_region)
+      throw new JobFailed(j.error || `the analysis job ended: ${j.status}`)
+    }
+    say(j.status === 'queued' ? (j.queue_position ? `number ${j.queue_position} in the queue` : 'queued') : stepText(j.stage, j.progress))
     await sleep(POLL_MS)
     j = await auth.getCloudJob(j.id)
   }
@@ -174,16 +242,27 @@ function message(e: unknown, mode: AnalysisMode): string {
   return mode === 'local' && /no such render/i.test(m) ? 'This render is not on this server.' : m
 }
 
-/** Start (or continue) the analysis of one render. A call while one runs does nothing. */
-export function requestAnalysis(key: string, mode: AnalysisMode): void {
+/**
+ * Start (or continue) the analysis of one render. A call while one runs does nothing. With regions, the job measures
+ * them too (phase 2; the server reuses the stored phase-1 result); a failure keeps the earlier result on show.
+ */
+export function requestAnalysis(key: string, mode: AnalysisMode, rs?: Region[]): void {
   const v = states.get(key)
-  if (v?.s === 'working' || fresh(v)) return
-  open.add(key)
+  if (v?.s === 'working' || (v?.s === 'done' && v.busy)) return
+  if (!rs && fresh(v)) return
+  if (!open.has(key)) {
+    open.add(key)
+    openList = [...open]
+  }
   // a finished cloud job whose links are old: ask the same job again, start no new job
-  const job = mode === 'member' ? v?.job : undefined
-  ;(mode === 'local' ? local(key) : cloud(key, job)).catch((e: unknown) =>
-    set(key, { s: 'error', msg: message(e, mode), job: job && !(e instanceof JobFailed) && !(e instanceof auth.AuthError && e.status === 404) ? job : undefined }),
-  )
+  const job = mode === 'member' && !rs ? v?.job : undefined
+  if (rs) setMark(key, null)
+  ;(mode === 'local' ? local(key, v, rs) : cloud(key, v, job, rs)).catch((e: unknown) => {
+    const msg = e instanceof RegionRefused ? e.message : message(e, mode)
+    if (rs) setMark(key, { name: e instanceof RegionRefused ? (e.region ?? '') : '', msg })
+    if (v?.s === 'done') set(key, { ...v, busy: undefined })
+    else set(key, { s: 'error', msg, job: job && !(e instanceof JobFailed) && !(e instanceof auth.AuthError && e.status === 404) ? job : undefined })
+  })
 }
 
 /** Links of a done result that are still valid (local links always are). */
@@ -195,13 +274,26 @@ const isHex = (c: string) => /^#[0-9a-fA-F]{6}$/.test(c)
 export const contourColour = (c: string) => (isHex(c) ? c : '#ffffff')
 
 /** The render's WCS: local renders from the API (/files/<key>.json), site renders from data/skybox/<key>.json. */
-async function renderWcs(key: string, mode: AnalysisMode): Promise<SkyboxWcs> {
+async function loadRenderWcs(key: string, mode: AnalysisMode): Promise<SkyboxWcs> {
   if (mode === 'local') return skybox.renderWcs(`/files/${key}.png`)
   const r = await fetch(gallery.sharedUrl(`data/skybox/${key}.json`))
   if (!r.ok) throw new Error(`the render file: HTTP ${r.status}`)
   const m = (await r.json()) as { wcs?: SkyboxWcs }
   if (!m.wcs) throw new Error('the render has no sky position (WCS)')
   return m.wcs
+}
+
+const wcsCache = new Map<string, Promise<SkyboxWcs>>()
+/** The render's WCS, once per key and mode (a failed load is tried again next time). */
+export function renderWcs(key: string, mode: AnalysisMode): Promise<SkyboxWcs> {
+  const k = `${mode}:${key}`
+  let p = wcsCache.get(k)
+  if (!p) {
+    p = loadRenderWcs(key, mode)
+    p.catch(() => wcsCache.delete(k))
+    wcsCache.set(k, p)
+  }
+  return p
 }
 
 /** A signed link as a data: URL. The map layer can then load it again without the signature (a changed query fails). */
