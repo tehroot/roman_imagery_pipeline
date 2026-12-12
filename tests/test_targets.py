@@ -77,7 +77,7 @@ def call(store, method, path, caller, body=None, query=None, **kw):
 
 
 def no_subs(out):
-    txt = json.dumps(out)
+    txt = out if isinstance(out, str) else json.dumps(out)
     for c in (OWNER, OTHER, ADMIN):
         assert c["owner"] not in txt, txt[:300]
 
@@ -349,3 +349,48 @@ def test_local_routes(store, monkeypatch):
     code, ln = local("POST", f"/targets/{t['id']}/links", {"kind": "render", "key": "2716747e3c5ccceb"})
     assert code == 201 and ln["where"] == ["local"]
     assert local("GET", "/targets/zzzz")[0] == 404
+
+
+# --- T1b: the public snapshot ----------------------------------------------------------------------
+
+def test_publisher_snapshot(store):
+    from roman_pipeline.cloud import targets_publish as P
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket="roman-test-snapshot")
+    get = lambda k: s3.get_object(Bucket="roman-test-snapshot", Key=P.PREFIX + k)  # noqa: E731
+    # first run, empty table: index.json exists (the signed-out Targets tab relies on it)
+    assert P.publish(store, s3, "roman-test-snapshot", now=1_765_500_100.0) == {"changed": 0, "index_rebuilt": True}
+    idx = json.loads(get("index.json")["Body"].read())
+    assert idx["targets"] == [] and idx["licence"] == "CC-BY-4.0" and get("index.json")["CacheControl"] == P.CACHE
+    t = make(store, body={**PAIR, "name": "=HYPERLINK(1)"})
+    call(store, "PUT", "/targets/me", ADMIN, {"licence": "CC-BY-4.0"})
+    call(store, "POST", f"/targets/{t['id']}/links", OWNER, {"kind": "job", "key": "j0123456789abcde"})
+    _, note = call(store, "POST", f"/targets/{t['id']}/notes", OWNER, {"text": "secret phone 555"})
+    call(store, "POST", f"/targets/{t['id']}/notes/{note['event']}/hide", ADMIN, {"reason": "personal data"})
+    out = P.publish(store, s3, "roman-test-snapshot", now=store.now() + 1)
+    assert out == {"changed": 1, "index_rebuilt": True}
+    tf = json.loads(get(f"t/{t['id']}.json")["Body"].read())
+    assert tf["target"]["designation"] == "RJS J043655.12-614848.0" and not tf["target"]["mine"]
+    assert tf["links"] == [] and tf["events_next"] is None                # job links stay out
+    assert "secret phone" not in json.dumps(tf) and any(e.get("hidden") for e in tf["events"])
+    assert tf["attribution"].count("contributor-") == 2                   # owner + admin (the hide)
+    for k in ("index.json", f"t/{t['id']}.json", "targets.csv", "targets.vot"):
+        body = get(k)["Body"].read().decode()
+        no_subs(body)
+        assert "@example" not in body
+    csvt = get("targets.csv")["Body"].read().decode()
+    assert "'=HYPERLINK(1)" in csvt and get("targets.csv")["ContentType"].startswith("text/csv")
+    vot = get("targets.vot")["Body"].read().decode()
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(vot)
+    ns = {"v": "http://www.ivoa.net/xml/VOTable/v1.3"}
+    assert len(root.findall(".//v:TR", ns)) == 1 and len(root.findall(".//v:FIELD", ns)) == len(P.VOT_FIELDS)
+    # nothing changed: no rewrite of the index (the 10-minute overlap still rereads recent targets)
+    store.table.update_item(Key={"pk": "sys#publisher", "sk": "state"}, UpdateExpression="SET watermark = :w",
+                            ExpressionAttributeValues={":w": __import__("decimal").Decimal("1999999999")})
+    assert P.publish(store, s3, "roman-test-snapshot", now=2_000_000_000.0) == {"changed": 0, "index_rebuilt": False}
+    # a write that commits late with an older "updated" (within 10 minutes) is still found
+    store.table.update_item(Key={"pk": f"t#{t['id']}", "sk": "meta"}, UpdateExpression="SET updated = :u",
+                            ExpressionAttributeValues={":u": __import__("decimal").Decimal("1999999700")})
+    assert P.publish(store, s3, "roman-test-snapshot", now=2_000_000_300.0)["changed"] == 1

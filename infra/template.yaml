@@ -850,6 +850,61 @@ Resources:
       LogGroupName: !Sub "/aws/lambda/${MonitorFunction}"
       RetentionInDays: 14
 
+  TargetsPublisherFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >
+          Public snapshot of the target registry (docs/targets-design.md 10.6, phase T1b): public reading
+          never touches DynamoDB. Writes data/catalog/targets/ (the existing /data/catalog/* route).
+        must: >
+          Contributor ids only (no sub, email or name); hidden-note text left out; Cache-Control 60 s;
+          the watermark item sys#publisher/state with a 10-minute overlap.
+      guard:
+        SuppressedRules:
+          - LAMBDA_INSIDE_VPC  # calls only AWS APIs; a VPC would need paid endpoints for no gain
+    Properties:
+      Description: Target registry public snapshot (roman_pipeline.cloud.targets_publish)
+      CodeUri: ../build/lambda-api.zip
+      Handler: roman_pipeline.cloud.targets_publish.handler
+      Timeout: 120
+      MemorySize: 256
+      Environment:
+        Variables:
+          ROMAN_TARGETS_TABLE: !Ref TargetsTable
+          ROMAN_BUCKET: !Ref DataBucket
+          SITE_DOMAIN: !Ref SiteDomain
+      Policies:
+        - !Ref TargetsPublisherPolicy
+      Events:
+        Every5Minutes:
+          Type: Schedule
+          Properties: {Schedule: rate(5 minutes)}
+
+  TargetsPublisherPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Roman target snapshot - read the registry, keep the watermark, write data/catalog/targets/
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow                                       # targets, children, the watermark item
+            Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem]
+            Resource: [!GetAtt TargetsTable.Arn, !Sub "${TargetsTable.Arn}/index/all-updated"]
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub "${DataBucket.Arn}/data/catalog/targets/*"
+
+  TargetsPublisherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_LOG_GROUP_ENCRYPTED  # encrypted at rest by default; no secrets in these logs
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${TargetsPublisherFunction}"
+      RetentionInDays: 14
+
   # --- home worker credentials (the access key is made by hand, never in this template) ---------
   WorkerUser:
     Type: AWS::IAM::User
