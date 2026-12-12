@@ -263,8 +263,12 @@ def _url_for(c):
 
 
 def handler(event: dict, context=None) -> dict:
+    from .regions import RegionError
+
     try:
         return _route(event)
+    except RegionError as e:
+        return _resp(400, {"error": str(e), "region": e.region})
     except jobs.JobError as e:
         return _resp(400, {"error": str(e)})
     except Exception as e:  # noqa: BLE001 - the client gets a 500 with the type only
@@ -334,6 +338,17 @@ def _route(event: dict) -> dict:
             extra = {k: spec_in[k] for k in ("fetch", "budget_gb") if k in spec_in}
             spec_in = {**jobs.export_spec_from_render(info, key, spec_in.get("formats") or ["fits"]), **extra}
         spec = jobs.check_spec(str(body.get("kind", "")), spec_in, tier)
+        if body.get("kind") == "analyze" and spec.get("regions"):
+            # The geometry needs the render's WCS (its JSON in S3): inside the render, simple, large enough.
+            from .regions import normalise_regions
+
+            try:
+                o = c.s3.get_object(Bucket=c.bucket, Key=f"data/skybox/{spec['render']}.json")
+                rinfo = json.loads(o["Body"].read())
+            except Exception:  # noqa: BLE001
+                return _resp(404, {"error": "no such render"})
+            w = rinfo.get("wcs") or {}
+            spec["regions"] = normalise_regions(spec["regions"], w, w.get("naxis"))
         now = time.time()
         item = jobs.new_job(body["kind"], spec, who["sub"], who["name"], body.get("label", ""), now, tier)
         # Daily quota + active-job slot + job in one transaction.

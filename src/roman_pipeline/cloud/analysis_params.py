@@ -64,3 +64,10 @@ def params_hash(params: dict) -> str:
     return hashlib.sha1(json.dumps([ANALYSIS_VERSION, params], sort_keys=True).encode()).hexdigest()[:12]
 
 
+
+
+def full_hash(params: dict, regions: list) -> str:
+    """The cache key of an analysis with regions (phase 1 keeps params_hash, so a regions job reuses it)."""
+    if not regions:
+        return params_hash(params)
+    return hashlib.sha1(json.dumps([ANALYSIS_VERSION, params, regions], sort_keys=True).encode()).hexdigest()[:12]

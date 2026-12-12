@@ -258,13 +258,17 @@ def check_spec(kind: str, spec, limits: dict) -> dict:
         key = str(spec.get("render", ""))
         if not KEY_RE.match(key):
             raise JobError("render must be a render key (16 hex characters)")
-        if spec.get("regions"):
-            raise JobError("regions are not available yet (phase 2)")
         try:
             params = normalise_params(spec.get("params"))
         except AnalysisError as e:
             raise JobError(str(e)) from None
-        return {"render": key, "params": params}
+        from .regions import normalise_regions
+
+        regions = normalise_regions(spec.get("regions"))      # RegionError: 400 with the region name
+        out = {"render": key, "params": params}
+        if regions:
+            out["regions"] = regions
+        return out
     if kind == "composite":
         base, top = str(spec.get("base", "")), str(spec.get("top", ""))
         if not (KEY_RE.match(base) and KEY_RE.match(top)):
@@ -351,6 +355,11 @@ def view(item: dict, url_for=None, admin: bool = False) -> dict:
     v = {k: item.get(k) for k in keys}
     v = {k: (float(x) if hasattr(x, "as_tuple") else x) for k, x in v.items() if x is not None}  # Decimal
     v["spec"] = json.loads(item.get("spec") or "{}")
+    if item.get("kind") == "analyze" and item.get("error"):
+        from .regions import error_region
+
+        if (r := error_region(item["error"])) is not None:
+            v["error_region"] = r
     if item.get("progress") and item.get("status") == "running":
         try:
             v["progress"] = json.loads(item["progress"])

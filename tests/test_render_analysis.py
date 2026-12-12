@@ -97,3 +97,95 @@ def test_end_to_end_two_bands(tmp_path):
     s = ra.summary(res, max_bytes=100)                              # too large: block maps dropped
     assert s["bands"]["F158"]["background"]["block_map"] is None
     assert json.loads((tmp_path / "out" / "result.json").read_text())["render"] == "abcdefabcdef0123"
+
+
+# --- phase 2: regions ---------------------------------------------------------------------------------
+
+WCS_2716 = {"crval": [69.22535535213211, -61.813155555555554], "crpix": [640.5, 384.5],
+            "cdelt": [1.5277777777777777e-05, 1.5277777777777777e-05], "pc": [[-1.0, 0.0], [0.0, 1.0]],
+            "naxis": [1280, 768]}
+RIDGE = [[69.242820, -61.811291], [69.234411, -61.811291], [69.234411, -61.811750], [69.242820, -61.811749]]
+WEST = [[69.223415, -61.811292], [69.215006, -61.811291], [69.215006, -61.811750], [69.223415, -61.811750]]
+
+
+def test_sky_to_pixel_equals_astropy():
+    from astropy.wcs import WCS
+
+    from roman_pipeline.cloud.regions import sky_to_pixel
+
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]; w.wcs.crval = WCS_2716["crval"]; w.wcs.crpix = WCS_2716["crpix"]
+    w.wcs.cdelt = WCS_2716["cdelt"]; w.wcs.pc = WCS_2716["pc"]
+    for lon, lat in RIDGE + WEST:
+        x, y = sky_to_pixel(lon, lat, WCS_2716)
+        ax, ay = w.all_world2pix([[lon, lat]], 0)[0]
+        assert x == pytest.approx(ax, abs=1e-6) and y == pytest.approx(ay, abs=1e-6)
+
+
+def test_region_checks():
+    from roman_pipeline.cloud.regions import RegionError, normalise_regions
+
+    good = [{"name": "stream_ridge", "poly": RIDGE, "control": "west"}, {"name": "west", "poly": WEST}]
+    out = normalise_regions(good, WCS_2716, WCS_2716["naxis"])
+    assert out[0]["mask_sources"] is True and out[1]["control"] is None
+    from roman_pipeline.cloud.analysis_params import full_hash
+    p = ra.normalise_params({})
+    reordered = [{"poly": RIDGE, "control": "west", "name": "stream_ridge", "mask_sources": True},
+                 {"control": None, "name": "west", "poly": WEST}]
+    assert full_hash(p, normalise_regions(reordered)) == full_hash(p, normalise_regions(good))   # key order free
+    bad = [
+        ([{"name": "a!", "poly": RIDGE}], "a!"),
+        ([{"name": "a", "poly": RIDGE}, {"name": "a", "poly": WEST}], "a"),
+        ([{"name": "a", "poly": RIDGE, "control": "a"}], "a"),
+        ([{"name": "a", "poly": RIDGE, "control": "nope"}], "a"),
+        ([{"name": "far", "poly": [[10, 10], [10.01, 10], [10.01, 10.01], [10, 10.01]]}], "far"),
+        ([{"name": "bow", "poly": [RIDGE[0], RIDGE[2], RIDGE[1], RIDGE[3]]}], "bow"),
+        ([{"name": "tiny", "poly": [[69.2300, -61.8130], [69.23005, -61.8130], [69.23005, -61.81302]]}], "tiny"),
+        ([{"name": f"r{i}", "poly": RIDGE} for i in range(51)], "r50"),
+    ]
+    for regions, name in bad:
+        with pytest.raises(RegionError) as e:
+            normalise_regions(regions, WCS_2716, WCS_2716["naxis"])
+        assert e.value.region == name, (name, str(e.value))
+
+
+def test_regions_recover_a_faint_stripe(tmp_path):
+    """Correlated noise plus a flat stripe of known intensity: the stripe region's excess is recovered
+    within its error, the control is consistent with zero, ridge minus control is significant, and a
+    small image uses the plane as its large-scale model."""
+    from astropy.io import fits
+    from scipy.ndimage import gaussian_filter
+
+    H, W, sky, amp = 300, 360, 0.2, 0.004
+    rng = np.random.default_rng(5)
+    d = sky + gaussian_filter(rng.normal(0, 0.01, (H, W)), 1.5)
+    d[140:160, 60:300] += amp                                       # a faint stripe, 20 x 240 px
+    h = fits.Header()
+    for k, v in (("CTYPE1", "RA---TAN"), ("CTYPE2", "DEC--TAN"), ("CRVAL1", 69.2), ("CRVAL2", -61.8),
+                 ("CRPIX1", (W + 1) / 2), ("CRPIX2", (H + 1) / 2), ("CD1_1", -0.055 / 3600), ("CD1_2", 0.0),
+                 ("CD2_1", 0.0), ("CD2_2", 0.055 / 3600), ("BUNIT", "MJy/sr"), ("EXTNAME", "F146")):
+        h[k] = v
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(d.astype(np.float32), h)]).writeto(tmp_path / "k.fits")
+    wcs = {"crval": [69.2, -61.8], "crpix": [(W + 1) / 2, (H + 1) / 2], "cdelt": [0.055 / 3600, 0.055 / 3600],
+           "pc": [[-1.0, 0.0], [0.0, 1.0]], "naxis": [W, H]}
+    from astropy.wcs import WCS as AW
+    aw = AW(h)
+
+    def box(x0, x1, y0, y1):
+        return [list(map(float, aw.all_pix2world([[x, y]], 0)[0])) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+
+    from roman_pipeline.cloud.regions import normalise_regions
+    regions = normalise_regions([{"name": "stripe", "poly": box(80, 280, 143, 157), "control": "ctl"},
+                                 {"name": "ctl", "poly": box(80, 280, 60, 74)}], wcs, wcs["naxis"])
+    params = ra.normalise_params({"n_apertures": 400, "nsigma": 3.0})
+    (tmp_path / "skybox").mkdir()
+    (tmp_path / "k.fits").rename(tmp_path / "skybox" / "k.fits")
+    res, out, cached = ra.run_analysis(tmp_path, "k", {"key": "k", "wcs": wcs}, params, regions)
+    assert res["status"]["phase2"] == "ok" and not cached
+    s, c = (next(r for r in res["regions"] if r["name"] == n)["bands"]["F146"] for n in ("stripe", "ctl"))
+    assert s["excess"] == pytest.approx(amp, abs=2 * s["error"]) and s["snr"] > 3
+    assert abs(c["snr"]) < 3
+    assert s["minus_control"]["value"] / s["minus_control"]["error"] > 3
+    assert s["large_model"] == "plane" and s["background_systematic"] >= 0 and s["mu"] is not None
+    res2, out2, cached2 = ra.run_analysis(tmp_path, "k", {"key": "k", "wcs": wcs}, params, regions)
+    assert cached2 and out2 == out and (out / "segm.fits").exists()

@@ -135,6 +135,8 @@ def _run(job_id: str, req: BoxRequest, work=None) -> None:
     except Exception as e:  # noqa: BLE001
         job["status"] = "error"
         job["error"] = str(e)
+        if getattr(e, "region", None):                   # a RegionError (regions of an analysis)
+            job["error_region"] = e.region
         job["trace"] = traceback.format_exc()[-2000:]
         prog.set("error", str(e)[:200])
     job["finished"] = time.time()
@@ -175,6 +177,8 @@ def _job_view(job_id: str) -> dict:
             v["bands_url"] = f"/files/{j['result']['bands']['file']}"
     if "error" in j:
         v["error"] = j["error"]
+    if "error_region" in j:
+        v["error_region"] = j["error_region"]
     return v
 
 
@@ -669,7 +673,7 @@ def render_analyze(key: str, body: dict | None = None):
     missing), then background, empty-aperture noise, depth, sources, SB map and colours on the CPU.
     Body {"params": {...}} (optional). The answer is a job (GET /jobs/{id}); its result names the
     files under /files/analysis/<key>/<hash>/ and holds the summary inline."""
-    from .cloud.analysis_params import AnalysisError, normalise_params, params_hash
+    from .cloud.analysis_params import AnalysisError, normalise_params
     from .cloud.jobs import KEY_RE
 
     if not KEY_RE.fullmatch(key):
@@ -681,23 +685,25 @@ def render_analyze(key: str, body: dict | None = None):
         params = normalise_params((body or {}).get("params"))
     except AnalysisError as e:
         raise HTTPException(400, str(e)) from e
-    if (body or {}).get("regions"):
-        raise HTTPException(400, "regions are not available yet (phase 2)")
-    h = params_hash(params)
+    from fastapi.responses import JSONResponse
+
+    from .cloud.analysis_params import full_hash
+    from .cloud.regions import RegionError, normalise_regions
+
+    rinfo = json.loads(p.read_text())
+    w = rinfo.get("wcs") or {}
+    try:
+        regions = normalise_regions((body or {}).get("regions"), w, w.get("naxis"))
+    except RegionError as e:
+        return JSONResponse(status_code=400, content={"error": str(e), "region": e.region})
+    h = full_hash(params, regions)
 
     def work(prog):
-        from .render_analysis import FILES, analyze_render_fits, summary
+        from .render_analysis import FILES, run_analysis, summary
         from .skybox import render_fits
 
         render_fits(CFG, _man(), key, prog)
-        out_dir = CFG.products_dir / "analysis" / key / h
-        cached = (out_dir / "result.json").exists()
-        if cached:
-            res = json.loads((out_dir / "result.json").read_text())
-        else:
-            prog.set("analyze", "phase 1 (CPU)")
-            d = CFG.products_dir / "skybox"
-            res = analyze_render_fits(d / f"{key}.fits", json.loads(p.read_text()), params, out_dir)
+        res, _out_dir, cached = run_analysis(CFG.products_dir, key, rinfo, params, regions, prog)
         prog.set("done", "analysis")
         return {"status": "done", "key": key, "hash": h, "dir": f"analysis/{key}/{h}",
                 "files": {n: f"/files/analysis/{key}/{h}/{n}" for n in FILES}, "analysis": summary(res),

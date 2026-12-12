@@ -974,3 +974,36 @@ def test_analyze_job_spec(aws):
     with pytest.raises(jobs.JobError):
         jobs.check_spec("analyze", {"render": "2716747e3c5ccceb"}, jobs.PUBLIC)
     assert jobs.worker_limits(jobs.MEMBER, "analyze")["runtime_s"] == 600
+
+
+def test_analyze_regions_api(aws):
+    """Regions: geometry checked against the render JSON in S3; a bad region gives 400 with its name;
+    a region error of the worker shows as error_region in the job view."""
+    from roman_pipeline.cloud.regions import RegionError, error_region
+
+    wcs = {"crval": [69.22535535213211, -61.813155555555554], "crpix": [640.5, 384.5],
+           "cdelt": [1.5277777777777777e-05, 1.5277777777777777e-05], "pc": [[-1.0, 0.0], [0.0, 1.0]],
+           "naxis": [1280, 768]}
+    aws.s3.put_object(Bucket=aws.bucket, Key="data/skybox/2716747e3c5ccceb.json", Body=json.dumps({"wcs": wcs}).encode())
+    ridge = [[69.242820, -61.811291], [69.234411, -61.811291], [69.234411, -61.811750], [69.242820, -61.811749]]
+    west = [[69.223415, -61.811292], [69.215006, -61.811291], [69.215006, -61.811750], [69.223415, -61.811750]]
+    good = [{"name": "stream_ridge", "poly": ridge, "control": "west"}, {"name": "west", "poly": west}]
+    code, v = call("POST", "/api/jobs", MEMBER, {"kind": "analyze", "spec": {"render": "2716747e3c5ccceb",
+                                                                             "regions": good}})
+    assert code == 202 and v["spec"]["regions"][1] == {"name": "west", "poly": west, "control": None,
+                                                       "mask_sources": True}
+    far = [[10, 10], [10.01, 10], [10.01, 10.01], [10, 10.01]]
+    for regions, name in (([{"name": "out", "poly": far}], "out"),
+                          ([{"name": f"r{i}", "poly": ridge} for i in range(51)], "r50"),
+                          ([{"name": "a", "poly": ridge, "control": "a"}], "a")):
+        code, v = call("POST", "/api/jobs", MEMBER, {"kind": "analyze", "spec": {"render": "2716747e3c5ccceb",
+                                                                                 "regions": regions}})
+        assert code == 400 and v["region"] == name, v
+    code, v = call("POST", "/api/jobs", MEMBER, {"kind": "analyze", "spec": {"render": "0000000000000000",
+                                                                             "regions": good}})
+    assert code == 404
+    text = RegionError("the region is not inside the render", "west").job_text()
+    assert error_region(text + " (job j1)") == "west" and error_region("other failure") is None
+    item = {"id": "j1", "kind": "analyze", "status": "error", "error": text + " (job j1)", "spec": "{}",
+            "created": 1.0, "finished": 2.0}
+    assert jobs.view(item)["error_region"] == "west"

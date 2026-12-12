@@ -322,3 +322,179 @@ def summary(result: dict, max_bytes: int = 250_000) -> dict:
                 b["background"]["block_map"] = None
                 b["background"]["block_map_note"] = "omitted here (size); see result.json"
     return s
+
+
+# --- phase 2: regions of the member (docs/analysis-design.md 4.1) ------------------------------------
+
+def _large_model(d: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, str]:
+    """Large-scale background: Background2D with box 256 px (at most min(W,H)/3) on the masked sky;
+    below 128 px a first-order plane fitted to the masked sky."""
+    from photutils.background import Background2D, MedianBackground
+
+    H, W = d.shape
+    box = min(256, min(H, W) // 3)
+    if box >= 128:
+        # exclude_percentile 50 as in phase 1: with the default 10, a box with more than 10 % masked
+        # pixels is dropped, and with ~25 % of the sky masked nearly all 256 px boxes go (a flat model).
+        try:
+            bk = Background2D(d, box, mask=~valid, filter_size=3, bkg_estimator=MedianBackground(),
+                              exclude_percentile=50)
+            return np.asarray(bk.background, float), f"box {box} px"
+        except ValueError:
+            pass                                   # too few usable boxes: the plane below
+    yy, xx = np.nonzero(valid)
+    A = np.c_[np.ones(xx.size), xx, yy]
+    coef, *_ = np.linalg.lstsq(A, d[valid], rcond=None)
+    Y, X = np.mgrid[0:H, 0:W]
+    return coef[0] + coef[1] * X + coef[2] * Y, "plane"
+
+
+def analyze_regions(fits_path: Path, params: dict, regions: list, wcs: dict, phase1: dict,
+                    phase1_dir: Path) -> list[dict]:
+    """Per region and band: excess over the masked sky median (not the phase-1 background map),
+    error from the empty-aperture curve at the region's good-pixel count, local background,
+    excess against the large-scale model, the compact-source mask, and minus_control."""
+    from astropy.io import fits
+    from scipy.ndimage import binary_dilation, median_filter
+    from skimage.draw import polygon as draw_polygon
+
+    from .cloud.regions import sky_to_pixel
+
+    with fits.open(fits_path) as hl:
+        bands = {h.header["EXTNAME"]: np.asarray(h.data, np.float64) for h in hl[1:] if h.data is not None}
+    seg = np.asarray(fits.getdata(phase1_dir / "segm.fits"))
+    any_band = next(iter(bands.values()))
+    H, W = any_band.shape
+    src_mask = binary_dilation(seg > 0, iterations=5)
+    rng = np.random.default_rng(params["seed"] + 1)
+    per_band = {}
+    for f, d in bands.items():
+        b1 = phase1["bands"].get(f) or {}
+        if "noise" not in b1:
+            continue
+        valid = np.isfinite(d) & ~src_mask
+        bg = b1["background"]
+        # The phase-1 map (block medians relative to the median) at full resolution; None -> NaN.
+        bm = np.array([[np.nan if v is None else v for v in row] for row in (bg.get("block_map") or [[None]])], float)
+        bp = int(bg.get("block_px") or params["block_px"])
+        yi = np.minimum(np.arange(H) // bp, bm.shape[0] - 1)
+        xi = np.minimum(np.arange(W) // bp, bm.shape[1] - 1)
+        large, large_name = _large_model(d, valid)
+        per_band[f] = {"d": d, "valid": valid, "bkg": bm[np.ix_(yi, xi)], "large": large,
+                       "large_model": large_name, "median": b1["background"]["median"],
+                       "rms": b1["noise"]["pixel_rms"], "curve": list(b1["noise"]["empty_apertures"])}
+    out = []
+    for r in regions:
+        px = [sky_to_pixel(ra, dec, wcs) for ra, dec in r["poly"]]
+        rr, cc = draw_polygon([p[1] for p in px], [p[0] for p in px], shape=(H, W))
+        entry = {"name": r["name"], "control": r["control"], "mask_sources": r["mask_sources"], "poly": r["poly"],
+                 "npix_region": int(rr.size), "bands": {}}
+        if rr.size:
+            y0, y1 = max(0, int(rr.min()) - 8), min(H, int(rr.max()) + 9)
+            x0, x1 = max(0, int(cc.min()) - 8), min(W, int(cc.max()) + 9)
+        else:
+            y0 = y1 = x0 = x1 = 0
+        for f, B in per_band.items():
+            d = B["d"]
+            vals = d[rr, cc]
+            fin = np.isfinite(vals)
+            masked = np.zeros(vals.shape, bool)
+            if r["mask_sources"] and rr.size:
+                sub = d[y0:y1, x0:x1]
+                filt = median_filter(np.where(np.isfinite(sub), sub, B["median"]), size=15, mode="nearest")
+                masked = fin & ((vals - filt[rr - y0, cc - x0]) > 4 * B["rms"])
+            good = fin & ~masked
+            npix = int(good.sum())
+            e = {"npix": npix, "finite_fraction": float(fin.mean()) if fin.size else 0.0,
+                 "n_masked": int(masked.sum()), "large_model": B["large_model"]}
+            if npix < 100:
+                e["status"] = f"failed: only {npix} good pixels (at least 100)"
+                entry["bands"][f] = e
+                continue
+            mean = float(vals[good].mean())
+            excess = mean - B["median"]
+            side = int(math.ceil(math.sqrt(npix)))
+            if side * side > max(c["area_px"] for c in B["curve"]) and side < min(H, W):
+                extra = empty_aperture_noise(d - B["median"], B["valid"], [side], params["n_apertures"], rng,
+                                             params["aperture_min_valid"])
+                B["curve"] = sorted(B["curve"] + extra, key=lambda c: c["area_px"])
+            err = sigma_at(B["curve"], npix)
+            excess_large = float((vals[good] - B["large"][rr[good], cc[good]]).mean())
+            e.update({"status": "ok", "excess": excess, "error": err,
+                      "snr": excess / err if err and math.isfinite(err) else None,
+                      "mu": float(mu_ab(excess)) if excess > 0 else None,
+                      "local_background": _nanmean_or_none(B["bkg"][rr[good], cc[good]]),
+                      "excess_large": excess_large, "background_systematic": abs(excess - excess_large)})
+            entry["bands"][f] = e
+        out.append(entry)
+    by_name = {e["name"]: e for e in out}
+    for e in out:
+        for f, be in e["bands"].items():
+            c = by_name.get(e["control"], {}).get("bands", {}).get(f) if e["control"] else None
+            if c is None or be.get("status") != "ok" or c.get("status") != "ok":
+                be["minus_control"] = None
+                continue
+            v, er = be["excess"] - c["excess"], math.hypot(be["error"], c["error"])
+            be["minus_control"] = {"value": v, "error": er, "snr": v / er if er else None}
+    return out
+
+
+def _nanmean_or_none(a: np.ndarray) -> float | None:
+    a = a[np.isfinite(a)]
+    return float(a.mean()) if a.size else None
+
+
+REGION_METHOD = ("excess = mean of the good region pixels minus the masked sky median (phase 1); error = "
+                 "empty-aperture sigma of the mean at the same good-pixel count (log-log interpolation; a larger "
+                 "side is measured when needed); local_background = mean of the phase-1 background map over the "
+                 "region (blocks with too few sky pixels left out), relative to the median; excess_large = excess against the large-scale model "
+                 "(large_model); background_systematic = |excess - excess_large|, a separate number, not added "
+                 "to the error; compact sources = more than 4 x the pixel RMS above a 15 px median filter; "
+                 "minus_control error = the two errors in quadrature")
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    import os
+    import shutil
+
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def run_analysis(products_dir: Path, key: str, info: dict, params: dict, regions: list,
+                 prog=None) -> tuple[dict, Path, bool]:
+    """Phase 1 (stored per params) and, with regions, phase 2 (stored per params + regions).
+    Returns (result, directory of the files, cached)."""
+    from .cloud.analysis_params import full_hash
+
+    fits_path = products_dir / "skybox" / f"{key}.fits"
+    p1 = products_dir / "analysis" / key / params_hash(params)
+    if not (p1 / "result.json").exists():
+        if prog:
+            prog.set("analyze", "phase 1 (CPU)")
+        analyze_render_fits(fits_path, info, params, p1)
+        p1_cached = False
+    else:
+        p1_cached = True
+    phase1 = json.loads((p1 / "result.json").read_text())
+    if not regions:
+        return phase1, p1, p1_cached
+    out = products_dir / "analysis" / key / full_hash(params, regions)
+    if (out / "result.json").exists():
+        return json.loads((out / "result.json").read_text()), out, True
+    if prog:
+        prog.set("regions", f"{len(regions)} regions")
+    res = dict(phase1)
+    res["regions"] = analyze_regions(fits_path, params, regions, info["wcs"], phase1, p1)
+    res["regions_method"] = REGION_METHOD
+    res["params"] = {**phase1["params"], "regions": regions}
+    res["status"] = {**phase1["status"], "phase2": "ok"}
+    out.mkdir(parents=True, exist_ok=True)
+    for name in FILES:
+        if name != "result.json":
+            _link_or_copy(p1 / name, out / name)
+    (out / "result.json").write_text(json.dumps(res, default=float))
+    return res, out, False
