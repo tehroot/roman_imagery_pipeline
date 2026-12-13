@@ -20,7 +20,7 @@ class GpuConfig:
     python: str = "/srv_big/roman-gpu/.venv/bin/python"
     scratch: str = "/srv_big/roman-gpu/scratch"
     worker: str = "/srv_big/roman-gpu/gpu_worker.py"
-    devices: list[int] = field(default_factory=lambda: [0, 1])
+    devices: list[int | str] = field(default_factory=lambda: [0, 1])   # CUDA index or "GPU-<uuid>"
     # Persistent cache of binned skycells on big-dumb: each cell goes over the link once.
     cell_cache: str = "/srv_big/roman-gpu/cellcache"
     cell_cache_gb: float = 30.0   # LRU limit (/srv_big had 44 GB free on 2026-12-08)

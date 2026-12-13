@@ -95,8 +95,13 @@ def run_gpu_detect(cfg: Config, paths: list[Path], out_dir: Path, nsigma: float 
         t_up = time.time() - t1
         t2 = time.time()
         devs = cfg.gpu.devices
+        # A device is a CUDA index or a GPU UUID ("GPU-..."). The CUDA order can differ from the
+        # nvidia-smi order, so a UUID is the safe choice (docs/classifier-design.md 11): the worker then
+        # sees only that GPU, as its device 0.
         cmd = " & ".join(
-            f"{cfg.gpu.python} {cfg.gpu.worker} {remote} {d} {k} {len(devs)}" for k, d in enumerate(devs)
+            (f"CUDA_VISIBLE_DEVICES={d} {cfg.gpu.python} {cfg.gpu.worker} {remote} 0 {k} {len(devs)}"
+             if str(d).startswith("GPU-") else f"{cfg.gpu.python} {cfg.gpu.worker} {remote} {d} {k} {len(devs)}")
+            for k, d in enumerate(devs)
         ) + " & wait"
         r = _ssh(cfg, cmd, check=False)
         if r.returncode != 0 or r.stderr.strip():
