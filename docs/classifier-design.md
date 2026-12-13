@@ -1,6 +1,6 @@
 # Automated classification: design
 
-Status: DRAFT, revision 2 (2026-12-12). Revision 3: C1, C4, and the Roman reference set (section 10.1, K6). Revision 2: scope K5 (novel and interesting objects only; no general morphology). Nothing is built. No session builds anything until the owner gives the go.
+Status: DRAFT, revision 4 (2026-12-13). Revision 4: pilot P0 and the pilot-scale P1 steps are done on 30 skycells (section 13.1); the owner decisions P1-1 to P1-9 (section 2); detection version det-2 with deblending (section 5); cutout spec cut-1 values (section 6); the encoder input and the ranking (section 7); the label gate (section 10.1). Revision 3: C1, C4, and the Roman reference set (section 10.1, K6). Revision 2: scope K5 (novel and interesting objects only; no general morphology). The sweep (P1 at survey scale) is not built. No session builds anything until the owner gives the go.
 
 Related: `docs/targets-design.md` (the target registry: section 4.2 candidate catalog, section 5 vocabulary, section 5.4 classifier scores).
 
@@ -30,6 +30,16 @@ Limits:
 | C4 | Candidate to target | Automatic targets only for a class whose purity the test set proves (for example above 90 % at a fixed score); all other candidates through person review. Automatic targets can be retracted (section 9.1). | 2026-12-12 |
 | K6 | Reference set | A labelled Roman reference set from automatic coordinate cross-matches (Gaia DR4, SIMBAD/NED, spectroscopic surveys), plus reviewed labels and injected objects (section 10.1) | 2026-12-12 |
 | C5 | Review platform | Two stages: (1) from P3, a "Candidates" list in the sky map for the owner and members; (2) a public Zooniverse project for the niche questions only if one release gives more candidates than the owner can review. Owner note: in practice the owner is the main user, so stage 2 may never be needed. | 2026-12-12 |
+| P0 | Pilot go | Pilot on existing program 1060 F158 skycells; no archive deletes; nothing public; the encoder through `timm` only; GPUs by UUID | 2026-12-12 |
+| P1-1 | Artefact filter before the ranking | Rule flags `edge`, `masked` (> 20 % of the box), `low_weight` (box median weight < 0.5 × the skycell median), `trail`, `saturated`; duplicates in skycell overlaps merged (section 6) | 2026-12-13 |
+| P1-2 | Ranking | Stratified list: the same number of objects from each 1-mag bin (≤ 17 to 24), by anomaly percentile inside the bin. A robust z inside magnitude × size bins was tried first and failed (faint blobs fill the list). | 2026-12-13 |
+| P1-3 | Overlapping sources | Our own detection with a segment map and deblending; split parents kept, children linked (section 5). Not the STScI segment maps (K2 stays). | 2026-12-13 |
+| P1-4 | Labels in dense fields | Automatic gate (section 10.1); no point-like type on an extended object; person review only for the labels that remain. The gate runs for each 1-mag bin. | 2026-12-13 |
+| P1-5 | Encoder input | Keep enc-1: 0–1 input, no ImageNet mean/std (section 7) | 2026-12-13 |
+| P1-6 | Artefact additions | `saturated` flag and a trail search once for each skycell on a binned image (art-2) | 2026-12-13 |
+| P1-7 | Known stars | Gaia DR4 stars and STScI point-like objects to AB 22 do not enter the anomaly list. Their rows and labels stay. | 2026-12-13 |
+| P1-8 | Shallow areas | A soft `shallow` mark (box weight 0.5–0.75 × the skycell median), shown in the list; the objects are not removed | 2026-12-13 |
+| P1-9 | Deblending contrast | A test of 0.005 / 0.01 / 0.02 / 0.05, scored by the STScI 1:1 match share and the fragment count inside large parents. The owner chooses the value from the result. | open |
 
 ## 3. What exists
 
@@ -38,8 +48,9 @@ Limits:
 | MAST search and fetch | `rp search`, `rp fetch`; manifest `/tank/roman/state/manifest.sqlite` |
 | Skycell inventory | Manifest table `inventory`: all Roman L3 skycell datasets known in MAST |
 | Stage records | Manifest table `stages` (stage, input, output, status, host, seconds, info), primary key (stage, input) |
-| GPU detection | `rp gpu-detect` (`gpu.py`, `gpu_worker.py`, CuPy on big-dumb): clipped-mesh background (box 128), Gaussian matched filter at the image FWHM, threshold 1.5σ, at least 5 pixels. Output `_gpucat.parquet`: x, y, ra, dec, flux, area, peak, FWHM, ellipticity, AB magnitude. No deblending. |
-| STScI comparison | `analysis.py:crossmatch()` (CPU path only): match at 0.2″; keeps summary numbers only, not the per-object result |
+| GPU detection | `rp gpu-detect` (`gpu.py`, `gpu_worker.py`, CuPy on big-dumb): clipped-mesh background (box 128), Gaussian matched filter at the image FWHM, threshold 1.5σ, at least 5 pixels. Output `_gpucat.parquet`: x, y, ra, dec, flux, area, peak, FWHM, ellipticity, AB magnitude. Optional segment map (`save_maps`, off by default). GPUs selected by UUID. |
+| STScI comparison | `analysis.py:crossmatch()` (CPU path only): match at 0.2″; keeps summary numbers only. The pilot code does the per-object cross-match. |
+| Pilot code | `classify_p0.py`, `classify_encode.py`, `classify_p1.py`, `classify_p1e.py`, `classify_det2.py` (commits 6733c82, d124740, 0125a6c). Pilot scale only: no `classify` stage and no sweep. |
 | Storage | `tank` ONLINE (resilver 2026-12-11, 0 errors); `tank/roman` quota 5 TB, 660 GB used (2026-12-12). big-dumb `/srv_big`: 96 % used, 43 GB free. |
 | GPUs on big-dumb | 2 × A100 80 GB (unlocked CMP 170HX), 1 × RTX A4500 20 GB. `roman-render-daemon.service` holds about 0.9 GB on the A4500 and some memory on one A100 (section 11). |
 | Registry | Live (T1, T1b, T2). The candidate catalog of targets-design section 4.2 is not built. |
@@ -71,11 +82,20 @@ Our GPU detection gives the objects. A per-object cross-match to the STScI L4 ca
 | Matched | our id + `stsci_id` | The STScI id is the address that other astronomers use |
 | Ours only | our id, flag `ours_only` | Faint or diffuse objects that STScI missed, or false detections |
 | STScI only | `stsci_id`, flag `stsci_only` | Objects that we missed. They are classified too, so that the coverage is complete. |
-| Blend | one of our segments matches 2 or more STScI sources: flag `blend` | Our detection does not deblend; a blend is a cheap pair-candidate signal |
+| Blend | 2 or more STScI sources inside one of our segments: flag `blend` | A cheap pair-candidate signal |
+| Parent and child (det-2) | A split segment keeps its parent row; each child has `parent_id` | The parent keeps the pair signal; the children are the single objects |
 
 - The cross-match moves from the summary numbers of `analysis.py` to a per-object result.
 - The detection settings (threshold, minimum pixels, background box, worker version) are fixed for the sweep. They make the detection version.
-- A size and brightness cut selects the objects that get a cutout. The pilot sets the values (section 13).
+- A size and brightness cut selects the objects that get a cutout: area ≥ 20 pixels and AB ≤ 24.5 (pilot).
+- The top list shows one object for each family: a parent and its dominant child look alike.
+
+Detection versions:
+
+| Version | Rule |
+|---|---|
+| det-1 | `rp gpu-detect` at 1.5σ, 5 pixels, background box 128. No segment map: a segment is the circle of the same area. No deblending. A repeat run gives the same objects (1e-11 px). |
+| det-2 | det-1 plus its segment map, then photutils `deblend_sources` on the matched-filter image for segments ≥ 200 pixels (32 levels, contrast 0.005). On the 30 pilot skycells: 58,910 split parents, 292,707 children; STScI matches 510k (det-1: 383k); STScI-only 74k (det-1: 173k). Large spirals split into arm and knot fragments: the contrast is open (P1-9). |
 
 ## 6. Cutout spec, version 1
 
@@ -84,11 +104,11 @@ The spec is fixed and versioned. Every object row records the spec version.
 | Item | Rule |
 |---|---|
 | Band | F158 |
-| Size on the sky | A multiple of the object size from our detection (second moments), with a minimum and a maximum. The same rule for all objects, STScI-only objects included (they use the STScI size, converted to the same measure). The pilot sets the values. |
-| Pixels | Resampled to 224 × 224 |
-| Stretch | A **fixed** asinh stretch in MJy/sr, the same for every cutout. No automatic stretch for each image: it makes a score depend on the neighbours. |
-| Masks | NaN and pixels with bad `dq` flags set to zero; the fraction of masked pixels goes into the row |
-| Edge | A cutout that crosses the skycell edge gets the flag `edge`. The overlap with the next skycell can give a second cutout of the same object. The sweep keeps both; the catalog marks duplicates by position. |
+| Size on the sky | Side = clip(8 r, 32, 384) native pixels, r = the radius of the circle with the segment area. The same rule for all objects, STScI-only objects included (they use the STScI size, converted to the same measure). |
+| Pixels | Resampled to 224 × 224, 8-bit |
+| Stretch | A **fixed** asinh stretch in MJy/sr, the same for every cutout: y = clip(asinh((I − sky)/0.01) / asinh(10/0.01), 0, 1), with one sky value (clipped median) for each skycell. No automatic stretch for each image: it makes a score depend on the neighbours. |
+| Masks | NaN and pixels with weight ≤ 0 set to zero; the fraction of masked pixels goes into the row |
+| Edge | A cutout that crosses the skycell edge gets the flag `edge`. The overlap with the next skycell can give a second cutout of the same object. Duplicate rule (dup-1): an object in another skycell within 0.3″ is the same object; the primary is the one in the skycell with the nearest centre. Both rows stay; the duplicate does not enter the ranking. |
 | Storage | Not stored, except for candidates above the review threshold (section 9). A cutout can be made again from the coadd. |
 
 Field track (later phase): overlapping tiles over the whole skycell, binned 4–8×, with a stretch that keeps faint light. For tidal features, cirrus and artefacts, which have no catalogue entry.
@@ -109,7 +129,10 @@ cutout ──► encoder (pretrained, frozen) ──► embedding (stored)
 - Anomaly score (primary output): from the embeddings, for objects that are not like the others. Ranked lists of the most unusual objects for each data release; review labels feed back, as in Astronomaly (Lochner & Bassett 2021). Known artefacts are removed by the artefact head before the ranking.
 - Pair and blend head: starts from the `blend` flag (section 5) and close neighbours, and learns from the review labels.
 - The encoder was pretrained on Galaxy Zoo labels. Here it is only a feature extractor; no Galaxy Zoo output is used.
-- Similarity search: the nearest neighbours of any object or target in embedding space.
+- Encoder input (enc-1, P1-5): the cut-1 cutout as values 0–1, no ImageNet mean/std. The galaxy-datasets transforms that Zoobot uses have `normalize=False` by default; the configuration of the training run was not found. Test on 999 pilot objects: star/galaxy purity of the 10 nearest neighbours 96.6 % (0–1), 95.6 % (ImageNet mean/std), 96.3 % (Galaxy-Zoo-like stretch for each image). No variant is better.
+- Anomaly score: anom-1 = standardised embeddings, 32 whitened principal components, mean distance to the 10 nearest neighbours. anom-2 = anom-1 on the clean set (no artefact flag, no duplicate, no known star), then the stratified list of P1-2.
+- Before the ranking, the rule flags of P1-1, P1-6 and P1-7 remove artefacts and known stars. A trained artefact head (C1) can replace the rules later.
+- Similarity search: the nearest neighbours of any object or target in embedding space. The input test shows that the anomaly ranks are stable (Spearman 0.88–0.92 between the 3 inputs) but the 10-nearest-neighbour lists are not (only about one third shared). A similarity result must therefore name its encoder and cutout versions.
 - Colour head (K3): only where F106/F129/F158 exist. A 3-channel encoder (for example `mwalmsley/zoobot-encoder-euclid`, ConvNeXt nano, Apache-2.0). Its own embeddings and scores, with a `bands` field. Never mixed with the F158 scores.
 - Later: fine-tune the encoder on Roman cutouts (first self-supervised on unlabelled cutouts, then with the review labels). A new encoder version embeds all objects again.
 - Field track model (P4): self-supervised representations found tidal features in HSC-SSP Ultradeep images with 96 % completeness at 22 % contamination (Desmons, Brough & Lanusse 2024). That is the reference method for P4.
@@ -201,8 +224,9 @@ Cross-match method (automatic, for each skycell footprint from its WCS):
 | Wrong old labels | The tier of each label |
 
 - The match also runs the other way: known objects inside the footprint with no detection of ours give the completeness of our detection.
-- Tools: the CDS XMatch service (Gaia, SIMBAD, VizieR) and the Gaia archive. Only the sources inside each footprint are read; the DR4 epoch tables (62 TB) are not needed. The table and column names are checked in the archive documentation before the pilot.
-- Egress: the LAB allow-list may not include the CDS and Gaia archive hosts. If it does not, the cross-match runs from the Mac, or the allow-list gets a firewall change with the owner's go.
+- Tools in the pilot: Gaia archive TAP (`gaiadr4.gaia_source`, galaxy and quasar candidate tables) with a CIRCLE query and a local cut to the footprint (a DR4 POLYGON query timed out); SIMBAD TAP on the Harvard mirror; NED TAP. CDS XMatch was not used: a CDS outage in December 2026. Only the sources inside each footprint are read; the DR4 epoch tables (62 TB) are not needed.
+- Egress: the LAB allow-list got the Gaia archive, SIMBAD mirror and NED hosts (firewall change 2026-12-12, owner go).
+- Label gate (P1-4): for each catalogue, each skycell and each 1-mag bin, the shifted match (1′) gives the chance-match rate. Labels are kept only where that rate is below 5 %. A point-like type (globular cluster, planetary nebula and similar) never labels an extended object (STScI `is_extended`). A rule by FWHM alone was tried and dropped 416 real Gaia stars, because the moment FWHM of a bright star includes the PSF wings. First result with the gate for each skycell only (det-2): Gaia 531 of 585 labels kept, SIMBAD 11 of 157, NED 1,318 of 11,019. The gate for each magnitude bin is to keep the bright NED galaxies in dense skycells.
 - Rules: each label records its source and tier; the test area is whole skycells or HEALPix cells kept aside (no split by object, because neighbours share depth, background and artefacts); each release of the set has a version, and every test result names it.
 - The set is published as open data (CC BY, targets-design D2).
 
@@ -235,12 +259,30 @@ The survey takes several years. The sweep must keep up with each data release, n
 - It sets: the size and brightness cut (section 5), the cutout size rule and the stretch values (section 6).
 - Nothing public: no candidate goes to the registry, to the site, or to a review platform.
 
+### 13.1 Pilot results (2026-12-13)
+
+Input: 30 F158 skycells of program 1060, the NGC 1316 / Fornax A field (RA 50.1–51.3°, Dec −37.8° to −36.7°): the NGC 1316 skycell, 14 skycells with the most SIMBAD non-star objects, 15 spread in exposure time (1129–5591 s). Reports and data (private, on the C240): `/tank/roman/products/classify/p0/`, `p1/`, `p1e/`, `p0-det2/`, `p1-det2/`.
+
+| Item | Result |
+|---|---|
+| Times (det-1) | Detection of 30 coadds 42 s (GPU 11 s); for each skycell: load 2.0 s, cross-match 3.9 s, cutouts 16.8 s (8 processes); encoder 3,177–3,208 objects/s on the A4500 (fp16, batch 512, peak 3.5 GB); anomaly score 0.9 s |
+| Times (det-2) | Detection 161 s, deblending 70 s (about 9 s for each skycell) |
+| Objects (det-1) | 1,765,735: ours 1,592,514 (matched 383,420, ours-only 1,209,094, mostly faint: about 0.9 detections for each arcsec² at 1.5σ in deep skycells), STScI-only 173,221; 95,090 with a cutout |
+| Objects (det-2) | 1,885,221; 130,528 with a cutout; 118,482 clean |
+| Artefact filter (det-1) | 5,799 of 95,090 flagged; 3,104 duplicates; 87,325 clean |
+| Size for each skycell | Object rows median 6.2 MB, embeddings median 2.4 MB (det-1) |
+| Reference set (det-1, before the gate) | False-match rate: Gaia DR4 1.1 %, NED 9.6 %, SIMBAD 64 % (globular clusters and planetary nebulae of the NGC 1316 halo). Gaia stars G < 20 detected and matched: 72 %. Labelled share of classified objects: 93 % at AB 16–17, 52 % at 20–21, 10 % at 23–24, 1.3 % at 24–25. |
+| Top 50 (P0, anom-1) | Mostly the largest, brightest spirals and edge-on galaxies (rare in the field, not unusual), about 6 pairs, about 10 artefacts |
+| Top 50 (P1, anom-2) | Spiral and edge-on galaxies at every magnitude, about 10 pairs or close groups, 3 odd shapes; residual faults fixed by P1-6 |
+| Top 50 (det-2) | About 7 bright stars with spikes (fixed by P1-7), 4 shallow grainy backgrounds (P1-8), about 6 deblending fragments of large spirals (P1-9) |
+| Not found | NGC 1316 is in no top list: its halo merged into very large segments with det-1 |
+
 ## 14. Phases
 
 | Phase | Content | Depends on |
 |---|---|---|
-| P0 | Pilot (section 13), with the reference-set cross-match on the pilot skycells | Owner go |
-| P1 | Sweep: `classify` stage, per-object cross-match, reference-set cross-match, records, embeddings, HATS catalog | P0 results |
+| P0 | Pilot (section 13), with the reference-set cross-match on the pilot skycells. **Done 2026-12-13.** | Owner go |
+| P1 | Sweep: `classify` stage, per-object cross-match, reference-set cross-match, records, embeddings, HATS catalog. **Pilot-scale steps done 2026-12-13** (artefact filter, duplicates, ranking, det-2, label gate, encoder input test); the sweep, the stage and HATS are not built. | P0 results |
 | P2 | Heads for the classes of C1; test set; evaluation (section 10) | P1, C1 |
 | P3 | Review loop (section 9); registry additions | P2, C4, C5 |
 | P4 | Field track (tidal features, cirrus, artefacts) | P1 |
@@ -248,8 +290,10 @@ The survey takes several years. The sweep must keep up with each data release, n
 
 ## 15. Open items
 
-- The encoder licence path: weights through `timm`, no import of the GPL-3.0 Zoobot package (section 7).
+- The deblending contrast (P1-9): the test result goes to the owner.
+- The label gate for each magnitude bin (P1-4): kept counts to report.
 - The render daemon move to the A100s (section 11).
+- Done: the encoder loads through `timm` with no import of the GPL-3.0 Zoobot package (P0 constraint). `gpu.py` selects GPUs by UUID.
 - More disk on big-dumb for the full sweep (action item 4.3: a 2–4 TB NVMe).
 
 ## 16. Sources
