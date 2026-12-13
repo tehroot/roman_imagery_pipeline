@@ -57,7 +57,9 @@ def install_worker(cfg: Config) -> None:
 
 
 def run_gpu_detect(cfg: Config, paths: list[Path], out_dir: Path, nsigma: float = 1.5,
-                   npixels: int = 5, box: int = 128, keep_remote: bool = False) -> dict:
+                   npixels: int = 5, box: int = 128, keep_remote: bool = False, save_maps: bool = False) -> dict:
+    """save_maps: also bring back <name>_maps.npz (segment labels, matched-filter image, background) into
+    out_dir, for the CPU deblending of det-2 (classifier). Off by default."""
     status = gpu_status(cfg)
     for g in status:
         if g["mem_used_mib"] > 1024:
@@ -83,7 +85,7 @@ def run_gpu_detect(cfg: Config, paths: list[Path], out_dir: Path, nsigma: float 
                 fw[name] = fwhm_pixels(f)
                 f.data = None  # free the array; the wcs and meta stay
         (job / "job.json").write_text(json.dumps({"fwhm_px": fw, "nsigma": nsigma,
-                                                  "npixels": npixels, "box": box}))
+                                                  "npixels": npixels, "box": box, "save_maps": save_maps}))
         t_prep = time.time() - t0
         remote = f"{cfg.gpu.scratch}/{job_id}"
         t1 = time.time()
@@ -110,8 +112,8 @@ def run_gpu_detect(cfg: Config, paths: list[Path], out_dir: Path, nsigma: float 
         t3 = time.time()
         res_dir = Path(tmp) / "results"
         res_dir.mkdir()
-        dl = subprocess.Popen(["ssh", cfg.gpu.host, f"cd {remote} && tar -cf - *.det.npz done.*.json"],
-                              stdout=subprocess.PIPE)
+        dl = subprocess.Popen(["ssh", cfg.gpu.host, f"cd {remote} && tar -cf - *.det.npz done.*.json"
+                               + (" *.maps.npz" if save_maps else "")], stdout=subprocess.PIPE)
         subprocess.run(["tar", "-C", str(res_dir), "-xf", "-"], stdin=dl.stdout, check=True)
         dl.wait()
         if not keep_remote:
@@ -138,6 +140,10 @@ def run_gpu_detect(cfg: Config, paths: list[Path], out_dir: Path, nsigma: float 
             df["mag_segment_ab"] = ab_mag(df["flux_mjy_sr_sum"], pixel_area_sr(f))
             cat = out_dir / f"{name}_gpucat.parquet"
             df.to_parquet(cat)
+            if save_maps and (res_dir / f"{name}.maps.npz").exists():
+                import shutil
+
+                shutil.move(str(res_dir / f"{name}.maps.npz"), str(out_dir / f"{name}_maps.npz"))
             results[name] = {"catalog": str(cat), "n_sources": len(df), "n_raw_segments": int(d["n_raw"]),
                              "sky_median": float(d.get("sky_median", np.nan)),
                              "rms_median": float(d.get("rms_median", np.nan)),

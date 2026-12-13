@@ -38,8 +38,13 @@ from .classify_p0 import CUT, FILTER, PROGRAM, _stretch
 log = logging.getLogger("roman_pipeline.classify_p1")
 P0 = Path("/tank/roman/products/classify/p0")
 OUT = Path("/tank/roman/products/classify/p1")
-ART = {"version": "art-1", "masked_frac_max": 0.2, "weight_ratio_min": 0.5, "trail_len_frac": 0.5,
-       "trail_axis_ratio": 8.0, "trail_nsigma": 3.0, "trail_min_px": 30}
+ART = {"version": "art-2", "masked_frac_max": 0.2, "weight_ratio_min": 0.5, "trail_len_frac": 0.5,
+       "trail_axis_ratio": 8.0, "trail_nsigma": 3.0, "trail_min_px": 30,
+       # P1-A (owner go 2026-12-13): a bright compact object with masked pixels near its centre
+       "sat_radius_px": 3, "sat_mag_max": 21.0, "sat_size_max_px": 15.0,
+       # P1-B: trails found once per skycell on an 8 x 8 binned image (fragments joined by a Hough transform)
+       "sky_trail_bin": 8, "sky_trail_nsigma": 2.5, "sky_trail_frag_ratio": 4.0, "sky_trail_frag_len": 10,
+       "sky_trail_min_len": 60, "sky_trail_gap": 10}
 DUP = {"version": "dup-1", "radius_arcsec": 0.3, "primary": "the skycell whose centre is nearest"}
 ANOM2 = {"version": "anom-2", "knn": "the P0 method (32 whitened PCs, mean distance to 10 nearest) on the clean set",
          "rank": "top list: equal numbers per 1-mag bin (<= 17 together .. 24), by percentile inside the bin",
@@ -88,30 +93,103 @@ def _trail(box: np.ndarray, sky: float, rms: float) -> tuple[bool, float]:
     return found, float(best)
 
 
+def skycell_trails(data: np.ndarray, sky: float) -> list[tuple[float, float, float, float]]:
+    """Trails of one skycell, as line segments in full-resolution pixels (x0, y0, x1, y1). The image is
+    binned 8 x 8 (noise / 8), thresholded at 2.5 sigma; thin fragments (axis ratio >= 4, >= 10 binned
+    px) are kept and joined by a probabilistic Hough transform; a line counts when it is >= 60 binned
+    px (480 px, 26") long."""
+    from scipy import ndimage as ndi
+    from skimage.transform import probabilistic_hough_line
+
+    b = ART["sky_trail_bin"]
+    H, W = data.shape
+    d = data[: H // b * b, : W // b * b] - sky
+    with np.errstate(invalid="ignore"):
+        binned = np.nanmean(d.reshape(H // b, b, W // b, b), axis=(1, 3))
+    v = binned[np.isfinite(binned)]
+    if v.size < 100:
+        return []
+    sig = 1.4826 * float(np.median(np.abs(v - np.median(v))))
+    mask = np.nan_to_num(binned, nan=0.0) > ART["sky_trail_nsigma"] * sig
+    lab, n = ndi.label(mask, structure=np.ones((3, 3), bool))
+    keep = np.zeros_like(mask)
+    for k, sl in enumerate(ndi.find_objects(lab), start=1):
+        if sl is None:
+            continue
+        yy, xx = np.nonzero(lab[sl] == k)
+        if len(xx) < 5:
+            continue
+        ev = np.sort(np.linalg.eigvalsh(np.cov(np.vstack([xx, yy]))))[::-1]
+        if ev[0] <= 0:
+            continue
+        if 4 * np.sqrt(ev[0]) >= ART["sky_trail_frag_len"] and np.sqrt(ev[0] / max(ev[1], 1e-6)) >= ART["sky_trail_frag_ratio"]:
+            keep[sl] |= lab[sl] == k
+    if not keep.any():
+        return []
+    lines = probabilistic_hough_line(keep, threshold=20, line_length=ART["sky_trail_min_len"],
+                                     line_gap=ART["sky_trail_gap"], rng=0)
+    return [(x0 * b + b / 2, y0 * b + b / 2, x1 * b + b / 2, y1 * b + b / 2) for (x0, y0), (x1, y1) in lines]
+
+
+def _seg_box(seg, x, y, side) -> bool:
+    """True when the segment crosses the square box of the given side around (x, y)."""
+    from .cloud.skygeom import segments_intersect
+
+    h = side / 2
+    x0, y0, x1, y1 = seg
+    xa, xb, ya, yb = x - h, x + h, y - h, y + h
+    if xa <= x0 <= xb and ya <= y0 <= yb:
+        return True
+    corners = [(xa, ya), (xb, ya), (xb, yb), (xa, yb)]
+    return any(segments_intersect((x0, y0), (x1, y1), corners[i], corners[(i + 1) % 4]) for i in range(4))
+
+
 def cell_stats(skycell: str, coadd: str, sky: float, rms: float, med_weight: float) -> "object":
     import pandas as pd
     import roman_datamodels as rdm
 
     rows = pd.read_parquet(P0 / "objects" / f"{skycell}.parquet",
-                           columns=["object_id", "x", "y", "size_px", "cutout", "edge", "masked_frac"])
+                           columns=["object_id", "x", "y", "size_px", "mag_ab", "cutout", "edge", "masked_frac"])
     rows = rows[rows["cutout"]].reset_index(drop=True)
     with rdm.open(coadd) as m:
         data = np.array(m.data, dtype=np.float32)
         weight = np.array(m.weight, dtype=np.float32)
     data[~np.isfinite(data) | (weight <= 0)] = np.nan
-    wr, tr, tl = [], [], []
+    trails = skycell_trails(data, sky)
+    H, W = data.shape
+    yy, xx = np.mgrid[-ART["sat_radius_px"]:ART["sat_radius_px"] + 1, -ART["sat_radius_px"]:ART["sat_radius_px"] + 1]
+    disk = (xx ** 2 + yy ** 2) <= ART["sat_radius_px"] ** 2
+    sat_px, sky_trail = [], []
+    for x, y, s in zip(rows["x"], rows["y"], rows["size_px"]):
+        cx, cy = int(round(x)), int(round(y))
+        r = ART["sat_radius_px"]
+        if r <= cx < W - r and r <= cy < H - r:
+            sat_px.append(int((~np.isfinite(data[cy - r:cy + r + 1, cx - r:cx + r + 1]) & disk).sum()))
+        else:
+            sat_px.append(0)
+        sky_trail.append(any(_seg_box(t, x, y, _side(s)) for t in trails))
+    rows["sat_px"] = sat_px
+    rows["saturated"] = (rows["sat_px"] > 0) & (rows["mag_ab"] <= ART["sat_mag_max"]) & \
+        (rows["size_px"] <= ART["sat_size_max_px"])
+    rows["sky_trail"] = sky_trail
+    rows["n_trails_skycell"] = len(trails)
+    wr, tr, tl, ws = [], [], [], []
     for x, y, s in zip(rows["x"], rows["y"], rows["size_px"]):
         side = _side(s)
         wb = _box(weight, x, y, side, fill=0.0)
         good = wb > 0
         wr.append(float(np.median(wb[good]) / med_weight) if good.any() and med_weight > 0 else 0.0)
+        p10, p90 = (np.percentile(wb[good], [10, 90]) if good.any() else (1.0, 1.0))
+        ws.append(float(p90 / p10) if p10 > 0 else np.inf)
         t, length = _trail(_box(data, x, y, side), sky, rms)
         tr.append(t)
         tl.append(length)
     rows["weight_ratio"], rows["trail"], rows["trail_len_frac"] = wr, tr, tl
+    rows["weight_step"] = ws        # p90 / p10 of the weight in the box: a depth step (information only)
     rows["masked"] = rows["masked_frac"] > ART["masked_frac_max"]
     rows["low_weight"] = rows["weight_ratio"] < ART["weight_ratio_min"]
-    return rows[["object_id", "edge", "masked", "masked_frac", "low_weight", "weight_ratio", "trail", "trail_len_frac"]]
+    return rows[["object_id", "edge", "masked", "masked_frac", "low_weight", "weight_ratio", "trail", "trail_len_frac",
+                 "saturated", "sat_px", "sky_trail", "n_trails_skycell", "weight_step"]]
 
 
 def _knn_score(E: np.ndarray, k: int = 10, pcs: int = 32) -> np.ndarray:
@@ -161,10 +239,14 @@ def run() -> dict:
                 for r in summ.itertuples()]
         stats = pd.concat([f.result() for f in futs], ignore_index=True)
     T["artefact_stats_s"] = round(time.time() - t, 1)
-    obj = pd.concat([pd.read_parquet(P0 / "objects" / f"{sc}.parquet",
-                                     columns=["object_id", "skycell", "ra", "dec", "x", "y", "mag_ab", "size_px", "cutout",
-                                              "blend", "matched", "ours_only", "stsci_only", "anomaly"])
-                     for sc in summ["skycell"]], ignore_index=True)
+    def _read(sc):
+        cols = ["object_id", "skycell", "ra", "dec", "x", "y", "mag_ab", "size_px", "cutout", "blend", "matched",
+                "ours_only", "stsci_only", "anomaly"]
+        f = P0 / "objects" / f"{sc}.parquet"
+        have = set(pd.read_parquet(f, columns=None).columns)
+        return pd.read_parquet(f, columns=cols + [c for c in ("level", "parent_id", "n_children") if c in have])
+
+    obj = pd.concat([_read(sc) for sc in summ["skycell"]], ignore_index=True)
     obj = obj[obj["cutout"]].merge(stats, on="object_id", how="left").reset_index(drop=True)
     # 1b. duplicates across skycell overlaps: the primary is in the skycell with the nearest centre
     t = time.time()
@@ -182,7 +264,7 @@ def run() -> dict:
         dup_of[lose] = obj["object_id"].iat[keep]
     obj["duplicate"], obj["duplicate_of"] = dup, dup_of
     T["duplicates_s"] = round(time.time() - t, 1)
-    obj["artefact"] = obj["edge"] | obj["masked"] | obj["low_weight"] | obj["trail"]
+    obj["artefact"] = obj["edge"] | obj["masked"] | obj["low_weight"] | obj["trail"] | obj["saturated"] | obj["sky_trail"]
     clean = ~obj["artefact"] & ~obj["duplicate"]
     # 2. kNN score on the clean set, then the binned robust z
     t = time.time()
@@ -216,7 +298,13 @@ def run() -> dict:
     obj.to_parquet(OUT / "scores.parquet", index=False)
     bins = sorted(cl["mag_bin"].unique())
     per = -(-50 // len(bins))                                    # ceil
-    top = (cl.sort_values("anomaly_pct_bin", ascending=False).groupby("mag_bin").head(per)
+    # det-2: a parent and its dominant part look alike; the list keeps one object per family
+    if "parent_id" in obj.columns:
+        pid = obj.set_index("object_id")["parent_id"]
+        cl["family"] = [pid.get(o) or o for o in cl["object_id"]]
+    else:
+        cl["family"] = cl["object_id"]
+    top = (cl.sort_values("anomaly_pct_bin", ascending=False).drop_duplicates("family").groupby("mag_bin").head(per)
            .sort_values(["mag_bin", "anomaly_pct_bin"], ascending=[True, False]).head(50))
     png = OUT / "png"
     png.mkdir(exist_ok=True)
@@ -251,6 +339,9 @@ def run() -> dict:
     rep = {"versions": {"artefact": ART, "duplicate": DUP, "anomaly": ANOM2, "cutout": CUT["version"]}, "timing": T,
            "counts": {"classified": n, "edge": int(obj["edge"].sum()), "masked": int(obj["masked"].sum()),
                       "low_weight": int(obj["low_weight"].sum()), "trail": int(obj["trail"].sum()),
+                      "saturated": int(obj["saturated"].sum()), "sky_trail": int(obj["sky_trail"].sum()),
+                      "skycells_with_trails": int(obj.groupby("skycell")["n_trails_skycell"].first().gt(0).sum()),
+                      "weight_step_gt3_info_only": int((obj["weight_step"] > 3).sum()),
                       "artefact_any": int(obj["artefact"].sum()), "duplicate": int(obj["duplicate"].sum()),
                       "clean": int(clean.sum())},
            "p0_top50_now": {"artefact": int(obj[obj["object_id"].isin(p0top)]["artefact"].sum()),
@@ -282,3 +373,70 @@ if __name__ == "__main__":
     out = run()
     print(json.dumps({k: out[k] for k in ("timing", "counts", "p0_top50_now", "top50_by_mag_bin", "top50_by_size_bin")}))
     sys.exit(0)
+
+
+# --- P1-D: the catalogue label gate (owner go 2026-12-13) -----------------------------------------------
+
+GATE = {"version": "gate-1", "max_shift_rate": 0.05,
+        "rule": "per skycell and catalogue: labels kept only where (matches at a 1' shift) / (matches) < 5 %; a "
+                "point-like type (stars, globular clusters, planetary nebulae, ...) is never kept on an extended "
+                "object (FWHM > 5 px, about 2 x the F158 PSF); a person reviews only the kept labels",
+        "extended_fwhm_px": 5.0,
+        "extended": "STScI is_extended for objects matched to STScI (moment FWHM of bright stars includes the PSF "
+                    "wings); FWHM > 5 px otherwise"}
+POINT_SIMBAD = {"GlC", "Gl?", "PN", "PN?", "*", "**", "EB*", "dS*", "Pe*", "RR*", "V*", "LP*", "WD*", "BD*", "Y*O",
+                "HB*", "RG*", "AB*", "C*", "S*", "Ce*", "Mi*", "sg*", "s*b", "s*r", "s*y", "HS*", "PM*", "HV*", "No*",
+                "CV*", "XB*", "LXB", "HXB", "ULX", "SN*"}
+POINT_NED = {"*", "**", "PN", "GlC", "WD*", "V*", "Nova", "SN"}
+
+
+def label_gate(p0_dir: Path, out_dir: Path) -> dict:
+    import pandas as pd
+
+    rep = json.loads((p0_dir / "report.json").read_text())["reference"]["per_cell"]
+    rate = {}
+    for sc, v in rep.items():
+        m, s = v.get("matched") or {}, v.get("matched_shifted") or {}
+        rate[sc] = {k: (s.get(k, 0) / m[k]) if m.get(k) else None for k in ("gaia", "simbad", "ned")}
+    out, stats = [], {k: {"labels": 0, "kept": 0, "dropped_rate": 0, "dropped_point_on_extended": 0}
+                      for k in ("gaia", "simbad", "ned")}
+    import pyarrow.parquet as pq
+
+    db = sqlite3.connect("file:/tank/roman/state/manifest.sqlite?mode=ro", uri=True)
+    catpath = dict(db.execute("SELECT d.skycell, f.local_path FROM datasets d JOIN files f ON f.dataset = d.name WHERE "
+                              "d.program = ? AND d.optical_element = ? AND d.category = 'skycell' AND f.suffix = 'cat'",
+                              [PROGRAM, FILTER]).fetchall())
+    for f in sorted((p0_dir / "objects").glob("*.parquet")):
+        o = pd.read_parquet(f)
+        sc = f.stem
+        st = pq.read_table(catpath[sc], columns=["label", "is_extended"]).to_pandas().set_index("label")["is_extended"]
+        st_ext = o["stsci_id"].map(st)
+        ext = np.where(o["matched"] & st_ext.notna(), st_ext.fillna(False).astype(bool),
+                       o["fwhm_px"].to_numpy() > GATE["extended_fwhm_px"])
+        g = pd.DataFrame({"object_id": o["object_id"]})
+        for cat, col, pts in (("gaia", "gaia_class", {"star"}), ("simbad", "simbad_type", POINT_SIMBAD),
+                              ("ned", "ned_type", POINT_NED)):
+            if col not in o.columns:
+                g[col + "_gated"] = None
+                continue
+            has = o[col].notna().to_numpy()
+            r = rate[sc][cat]
+            ok_rate = r is not None and r < GATE["max_shift_rate"]
+            point = o[col].isin(pts).to_numpy()
+            keep = has & ok_rate & ~(point & ext)
+            g[col + "_gated"] = np.where(keep, o[col], None)
+            stats[cat]["labels"] += int(has.sum())
+            stats[cat]["kept"] += int(keep.sum())
+            stats[cat]["dropped_rate"] += int((has & ~ok_rate).sum())
+            stats[cat]["dropped_point_on_extended"] += int((has & ok_rate & point & ext).sum())
+        out.append(g)
+    lab = pd.concat(out, ignore_index=True)
+    lab["gate_version"] = GATE["version"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lab.to_parquet(out_dir / "labels_gated.parquet", index=False)
+    cells_pass = {k: sum(1 for v in rate.values() if v[k] is not None and v[k] < GATE["max_shift_rate"]) for k in
+                  ("gaia", "simbad", "ned")}
+    res = {"version": GATE, "per_catalogue": stats, "skycells_passing": cells_pass, "skycells": len(rate),
+           "rates": {sc: {k: (round(v, 4) if v is not None else None) for k, v in r.items()} for sc, r in rate.items()}}
+    (out_dir / "label_gate.json").write_text(json.dumps(res, indent=1))
+    return res

@@ -64,7 +64,9 @@ def _lsum(w: cp.ndarray, lab: cp.ndarray, n: int) -> cp.ndarray:
     return cp.bincount(lab.ravel(), weights=w.ravel().astype(cp.float64), minlength=n + 1)[1:n + 1]
 
 
-def detect(arr: np.ndarray, fwhm_px: float, nsigma: float, npixels: int, box: int) -> dict:
+def detect(arr: np.ndarray, fwhm_px: float, nsigma: float, npixels: int, box: int, maps: bool = False) -> dict:
+    """maps=True also returns the segment label map ("seg", int32, 0 = none, label k = row k-1), the
+    matched-filter image ("conv") and the background ("bkg"): det-2 deblends on the CPU from them."""
     d = cp.asarray(arr, dtype=cp.float32)
     mask = ~cp.isfinite(d)
     bkg, rms = _clipped_mesh(d, box)
@@ -116,6 +118,9 @@ def detect(arr: np.ndarray, fwhm_px: float, nsigma: float, npixels: int, box: in
     peak = ndi.maximum(cp.where(lab > 0, sub, -cp.inf), lab, idx)
     area_k = _lsum(cp.ones_like(sub), lab, m)
     rms_med = float(cp.median(rms[~mask])) if bool((~mask).any()) else float("nan")
+    if maps:
+        out = {**out, "seg": cp.asnumpy(lab).astype(np.int32), "conv": cp.asnumpy(conv).astype(np.float32),
+               "bkg": cp.asnumpy(bkg).astype(np.float32)}
     return {**out, "x": cp.asnumpy(x), "y": cp.asnumpy(y), "flux": cp.asnumpy(flux),
             "area": cp.asnumpy(area_k), "peak": cp.asnumpy(peak), "fwhm": cp.asnumpy(fwhm),
             "ellipticity": cp.asnumpy(ell), "rms_median": np.float64(rms_med),
@@ -131,10 +136,14 @@ def main(job_dir: str, device: int, part: int, nparts: int) -> None:
         for name in names:
             t0 = time.time()
             arr = np.load(job / f"{name}.npy", mmap_mode="r")
-            res = detect(np.asarray(arr), cfg["fwhm_px"][name], cfg["nsigma"], cfg["npixels"], cfg["box"])
+            res = detect(np.asarray(arr), cfg["fwhm_px"][name], cfg["nsigma"], cfg["npixels"], cfg["box"],
+                         maps=bool(cfg.get("save_maps")))
             cp.cuda.Device().synchronize()
             times[name] = time.time() - t0
+            mp = {k: res.pop(k) for k in ("seg", "conv", "bkg") if k in res}
             np.savez(job / f"{name}.det.npz", **res)
+            if mp:
+                np.savez_compressed(job / f"{name}.maps.npz", **mp)
             cp.get_default_memory_pool().free_all_blocks()
     (job / f"done.{part}.json").write_text(json.dumps({"device": device, "seconds": times}))
 

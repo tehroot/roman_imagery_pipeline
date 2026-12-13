@@ -4,7 +4,8 @@ Runs in its own environment (/srv_big/roman-classify/.venv: torch, timm) on the 
 
     CUDA_VISIBLE_DEVICES=<A4500 UUID> python classify_encode.py <job_dir> <pytorch_model.bin>
 
-Input:  <job_dir>/cells/<skycell>.npz with "img" (N, 224, 224) uint8 cutouts and "ids".
+Input:  <job_dir>/cells/<name>.npz with "img" (N, 224, 224) uint8 cutouts and "ids" (production), or "x"
+        (N, 224, 224) float16 already normalised (the input test of P1-E).
 Output: <job_dir>/emb/<skycell>.npz ("ids", "emb" (N, 640) float16), <job_dir>/anomaly.npz
         ("cell", "ids", "score") over all objects of the job, <job_dir>/timing.json.
 
@@ -44,12 +45,14 @@ def main(job: Path, weights: Path, batch: int = 512, k: int = 10, pcs: int = 32)
     all_cells, all_ids, all_emb = [], [], []
     for f in sorted((job / "cells").glob("*.npz")):
         z = np.load(f)
-        img, ids = z["img"], z["ids"]
+        raw = "x" in z.files              # test input (P1-E): already normalised float, used as given
+        img, ids = (z["x"] if raw else z["img"]), z["ids"]
         t1 = time.time()
         out = []
         with torch.no_grad():
             for i in range(0, len(img), batch):
-                x = torch.from_numpy(img[i:i + batch]).cuda(non_blocking=True).half().div_(255.0).unsqueeze(1)
+                x = torch.from_numpy(img[i:i + batch]).cuda(non_blocking=True).half()
+                x = (x if raw else x.div_(255.0)).unsqueeze(1)
                 out.append(m(x).float().cpu())
         torch.cuda.synchronize()
         dt = time.time() - t1

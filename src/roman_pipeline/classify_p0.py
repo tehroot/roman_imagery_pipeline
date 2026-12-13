@@ -235,6 +235,8 @@ def process_cell(c: dict, det_cat: str, work: str) -> dict:
         ia, ib, d2, _ = b.search_around_sky(a, rad.max() * u.arcsec)
         inside = d2.arcsec < rad[ia]
         n_in = np.bincount(ia[inside], minlength=len(ours))
+        if "n_stsci_seg" in ours.columns:            # det-2: the real segment (or deblended part)
+            n_in = ours["n_stsci_seg"].to_numpy().astype(int)
     else:
         idx = np.zeros(len(ours), int)
         matched = np.zeros(len(ours), bool)
@@ -248,6 +250,11 @@ def process_cell(c: dict, det_cat: str, work: str) -> dict:
         "ra": ours["ra"].to_numpy(), "dec": ours["dec"].to_numpy(), "x": ours["x"].to_numpy(), "y": ours["y"].to_numpy(),
         "size_px": r_ours, "flux_mjy_sr_sum": ours["flux_mjy_sr_sum"].to_numpy(), "mag_ab": ours["mag_segment_ab"].to_numpy(),
         "fwhm_px": ours["fwhm_px"].to_numpy(), "ellipticity": ours["ellipticity"].to_numpy()})
+    if "level" in ours.columns:                      # det-2: parent / child / single, linked
+        rows["level"] = ours["level"].to_numpy()
+        rows["n_children"] = ours["n_children"].to_numpy()
+        pr = ours["parent_row"].to_numpy()
+        rows["parent_id"] = [f"{c['skycell']}:o{int(v)}" if v >= 0 else None for v in pr]
     so = st[~st_matched]
     rows = pd.concat([rows, pd.DataFrame({
         "object_id": [f"{c['skycell']}:s{int(v)}" for v in so["label"]], "source": "stsci",
@@ -287,9 +294,11 @@ def process_cell(c: dict, det_cat: str, work: str) -> dict:
              ids=np.array(ids))
     t_cut = time.time() - t2
     # address and versions on every row
+    if "level" in rows.columns:
+        rows.loc[rows["source"] == "stsci", "level"] = "stsci"
     for k, v in {"skycell": c["skycell"], "program": PROGRAM, "filter": FILTER, "mast_file": c["coadd_name"],
                  "file_size": int(c["coadd_size"] or 0), "cal_software": software, "stsci_catalog": c["cat_name"],
-                 "detection_version": DET["version"], "cutout_version": CUT["version"]}.items():
+                 "detection_version": c.get("detection_version", DET["version"]), "cutout_version": CUT["version"]}.items():
         rows[k] = v
     summary = {"skycell": c["skycell"], "filter": FILTER, "program": PROGRAM, "exptime_s": c["exptime"],
                "median_weight": med_weight, "sky_mjy_sr": sky, "pixel_rms_mjy_sr": rms, "time_first": time_first,
@@ -445,7 +454,9 @@ def reference_cell(rows, summary: dict, poly) -> dict:
 
 # --- the run -----------------------------------------------------------------------------------------------
 
-def run(n_cells: int = 30) -> dict:
+def run(n_cells: int = 30, detector: str = "det-1", cells_from: Path | None = None) -> dict:
+    """detector "det-2": the same GPU detection with its segment map, then CPU deblending (classify_det2).
+    cells_from: a summary.parquet whose skycells are used (the same cells as an earlier run)."""
     import pandas as pd
 
     from .config import load_config
@@ -457,15 +468,37 @@ def run(n_cells: int = 30) -> dict:
     work = OUT / "work"
     work.mkdir(exist_ok=True)
     t = time.time()
-    cells = select_cells(n_cells)
+    cells = select_cells(128 if cells_from else n_cells)
+    if cells_from:
+        want = list(pd.read_parquet(cells_from)["skycell"])
+        cells = [c for c in cells if c["skycell"] in want]
+        missing = set(want) - {c["skycell"] for c in cells}
+        if missing:
+            raise RuntimeError(f"cells not found: {sorted(missing)}")
+    for c in cells:
+        c["detection_version"] = detector
     T["select_s"] = round(time.time() - t, 1)
     log.info("cells: %d (%s)", len(cells), ", ".join(c["skycell"] for c in cells[:5]))
     # 2. detection on the A100s (by UUID); fixed settings = detection version det-1
     cfg = load_config()
     cfg.gpu.devices = list(A100S)
     t = time.time()
-    det = run_gpu_detect(cfg, [Path(c["coadd"]) for c in cells], OUT / "det", DET["nsigma"], DET["npixels"], DET["box"])
+    det = run_gpu_detect(cfg, [Path(c["coadd"]) for c in cells], OUT / "det", DET["nsigma"], DET["npixels"], DET["box"],
+                         save_maps=detector == "det-2")
     T["detection"] = {**det["timing"], "wall_s": round(time.time() - t, 1)}
+    (OUT / "timing.json").write_text(json.dumps(T))
+    if detector == "det-2":
+        from .classify_det2 import deblend_cell
+
+        t = time.time()
+        with ProcessPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(deblend_cell, Path(c["coadd"]).name.rsplit(".", 1)[0], c["coadd"], c["cat"], str(OUT / "det"))
+                    for c in cells]
+            dres = [f.result() for f in futs]
+        T["deblend"] = {"wall_s": round(time.time() - t, 1), "split_parents": sum(d["split_parents"] for d in dres),
+                        "children": sum(d["children"] for d in dres), "segments": sum(d["segments"] for d in dres),
+                        "per_cell_deblend_s_mean": round(float(np.mean([d["deblend_s"] for d in dres])), 1)}
+        (OUT / "timing.json").write_text(json.dumps(T))
     DET["worker_sha"] = hashlib.sha256(Path(__file__).with_name("gpu_worker.py").read_bytes()).hexdigest()[:12]
     # 3-4. cross-match and cutouts (8 processes)
     t = time.time()
@@ -478,6 +511,7 @@ def run(n_cells: int = 30) -> dict:
         for f, sc in futs.items():
             per[sc] = f.result()
     T["crossmatch_cutouts_wall_s"] = round(time.time() - t, 1)
+    (OUT / "timing.json").write_text(json.dumps(T))
     # 5. encoder + anomaly on the A4500
     t = time.time()
     job = f"{REMOTE}/job-p0-{time.strftime('%Y%m%d-%H%M%S')}"
