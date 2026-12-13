@@ -728,6 +728,12 @@ Resources:
           - Effect: Allow                                       # FITS of a render: its box (public data)
             Action: s3:GetObject
             Resource: !Sub "${DataBucket.Arn}/data/skybox/*.json"
+          - Effect: Allow                                       # target dossier: thumbnails in, files out (T3)
+            Action: s3:GetObject
+            Resource: !Sub "${DataBucket.Arn}/data/catalog/targets/thumbs/*"
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub "${DataBucket.Arn}/data/catalog/targets/dossier/*"
           - Effect: Allow                                       # target registry (transactions use these too)
             Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query, dynamodb:ConditionCheckItem]
             Resource: [!GetAtt TargetsTable.Arn, !Sub "${TargetsTable.Arn}/index/*"]

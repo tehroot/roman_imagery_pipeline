@@ -921,22 +921,11 @@ def _targets_store():
 
 
 def _target_render_info(kind: str, key: str, link: bool = False) -> dict | None:
-    """Footprint, filters and programs of a local render, composite, analysis (its render) or export."""
-    from .cloud.targets import footprint_from_wcs
-
-    if kind == "export":
-        p = CFG.products_dir / "exports" / key / "meta.json"
-    else:
-        p = CFG.products_dir / "skybox" / f"{key.split('/')[0]}.json"
-    try:
-        m = json.loads(p.read_text())
-    except (OSError, ValueError):
+    """Footprint, filters and programs of a local render, composite, analysis (its render, plus the
+    analysis numbers) or export."""
+    info, _png = target_links.product_info(CFG.products_dir, kind, key)
+    if info is None:
         return None
-    req = m.get("request") or {}
-    fp = footprint_from_wcs(m.get("wcs") or {})
-    if not fp:
-        return None
-    info = {"footprint": fp, "filters": req.get("filters"), "programs": m.get("programs")}
     lk = target_links._LINKER.get("l")
     if lk is not None and link:         # a manual link from here also gets its public thumbnail
         info["thumb"] = lk.ensure_thumb(kind, key)
@@ -952,6 +941,15 @@ def targets_route(request: Request, rest: str = "", body: dict | None = Body(Non
 
     caller = {"owner": os.environ.get("ROMAN_LOCAL_OWNER", ""), "admin": os.environ.get("ROMAN_LOCAL_ADMIN") == "1"}
     parts = [x for x in rest.split("/") if x]
+
+    def thumb_bytes(ln: dict) -> bytes | None:          # dossier.html: thumbnails from the local images
+        _info, png = target_links.product_info(CFG.products_dir, ln["kind"], ln["key"])
+        return target_links.make_thumb(png)
+
     code, out = handle(_targets_store(), request.method, parts, dict(request.query_params), body, caller,
-                       render_info=_target_render_info, where="local", vocab_public=True)
+                       render_info=_target_render_info, where="local", vocab_public=True, thumb_bytes=thumb_bytes)
+    if isinstance(out, dict) and out.get("__raw__"):    # dossier and export: a download
+        return Response(content=out["body"], media_type=out["content_type"], status_code=code,
+                        headers={"Content-Disposition": f'attachment; filename="{out["filename"]}"',
+                                 "Cache-Control": "no-store"})
     return JSONResponse(status_code=code, content=out, headers={"Cache-Control": "no-store"})

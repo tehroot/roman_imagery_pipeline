@@ -318,9 +318,30 @@ def _targets(event: dict, method: str, rest: list[str]) -> dict:
         return _resp(400, {"error": "body must be JSON"})
     if _TSTORE is None and os.environ.get("ROMAN_TARGETS_TABLE"):
         _TSTORE = TargetStore(os.environ["ROMAN_TARGETS_TABLE"], region=os.environ.get("AWS_REGION", "us-east-1"))
+    c = cloud()
+
+    def thumb_bytes(ln: dict) -> bytes | None:           # the stored public thumbnail copies
+        u = ln.get("thumb_url") or ""
+        if not u.startswith("/data/catalog/targets/thumbs/"):
+            return None
+        try:
+            return c.s3.get_object(Bucket=c.bucket, Key=u.lstrip("/"))["Body"].read()
+        except Exception:  # noqa: BLE001 - the dossier works without it
+            return None
+
+    def dossier_out(tid: str, name: str, data: bytes, ctype: str, fname: str) -> dict:
+        key = f"data/catalog/targets/dossier/{tid}{'.html' if name.endswith('.html') else '.json'}"
+        c.s3.put_object(Bucket=c.bucket, Key=key, Body=data, ContentType=ctype, CacheControl="no-cache",
+                        ContentDisposition=f'attachment; filename="{fname}"')
+        return {"url": "/" + key, "filename": fname, "bytes": len(data)}
+
     code, out = handle(_TSTORE, method, rest, event.get("queryStringParameters") or {}, body,
                        {"owner": who["sub"], "admin": who["admin"]}, render_info=_target_render_info,
-                       where="cloud", vocab_public=False)
+                       where="cloud", vocab_public=False, thumb_bytes=thumb_bytes, dossier_out=dossier_out)
+    if isinstance(out, dict) and out.get("__raw__"):    # the table export: a text download
+        return {"statusCode": code, "headers": {"Content-Type": out["content_type"], "Cache-Control": "no-store",
+                                                "Content-Disposition": f'attachment; filename="{out["filename"]}"'},
+                "body": out["body"].decode()}
     return _resp(code, out)
 
 

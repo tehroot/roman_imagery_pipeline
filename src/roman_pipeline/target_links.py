@@ -64,7 +64,16 @@ def product_info(products_dir: Path, kind: str, key: str) -> tuple[dict | None, 
     if not fp:
         return None, None
     req = m.get("request") or {}
-    return {"footprint": fp, "filters": req.get("filters"), "programs": m.get("programs")}, png
+    info = {"footprint": fp, "filters": req.get("filters"), "programs": m.get("programs")}
+    if kind == "analysis" and "/" in key:          # T3: the analysis numbers go with the link
+        from .cloud.targets_dossier import analysis_numbers
+
+        rk, h = key.split("/", 1)
+        try:
+            info["numbers"] = analysis_numbers(json.loads((products_dir / "analysis" / rk / h / "result.json").read_text()))
+        except (OSError, ValueError):
+            pass
+    return info, png
 
 
 def make_thumb(png: Path | None) -> bytes | None:

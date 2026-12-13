@@ -64,7 +64,7 @@ def store(monkeypatch):
 
 
 def render_info(kind, key, link=False):
-    if key == "2716747e3c5ccceb":
+    if key.split("/")[0] == "2716747e3c5ccceb":
         return {"footprint": T.footprint_from_wcs(WCS_2716), "filters": ["F146"], "programs": [1023]}
     return None
 
@@ -72,7 +72,8 @@ def render_info(kind, key, link=False):
 def call(store, method, path, caller, body=None, query=None, **kw):
     parts = [p for p in path.strip("/").split("/") if p][1:]           # after "targets"
     code, out = T.handle(store, method, parts, query or {}, body, caller, render_info=render_info, **kw)
-    json.dumps(out)                                                      # JSON-safe
+    if not (isinstance(out, dict) and out.get("__raw__")):
+        json.dumps(out)                                                  # JSON-safe
     return code, out
 
 
@@ -505,3 +506,104 @@ def test_backfill(store, tmp_path):
     r = next(x for x in links if x["kind"] == "render")
     assert r["where"] == ["cloud", "local"]
     assert lk.backfill()["links"] == 0                                              # again: nothing new
+
+
+# --- T3: dossier and export ------------------------------------------------------------------------
+
+RESULT = {"versions": {"analysis": "1"},
+          "bands": {"F146": {"background": {"median": 0.19584, "median_mu": 22.24},
+                             "noise": {"pixel_rms": 0.00424},
+                             "depth": {"point_5sigma": 28.05, "sb_1sigma": {"1arcsec": 27.59, "10arcsec": 28.15}},
+                             "sources": {"n": 592}}},
+          "regions": [{"name": "stream_ridge", "control": "west", "bands": {"F146": {
+              "status": "ok", "npix": 7676, "excess": 0.00539, "error": 0.00093, "snr": 5.81, "mu": 26.14,
+              "background_systematic": 0.00059, "minus_control": {"value": 0.00629, "error": 0.00131, "snr": 4.8}}}},
+                      {"name": "west", "control": None, "bands": {"F146": {"status": "failed: only 50 good pixels",
+                                                                            "npix": 50}}}]}
+
+
+def test_dossier_pair_numbers_and_privacy(store, monkeypatch):
+    from roman_pipeline.cloud import targets_dossier as D
+
+    n = D.analysis_numbers(RESULT)
+    assert n["bands"]["F146"]["point_5sigma"] == 28.05 and len(n["regions"]) == 2
+    assert n["regions"][0]["minus_control"]["snr"] == 4.8 and "excess" not in n["regions"][1]
+    t = make(store)
+    call(store, "PUT", "/targets/me", ADMIN, {"licence": "CC-BY-4.0"})
+    info = {**render_info("analysis", "2716747e3c5ccceb/4bd3c4048c0f"), "numbers": n}
+    assert store.auto_link(t["id"], "analysis", "2716747e3c5ccceb/4bd3c4048c0f", "local", info, "thumbs/render-a.png") == "new"
+    store.auto_link(t["id"], "render", "2716747e3c5ccceb", "local", render_info("render", "2716747e3c5ccceb"), None)
+    assert store.auto_link(t["id"], "render", "2716747e3c5ccceb", "local",
+                           {**render_info("render", "2716747e3c5ccceb"), "numbers": n}, None) == "updated"
+    _, note = call(store, "POST", f"/targets/{t['id']}/notes", OWNER, {"text": "private phone 555"})
+    call(store, "POST", f"/targets/{t['id']}/notes/{note['event']}/hide", ADMIN, {"reason": "personal"})
+    # admin asks: the dossier is still the public view
+    code, out = call(store, "GET", f"/targets/{t['id']}/dossier.json", ADMIN)
+    assert code == 200 and out["__raw__"] and out["filename"] == "RJS_J043655.12-614848.0.json"
+    d = json.loads(out["body"])
+    assert d["pair"]["separation_arcsec"] == pytest.approx(12.1, abs=0.05)
+    assert d["pair"]["pa_deg"] == pytest.approx(189.5, abs=0.1)
+    assert d["position"]["ra_hms"].startswith("04h36m55.1") and d["classification"]["primary_name"] == "Interacting galaxies"
+    assert [f["name"] for f in d["classification"]["features"]] == ["Bridge", "Tidal tail"]
+    an = next(x for x in d["links"] if x["kind"] == "analysis")
+    assert an["numbers"]["bands"]["F146"]["sources"] == 592
+    assert "private phone" not in out["body"].decode() and d["licence"] == "CC-BY-4.0"
+    no_subs(out["body"].decode())
+    # html: CSP, no script, data: thumbnail; a tiny budget leaves it out and says so
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+    code, h = call(store, "GET", f"/targets/{t['id']}/dossier.html", OTHER, thumb_bytes=lambda ln: png)
+    html_txt = h["body"].decode()
+    assert code == 200 and h["content_type"].startswith("text/html")
+    assert D.CSP in html_txt and "<script" not in html_txt.lower() and "data:image/png;base64," in html_txt
+    assert "stream_ridge" in html_txt and "53.9 ± 9.3" in html_txt and "note hidden by a moderator" in html_txt
+    assert "private phone" not in html_txt and "legacysurvey.org/viewer?ra=69.229706" in html_txt
+    assert html_txt.count("data:image/png;base64,") == 1
+    small = D.render_html(d, lambda ln: png * 5000, budget=420_000)
+    assert "thumbnail(s) left out" in small
+    # site delivery: the route writes the file and answers its URL
+    saved = {}
+    code, u = call(store, "GET", f"/targets/{t['id']}/dossier.html", OTHER,
+                   dossier_out=lambda tid, name, data, ct, fn: saved.update(tid=tid, ct=ct, fn=fn) or {"url": f"/x/{tid}.html"})
+    assert code == 200 and u == {"url": f"/x/{t['id']}.html"} and saved["fn"].endswith(".html")
+
+
+def test_export_routes(store):
+    make(store)
+    code, out = call(store, "GET", "/targets/export", OTHER, query={"format": "csv"})
+    assert code == 200 and out["filename"] == "targets.csv" and b"RJS J043655.12-614848.0" in out["body"]
+    code, out = call(store, "GET", "/targets/export", OTHER, query={"format": "votable"})
+    assert code == 200 and out["content_type"] == "application/x-votable+xml" and b"<TR>" in out["body"]
+    assert call(store, "GET", "/targets/export", OTHER, query={"format": "xls"})[0] == 400
+
+
+def test_lambda_export_and_dossier_delivery(store, monkeypatch):
+    from roman_pipeline.cloud import api
+    from roman_pipeline.cloud.aws import Cloud
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket="roman-test-dossier")
+    s3.put_object(Bucket="roman-test-dossier", Key="data/catalog/targets/thumbs/render-2716747e3c5ccceb.png",
+                  Body=b"\x89PNG\r\n\x1a\nxx")
+    monkeypatch.setattr(api, "_CLOUD", Cloud("jobs", "roman-test-dossier", session=boto3.Session(region_name="us-east-1")))
+    monkeypatch.setattr(api, "_TSTORE", store)
+    monkeypatch.setenv("ROMAN_TARGETS_TABLE", "targets")
+    member = {"sub": OWNER["owner"], "cognito:groups": "[members]"}
+    t = make(store)
+    store.auto_link(t["id"], "render", "2716747e3c5ccceb", "cloud", render_info("render", "2716747e3c5ccceb"),
+                    "thumbs/render-2716747e3c5ccceb.png")
+
+    def lam(path, query=None):
+        e = {"rawPath": path, "requestContext": {"http": {"method": "GET"}, "authorizer": {"jwt": {"claims": member}}}}
+        if query:
+            e["queryStringParameters"] = query
+        return api.handler(e)
+
+    r = lam("/api/targets/export", {"format": "csv"})
+    assert r["statusCode"] == 200 and r["headers"]["Content-Type"].startswith("text/csv")
+    assert 'filename="targets.csv"' in r["headers"]["Content-Disposition"] and "RJS J0436" in r["body"]
+    r = lam(f"/api/targets/{t['id']}/dossier.html")
+    out = json.loads(r["body"])
+    assert r["statusCode"] == 200 and out["url"] == f"/data/catalog/targets/dossier/{t['id']}.html"
+    o = s3.get_object(Bucket="roman-test-dossier", Key=out["url"].lstrip("/"))
+    assert o["ContentDisposition"] == 'attachment; filename="RJS_J043655.12-614848.0.html"'
+    assert o["ContentType"].startswith("text/html") and b"data:image/png;base64," in o["Body"].read()

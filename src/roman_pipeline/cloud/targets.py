@@ -564,6 +564,9 @@ class TargetStore:
         if info.get("thumb"):                       # never store a null thumb: auto links fill it later
             vals[":th"] = info["thumb"]
             th = "#th = if_not_exists(#th, :th), "
+        if info.get("numbers"):                     # analysis summary (made on the C240)
+            vals[":nu"] = _dec(info["numbers"])
+            th += "#nu = :nu, "
         link = ("link", {"Update": {
             "Key": {"pk": f"t#{tid}", "sk": f"ln#{kind}#{key}"},
             "UpdateExpression": "SET #kind = :kind, #k = :key, #fp = :fp, #fi = :filters, "
@@ -574,7 +577,8 @@ class TargetStore:
             "ExpressionAttributeNames": {"#kind": "kind", "#k": "key", "#w": "where", "#r": "region", "#fp": "footprint",
                                          "#fi": "filters", "#pr": "programs", "#c": "created", "#a": "auto",
                                          "#rm": "removed", "#by": "added_by", "#byd": "added_by_display",
-                                         **({"#th": "thumb"} if th else {})},
+                                         **({"#th": "thumb"} if "#th" in th else {}),
+                                         **({"#nu": "numbers"} if "#nu" in th else {})},
             "ExpressionAttributeValues": vals}})
         ev = self._event(tid, now, caller, "linked", {"kind": kind, "key": key, "region": region}, ref=f"{kind}:{key}")
         try:
@@ -597,6 +601,8 @@ class TargetStore:
                 "added_by_display": "automatic"}
         if thumb:
             item["thumb"] = thumb
+        if info.get("numbers"):
+            item["numbers"] = info["numbers"]
         ev = self._event(tid, now, actor, "linked", {"kind": kind, "key": key, "auto": True}, ref=f"{kind}:{key}")
         try:
             self._tx([("link", {"Put": {"Item": _dec(item), "ConditionExpression": "attribute_not_exists(sk)"}}), ev,
@@ -611,10 +617,18 @@ class TargetStore:
         vals = {":w": {where}, ":wv": where}
         upd = "ADD #w :w"
         cond = "attribute_exists(sk) AND (NOT contains(#w, :wv)"
+        sets = []
         if thumb:
-            upd += " SET #th = if_not_exists(#th, :th)"
+            sets.append("#th = if_not_exists(#th, :th)")
             vals[":th"] = thumb
             cond += " OR attribute_not_exists(#th)"
+        if info.get("numbers"):
+            sets.append("#nu = if_not_exists(#nu, :nu)")
+            vals[":nu"] = _dec(info["numbers"])
+            cond += " OR attribute_not_exists(#nu)"
+            names["#nu"] = "numbers"
+        if sets:
+            upd += " SET " + ", ".join(sets)
         cond += ")"
         try:
             self._tx([("link", {"Update": {"Key": {"pk": f"t#{tid}", "sk": f"ln#{kind}#{key}"}, "UpdateExpression": upd,
@@ -817,14 +831,16 @@ def _search(store: TargetStore, shp: dict, caller: dict) -> dict:
 
 
 def handle(store: TargetStore | None, method: str, parts: list[str], query: dict, body, caller: dict,
-           render_info=None, where: str = "cloud", vocab_public: bool = True) -> tuple[int, dict]:
+           render_info=None, where: str = "cloud", vocab_public: bool = True, thumb_bytes=None,
+           dossier_out=None) -> tuple[int, dict]:
     """One request. parts = the path after /targets (["vocab"], ["<id>", "links"], ...). caller =
     {"owner": sub, "admin": bool}. render_info(kind, key) -> {"footprint", "filters", "programs"} | None.
     Returns (HTTP status, JSON body). Store failures (no answer, no credentials) give 503."""
     from botocore.exceptions import BotoCoreError, ClientError
 
     try:
-        return _handle(store, method, parts, query or {}, body, caller, render_info, where, vocab_public)
+        return _handle(store, method, parts, query or {}, body, caller, render_info, where, vocab_public,
+                       thumb_bytes, dossier_out)
     except TargetError as e:
         return e.status, e.body()
     except _Conflict:
@@ -835,7 +851,8 @@ def handle(store: TargetStore | None, method: str, parts: list[str], query: dict
                      "detail": code or type(e).__name__}
 
 
-def _handle(store, method, parts, q, body, caller, render_info, where, vocab_public):
+def _handle(store, method, parts, q, body, caller, render_info, where, vocab_public, thumb_bytes=None,
+            dossier_out=None):
     body = body if isinstance(body, dict) else ({} if body in (None, b"", "") else None)
     if body is None:
         raise TargetError(400, "body must be a JSON object")
@@ -896,10 +913,33 @@ def _handle(store, method, parts, q, body, caller, render_info, where, vocab_pub
         else:
             items, nxt = store.page("all-updated", "all", "t", q.get("cursor"), limit)
         return 200, {"targets": [view_compact(_plain(m), caller) for m in items], "next": nxt}
+    if parts == ["export"] and method == "GET":
+        from .targets_publish import csv_text, votable_text
+
+        fmt = q.get("format", "csv")
+        if fmt not in ("csv", "votable"):
+            raise TargetError(400, "format: csv or votable", field="format")
+        metas = [_plain(m) for m in store.all_targets()]
+        if fmt == "csv":
+            return 200, raw(csv_text(metas), "text/csv; charset=utf-8", "targets.csv")
+        return 200, raw(votable_text(metas), "application/x-votable+xml", "targets.vot")
     tid = parts[0]
     if not ID_RE.fullmatch(tid):
         raise TargetError(404, "no such target")
     rest = parts[1:]
+    if rest in (["dossier.json"], ["dossier.html"]) and method == "GET":
+        from . import targets_dossier as D
+
+        d = D.build(store, tid)
+        fname = d["designation"].replace(" ", "_")
+        if rest == ["dossier.json"]:
+            body_txt, ctype, fname = json.dumps(d, ensure_ascii=False, indent=1), "application/json", fname + ".json"
+        else:
+            body_txt = D.render_html(d, thumb_bytes or (lambda ln: None))
+            ctype, fname = "text/html; charset=utf-8", fname + ".html"
+        if dossier_out is not None:            # the site: an attachment in S3, the answer is its URL
+            return 200, dossier_out(tid, rest[0], body_txt.encode(), ctype, fname)
+        return 200, raw(body_txt, ctype, fname)
     if not rest:
         if method == "GET":
             meta = store._meta(tid)
@@ -951,3 +991,9 @@ def _exists(store: TargetStore, tid: str) -> dict:
         raise TargetError(404, "no such target")
     return _plain(m)
 
+
+
+def raw(body: str | bytes, content_type: str, filename: str) -> dict:
+    """A non-JSON answer: the entry point sends body with this type as an attachment."""
+    return {"__raw__": True, "body": body.encode() if isinstance(body, str) else body, "content_type": content_type,
+            "filename": filename}
