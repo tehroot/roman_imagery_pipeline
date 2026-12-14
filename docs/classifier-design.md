@@ -200,7 +200,7 @@ Conditions (owner, 2026-12-14):
 |---|---|---|
 | 1 | Not reviewed | Every view of the list shows: "Automatic ranking, not reviewed, not a classification." It also shows the release name and the versions. A score or a rank is never called a discovery or a classification. |
 | 2 | Fixed, versioned releases | A release (`cand-r1`, `cand-r2`, …) is made once from one finished run and never changes. A new run gives a new release; the old releases stay readable. Each object is addressed by RA/Dec (ICRS, degrees), skycell and MAST file name; the internal object id is shown only as a version-bound detail, because it changes with the detection version. |
-| 3 | Credit | Each label shows its source catalogue and tier. The list page gives the acknowledgements for Roman data (STScI/MAST), Gaia DR4 (ESA/Gaia/DPAC), NED (NASA/IPAC) and SIMBAD (CDS, Harvard mirror). The terms of each catalogue are checked before the first release (section 15). Our list is CC BY 4.0, as targets-design D2. |
+| 3 | Credit | Each label shows its source catalogue and tier. The list page gives the acknowledgements for Roman data (STScI/MAST), Gaia DR4 (ESA/Gaia/DPAC), NED (NASA/IPAC) and SIMBAD (CDS, Harvard mirror). Licence for each part (owner, 2026-12-14): our ranks, marks and images are CC BY 4.0, as targets-design D2. Gaia-derived fields are "ESA/Gaia/DPAC, CC BY-NC 3.0 IGO" (https://www.cosmos.esa.int/web/gaia-users/license; non-commercial). NED data are public domain, with the NED acknowledgement sentence. SIMBAD labels are included with the "CDS/SIMBAD" citation; the CDS dataset terms (Open Licence, ODbL or CC BY by dataset) were not readable on 2026-12-14, and the owner accepted that open point. `index.json` field `label_terms` gives the terms of each label source. |
 | 4 | No public writes | Visitors only view. "Make target" is a member action through the existing registry (targets-design); the new target records its source as `{"kind": "candidate", "release", "ra", "dec", "skycell", "mast_file"}` (a new source kind; the API accepts only `person` today, `cloud/targets.py`). The person who makes the target stays its owner. The list itself never writes to the registry. |
 
 Release content (one folder for each release; static files, the same pattern as the target snapshot):
@@ -323,7 +323,7 @@ Input: 30 F158 skycells of program 1060, the NGC 1316 / Fornax A field (RA 50.1�
 ## 15. Open items
 
 - The pilot run again with det-2.1 and star-2 (in work 2026-12-14). Its code waits for the owner's go.
-- The terms of Gaia DR4, NED and SIMBAD for a public list of labels, checked before release `cand-r1` (section 9.2).
+- The SIMBAD dataset terms: confirm when the CDS pages are back (section 9.2).
 - The render daemon move to the A100s (section 11).
 - Done: the encoder loads through `timm` with no import of the GPL-3.0 Zoobot package (P0 constraint). `gpu.py` selects GPUs by UUID.
 - More disk on big-dumb for the full sweep (action item 4.3: a 2–4 TB NVMe).
