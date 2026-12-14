@@ -268,6 +268,8 @@ export type Selection =
   | { kind: 'depth'; item: { ra: number; dec: number; roman: RomanVisit[]; jwst: JwstVisit[] } }
   /** A registry target (src/targets.ts): opens the target panel, not the selection card. */
   | { kind: 'target'; item: { id: string } }
+  /** A row of a candidate release (src/candidates.ts): opens the candidate panel. */
+  | { kind: 'candidate'; item: { release: string; rank: number } }
   | null
 
 export interface Layers {

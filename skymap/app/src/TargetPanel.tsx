@@ -3,6 +3,8 @@
 
 import { useEffect, useState, type ReactNode } from 'react'
 import * as analysis from './analysis'
+import * as C from './candidates'
+import { CandidatesView } from './CandidatePanel'
 import * as regionsLib from './regions'
 import type { SkyboxWcs } from './skybox'
 import * as T from './targets'
@@ -54,17 +56,52 @@ function TargetNotice({ t }: { t: Pick<TargetCompact, 'status' | 'confidence'> }
 
 export function TargetsTab({ goto }: { goto: Goto }) {
   const s = T.useTargets()
+  const view = C.useCandidates().view
+  // an opened target or a new-target form belongs to the registry view
+  useEffect(() => {
+    if (s.open) C.setView('targets')
+  }, [s.open])
   if (!s.mode) return null
+  const cands = view === 'candidates' && !s.draft
   return (
     <section className="block tg">
       <h2>Targets</h2>
-      {s.vocabErr && <p className="warn">{s.vocabErr}</p>}
-      {s.draft ? <TargetForm draft={s.draft} vocab={s.vocab} /> : s.open ? <TargetPanel id={s.open} goto={goto} /> : <TargetList s={s} goto={goto} />}
+      <div className="seg" role="group" aria-label="View">
+        <button aria-pressed={!cands} className={!cands ? 'on' : ''} onClick={() => C.setView('targets')}>
+          Registry
+        </button>
+        <button aria-pressed={cands} className={cands ? 'on' : ''} onClick={() => C.setView('candidates')} disabled={!!s.draft}>
+          Candidates
+        </button>
+      </div>
+      {cands ? (
+        <CandidatesView goto={goto} />
+      ) : (
+        <>
+          {s.vocabErr && <p className="warn">{s.vocabErr}</p>}
+          {s.draft ? <TargetForm draft={s.draft} vocab={s.vocab} /> : s.open ? <TargetPanel id={s.open} goto={goto} /> : <TargetList s={s} goto={goto} />}
+        </>
+      )}
     </section>
   )
 }
 
+/** A download button with its own busy and error state (dossier, table export). */
+function useDownload(): [string | null, string | null, (what: string, f: () => Promise<void>) => void] {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const run = (what: string, f: () => Promise<void>) => {
+    setErr(null)
+    setBusy(what)
+    f()
+      .catch((e) => setErr(T.errText(e)))
+      .finally(() => setBusy(null))
+  }
+  return [busy, err, run]
+}
+
 function TargetList({ s, goto }: { s: T.Snap; goto: Goto }) {
+  const [busy, dlErr, dl] = useDownload()
   const f = s.filter
   const shownOnMap = T.mapItems({ ...s, shown: true })
   const primaries = [...new Set(s.list.map((t) => t.primary))].sort()
@@ -78,6 +115,16 @@ function TargetList({ s, goto }: { s: T.Snap; goto: Goto }) {
           <button className="action" onClick={() => T.setMarkTool(!s.markTool)} aria-pressed={s.markTool} disabled={!s.vocab}>
             {s.markTool ? 'Marking: click or drag on the map (Esc cancels)' : 'Mark target'}
           </button>
+        )}
+        {T.canWrite(s.mode) && (
+          <>
+            <button className="link-btn" disabled={!!busy} onClick={() => dl('csv', () => T.downloadTable('csv'))} title="All targets as they are now">
+              {busy === 'csv' ? 'CSV…' : 'CSV'}
+            </button>
+            <button className="link-btn" disabled={!!busy} onClick={() => dl('vot', () => T.downloadTable('votable'))} title="All targets as they are now">
+              {busy === 'vot' ? 'VOTable…' : 'VOTable'}
+            </button>
+          </>
         )}
         {s.mode === 'public' && (
           <>
@@ -93,6 +140,7 @@ function TargetList({ s, goto }: { s: T.Snap; goto: Goto }) {
           {s.listState === 'loading' ? 'Loading…' : 'Reload'}
         </button>
       </span>
+      {dlErr && <p className="warn">{dlErr}</p>}
       {s.markErr && <p className="warn">{s.markErr}</p>}
       <label className="toggle">
         <input type="checkbox" checked={s.shown} onChange={() => T.setShown(!s.shown)} /> Show targets on the map
@@ -398,6 +446,7 @@ function TargetForm({ draft, vocab }: { draft: T.Draft; vocab: Vocab | null }) {
       ...(f.lens_grade ? { lens_grade: f.lens_grade } : {}),
       ...(splitTags(f.tags).length ? { tags: splitTags(f.tags) } : {}),
       ...(f.notes.trim() ? { notes: f.notes.trim() } : {}),
+      ...(draft.source ? { source: draft.source } : {}),
     }
     try {
       const r = await T.create(body, draft.attach)
@@ -469,6 +518,8 @@ function TargetPanel({ id, goto }: { id: string; goto: Goto }) {
 }
 
 function TargetView({ d, vocab, goto, edit, close }: { d: TargetDetail; vocab: Vocab | null; goto: Goto; edit: () => void; close: () => void }) {
+  const mode = T.useTargets().mode
+  const [busy, dlErr, dl] = useDownload()
   const t = d.target
   const g = T.groupOf(vocab, t.primary)
   const rows: [string, ReactNode][] = [
@@ -530,7 +581,18 @@ function TargetView({ d, vocab, goto, edit, close }: { d: TargetDetail; vocab: V
             Close
           </button>
         )}
+        {T.canWrite(mode) && (
+          <>
+            <button className="link-btn" disabled={!!busy} onClick={() => dl('html', () => T.downloadDossier(t.id, 'html'))} title="One HTML file with the images, for reading and printing">
+              {busy === 'html' ? 'Dossier…' : 'Dossier'}
+            </button>
+            <button className="link-btn" disabled={!!busy} onClick={() => dl('json', () => T.downloadDossier(t.id, 'json'))} title="The same content as JSON">
+              {busy === 'json' ? 'JSON…' : 'JSON'}
+            </button>
+          </>
+        )}
       </span>
+      {dlErr && <p className="warn">{dlErr}</p>}
       <Links d={d} goto={goto} />
       <Checks d={d} />
       <Timeline d={d} />
@@ -638,6 +700,104 @@ function CloseForm({ d, vocab, done }: { d: TargetDetail; vocab: Vocab | null; d
 
 const LINKS_SHOWN = 8
 
+/** 3 significant digits; small values in exponent form. */
+function num(v: number | null | undefined, digits = 3): string {
+  if (v == null || !Number.isFinite(v)) return '–'
+  if (v !== 0 && (Math.abs(v) < 0.01 || Math.abs(v) >= 1e5)) return v.toExponential(digits - 1)
+  return Number(v.toPrecision(digits)).toString()
+}
+/** A region name that may break after each "_" (and nowhere else). */
+const breakable = (name: string) => name.split('_').flatMap((p, i, a) => (i < a.length - 1 ? [p + '_', <wbr key={i} />] : [p]))
+const mag = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? '–' : v.toFixed(2))
+
+const BAND_ROWS: [keyof T.BandNumbers, string, (v: number | null | undefined) => string][] = [
+  ['sky_median', 'Sky median (MJy/sr)', num],
+  ['sky_mu', 'Sky (AB mag/arcsec²)', mag],
+  ['pixel_rms', 'Pixel RMS (MJy/sr)', num],
+  ['point_5sigma', 'Point source 5σ (AB mag)', mag],
+  ['sb_1sigma_1arcsec', 'SB 1σ, 1″ (AB mag/arcsec²)', mag],
+  ['sb_1sigma_10arcsec', 'SB 1σ, 10″ (AB mag/arcsec²)', mag],
+  ['sources', 'Sources', (v) => (v == null ? '–' : String(v))],
+]
+
+/** The values of an analysis link (T3 "numbers"): bands, then the regions (only the linked region when there is one). */
+function LinkNumbers({ n, region }: { n: T.LinkNumbers; region: string | null }) {
+  const bands = Object.keys(n.bands ?? {}).sort()
+  const all = n.regions ?? []
+  const regions = region && all.some((r) => r.name === region) ? all.filter((r) => r.name === region) : all
+  const oneBand = new Set(regions.map((r) => r.band)).size <= 1
+  if (!bands.length && !regions.length) return null
+  return (
+    <details className="tg-nums">
+      <summary>Measured values{n.analysis_version ? ` (analysis ${n.analysis_version})` : ''}</summary>
+      {bands.length > 0 && (
+        <table className="tg-num-table">
+          <thead>
+            <tr>
+              <th />
+              {bands.map((b) => (
+                <th key={b}>{b}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {BAND_ROWS.map(([k, label, f]) => (
+              <tr key={k}>
+                <th scope="row">{label}</th>
+                {bands.map((b) => (
+                  <td key={b}>{f(n.bands![b][k])}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {regions.length > 0 && (
+        <table className="tg-num-table tg-num-regions">
+          <thead>
+            <tr>
+              <th>{oneBand && regions[0] ? `Region (${regions[0].band})` : 'Region'}</th>
+              <th>Excess ± error (MJy/sr)</th>
+              <th>SNR</th>
+              <th>μ</th>
+              <th title="The region minus its control region">Minus control (SNR)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {regions.map((r, i) =>
+              r.status === 'ok' ? (
+                <tr key={i}>
+                  <th scope="row">
+                    {breakable(r.name)}
+                    {oneBand ? '' : ` ${r.band}`}
+                  </th>
+                  <td>
+                    {num(r.excess)} ± {num(r.error, 2)}
+                  </td>
+                  <td>{num(r.snr)}</td>
+                  <td>{mag(r.mu)}</td>
+                  <td title={r.control ? `Control region: ${r.control}` : undefined}>{r.minus_control ? `${num(r.minus_control.value)} ± ${num(r.minus_control.error, 2)} (${num(r.minus_control.snr)})` : '–'}</td>
+                </tr>
+              ) : (
+                <tr key={i}>
+                  <th scope="row">
+                    {breakable(r.name)}
+                    {oneBand ? '' : ` ${r.band}`}
+                  </th>
+                  <td colSpan={4}>{r.status.replace(/_/g, ' ')}</td>
+                </tr>
+              ),
+            )}
+          </tbody>
+        </table>
+      )}
+      <p className="fine">
+        Units: {n.units ?? 'MJy/sr; mu in AB mag/arcsec²'}. The full result is in the analysis files.
+      </p>
+    </details>
+  )
+}
+
 function Links({ d, goto }: { d: TargetDetail; goto: Goto }) {
   const mode = T.useTargets().mode
   const [err, setErr] = useState<string | null>(null)
@@ -688,6 +848,7 @@ function Links({ d, goto }: { d: TargetDetail; goto: Goto }) {
                   )}
                 </span>
               </div>
+              {l.numbers && <LinkNumbers n={l.numbers} region={l.region} />}
             </li>
           )
         })}

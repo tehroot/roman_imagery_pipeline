@@ -9,6 +9,7 @@ import * as gallery from './gallery'
 import * as fits from './fits'
 import * as analysis from './analysis'
 import * as regionsLib from './regions'
+import * as cands from './candidates'
 import * as targets from './targets'
 import { AttachToTarget, TargetsTab } from './TargetPanel'
 import { Tour, type TourStep } from './Tour'
@@ -285,7 +286,13 @@ export default function App() {
   const select = useCallback(
     (s: Selection) => {
       if (s?.kind === 'target') {
+        cands.setView('targets')
         targets.openTarget(s.item.id)
+        return
+      }
+      if (s?.kind === 'candidate') {
+        cands.openCandidate(s.item.rank)
+        setTab('targets')
         return
       }
       setSel(s)
@@ -294,7 +301,7 @@ export default function App() {
         setImageryShown((cur) => showOnly(cur ?? defaultShown(prods), prods, s.item))
       }
     },
-    [data],
+    [data, setTab],
   )
 
   // ---- render API: state, settings and presets
@@ -335,7 +342,11 @@ export default function App() {
   const fitsMode: fits.FitsMode | null = renderMode === 'local' ? 'local' : member ? 'member' : null
   // Target registry: the same API as the FITS and the analysis (local API, or the site for members); signed-out
   // visitors read the public snapshot
-  useEffect(() => targets.setMode(fitsMode ?? 'public'), [fitsMode])
+  // only after the health answer: before it, renderMode is 'local' by default, and the site refuses the local routes
+  const apiKnown = api != null
+  useEffect(() => {
+    if (apiKnown) targets.setMode(fitsMode ?? 'public')
+  }, [apiKnown, fitsMode])
   const tSnap = targets.useTargets()
   const mapTargets = useMemo(
     () =>
@@ -350,6 +361,8 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [tSnap.list, tSnap.shown, tSnap.filter, tSnap.vocab],
   )
+  const cSnap = cands.useCandidates()
+  const mapCands = useMemo(() => cands.mapItems(cSnap), [cSnap.shown, cSnap.release, cSnap.index]) // eslint-disable-line react-hooks/exhaustive-deps
   const renderModeRef = useRef(renderMode)
   useEffect(() => {
     renderModeRef.current = renderMode
@@ -1220,6 +1233,7 @@ export default function App() {
           onBox={onBox}
           analysisRegions={mapRegions}
           targets={mapTargets}
+          candidates={mapCands}
           markTool={tSnap.markTool}
           onMark={targets.marked}
           onRegion={onRegion}
@@ -1254,7 +1268,7 @@ export default function App() {
               {sky ? 'Hide background sky' : 'Show background sky'}
             </button>
           </nav>
-          {!clean && <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} targetGroups={[...new Set(mapTargets.map((t) => t.group))]} />}
+          {!clean && <Legend depth={layers.depth && !!data.depth} groups={layers.jwstFoot && layers.jwstGroup && !!data.jwstGroups} targetGroups={[...new Set(mapTargets.map((t) => t.group))]} candidates={mapCands.length > 0} />}
         </div>
         {renderMode != null && (
         <RenderBar
@@ -1308,7 +1322,7 @@ export default function App() {
         )}
         {compare && <CompareView pair={compare} close={() => setCompare(null)} />}
         {touring && <Tour key={touring} steps={touring === 'render' ? renderTourSteps : tourSteps} onClose={() => setTouring(false)} openTab={tourTab} goto={tourGoto} />}
-        {sel && sel.kind !== 'target' && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} sharedCtl={sharedCtl} fitsMode={fitsMode} />}
+        {sel && sel.kind !== 'target' && sel.kind !== 'candidate' && <SelectionCard sel={sel} close={() => setSel(null)} goto={goto} now={now} data={data} select={select} renderCell={renderCell} renderBox={startRender} filters={renderFilters} setFilterId={setRenderFilterId} fetchData={renderFetch} canRender={renderMode != null && !(renderMode === 'public' && cloud?.public !== 'open')} sharedCtl={sharedCtl} fitsMode={fitsMode} />}
       </main>
     </div>
   )
@@ -4118,7 +4132,7 @@ function GroupVisits({ ids, data, select }: { ids: string[]; data: SkyData; sele
   return <DepthVisits roman={[]} jwst={visits} select={select} />
 }
 
-function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender, sharedCtl, fitsMode }: { sel: Exclude<NonNullable<Selection>, { kind: 'target' }>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean; sharedCtl: SharedCtl; fitsMode: fits.FitsMode | null }) {
+function SelectionCard({ sel, close, goto, now, data, select, renderCell, renderBox, filters, setFilterId, fetchData, canRender, sharedCtl, fitsMode }: { sel: Exclude<NonNullable<Selection>, { kind: 'target' | 'candidate' }>; close: () => void; goto: (ra: number | null, dec: number | null, f?: number) => void; now: number; data: SkyData; select: (s: Selection) => void; renderCell: (c: skybox.RenderableCell) => void; renderBox: (b: { ra: number; dec: number; w: number; h: number }) => void; filters: string[]; setFilterId: (id: string) => void; fetchData: boolean; canRender: boolean; sharedCtl: SharedCtl; fitsMode: fits.FitsMode | null }) {
   // the catalogued objects of a selected skycell
   const [cellObjects, setCellObjects] = useState<cat.CatObject[] | null>(null)
   const cellName = sel.kind === 'skycell' ? sel.item.skycell : null
@@ -4390,7 +4404,7 @@ function SelectionCard({ sel, close, goto, now, data, select, renderCell, render
 
 const DEPTH_BAND_TEXT = ['1 visit', '2-5', '6-20', '21-100', 'more than 100']
 
-function Legend({ depth, groups, targetGroups }: { depth: boolean; groups: boolean; targetGroups: targets.Group[] }) {
+function Legend({ depth, groups, targetGroups, candidates }: { depth: boolean; groups: boolean; targetGroups: targets.Group[]; candidates: boolean }) {
   const items: [string, string][] = [
     [COLORS.roman, 'Roman'],
     [COLORS.jwst, 'JWST'],
@@ -4431,6 +4445,12 @@ function Legend({ depth, groups, targetGroups }: { depth: boolean; groups: boole
             </span>
           ))}
         </>
+      )}
+      {candidates && (
+        <span>
+          <i style={{ background: cands.COLOR }} />
+          Candidates (not reviewed)
+        </span>
       )}
       {groups && (
         <>
@@ -4691,6 +4711,12 @@ const Help = memo(function Help(p: {
         <p>
           Signed-out visitors see all targets, read only, from a copy that the site publishes every 5 minutes: a change shows within about 6 minutes.
           The list has CSV and VOTable downloads with the licence and attribution lines.
+        </p>
+        <p>
+          Candidates (the second view of the Targets tab) is an automatic ranking of unusual objects in the Roman images: not reviewed, and not a
+          classification. Each release is made once from one run and does not change; a new run gives a new release, and the old ones stay readable. A
+          candidate shows its two images, its marks (for example a blend or a nearby star) and catalogue labels with their source. Members can make a
+          target from a candidate; the target records the release as its source.
         </p>
       </details>
       <details>

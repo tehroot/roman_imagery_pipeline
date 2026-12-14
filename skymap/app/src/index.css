@@ -374,9 +374,99 @@ a.action { text-decoration: none; }
 .tg-dl dd { margin: 0; overflow-wrap: anywhere; }
 .tg-notes { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tg-link { display: flex; flex-direction: column; gap: 1px; padding: 3px 0; border-top: 1px solid var(--line); }
-.tg-link-img { flex-direction: row; gap: 8px; align-items: flex-start; }
+.tg-link-img { flex-direction: row; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+.tg-link-img .tg-link-body { flex: 1 1 0; }
+.tg-link > .tg-nums { flex: 1 0 100%; }
 .tg-link-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .tg-thumb { flex: none; line-height: 0; }
 .tg-thumb img { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; background: #000; }
 .tg-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .tg-events li { display: flex; flex-direction: column; gap: 1px; padding: 3px 0; border-top: 1px solid var(--line); }
+
+/* T3: the values of an analysis link */
+.tg-nums summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+.tg-nums {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.tg-num-table {
+  border-collapse: collapse;
+  font-size: 11px;
+  margin: 4px 0;
+  font-variant-numeric: tabular-nums;
+}
+.tg-num-table th,
+.tg-num-table td {
+  padding: 1px 4px 1px 0;
+  text-align: right;
+  white-space: nowrap;
+}
+.tg-num-table thead th {
+  white-space: normal;
+  vertical-align: bottom;
+  font-weight: normal;
+  opacity: 0.8;
+}
+.tg-num-table th[scope='row'] {
+  text-align: left;
+  font-weight: normal;
+  opacity: 0.8;
+}
+.tg-num-table th:last-child,
+.tg-num-table td:last-child {
+  padding-right: 0;
+}
+.tg-num-table thead th:first-child {
+  text-align: left;
+}
+
+/* Candidate releases (automatic ranking) */
+.tg > .seg {
+  margin-bottom: 8px;
+}
+.cand {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cand-notice {
+  margin: 0;
+  padding: 6px 8px;
+  border-left: 3px solid #c8f05a;
+  background: var(--panel-2);
+  font-size: 12px;
+}
+.cand-release select {
+  max-width: 100%;
+}
+.cand-imgs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cand-imgs figure {
+  margin: 0;
+}
+.cand-imgs img {
+  display: block;
+  width: 160px;
+  height: 160px;
+  object-fit: contain;
+  background: #000;
+  border-radius: 4px;
+}
+.cand-imgs figcaption {
+  font-size: 11px;
+  opacity: 0.8;
+  margin-top: 2px;
+}
+.cand-info p {
+  margin: 0 0 4px;
+}
+.tg-num-regions th[scope='row'] {
+  white-space: normal;
+  max-width: 120px;
+}

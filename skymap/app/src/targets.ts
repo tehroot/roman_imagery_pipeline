@@ -114,6 +114,38 @@ export interface TargetLink {
   thumb_url: string | null
   full_url: string | null
   can_remove: boolean
+  /** Analysis links only: a summary of the result (made on the C240; T3). */
+  numbers?: LinkNumbers | null
+}
+/** One band of an analysis (MJy/sr; mu and depths in AB mag, per arcsec² for surface brightness). */
+export interface BandNumbers {
+  sky_median?: number | null
+  sky_mu?: number | null
+  pixel_rms?: number | null
+  point_5sigma?: number | null
+  sb_1sigma_1arcsec?: number | null
+  sb_1sigma_10arcsec?: number | null
+  sources?: number | null
+}
+/** One region in one band; the values are there only for status "ok". */
+export interface RegionNumbers {
+  name: string
+  band: string
+  status: string
+  npix?: number | null
+  excess?: number | null
+  error?: number | null
+  snr?: number | null
+  mu?: number | null
+  background_systematic?: number | null
+  control?: string | null
+  minus_control?: { value: number | null; error: number | null; snr: number | null } | null
+}
+export interface LinkNumbers {
+  analysis_version?: string | null
+  units?: string
+  bands?: Record<string, BandNumbers>
+  regions?: RegionNumbers[]
 }
 export interface TargetCheck {
   service: string
@@ -161,6 +193,7 @@ export interface TargetInput {
   status?: string
   close_reason?: string | null
   duplicate_of?: string | null
+  source?: CandidateSource
 }
 
 export const LICENCE = 'CC-BY-4.0'
@@ -181,8 +214,11 @@ export class TargetApiError extends Error {
 
 // ---- API calls
 
+const send = (mode: 'local' | 'member', path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<Response> =>
+  mode === 'local' ? fetch(`${skybox.SKYBOX_URL}/targets${path}`, { ...init, signal }) : auth.cloudFetch(`targets${path}`, init, signal)
+
 async function call<T>(mode: 'local' | 'member', path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
-  const r = mode === 'local' ? await fetch(`${skybox.SKYBOX_URL}/targets${path}`, { ...init, signal }) : await auth.cloudFetch(`targets${path}`, init, signal)
+  const r = await send(mode, path, init, signal)
   const text = await r.text().catch(() => '')
   let body: (T & { error?: string; code?: string; field?: string; current?: TargetMeta }) | null = null
   try {
@@ -191,10 +227,64 @@ async function call<T>(mode: 'local' | 'member', path: string, init: RequestInit
     body = null
   }
   if (r.ok && body) return body
+  throw apiError(mode, r, text, body)
+}
+function apiError(mode: 'local' | 'member', r: Response, text: string, body: { error?: string; code?: string; field?: string; current?: TargetMeta } | null): TargetApiError {
   const t = text.trim()
   // JSON from the API, or plain text from CloudFront's WAF (region, rate limit), or a proxy error page
   const msg = body?.error ?? (t && t.length < 200 && !t.startsWith('<') ? t : mode === 'local' ? skybox.apiError('/targets', r.status) : `/api/targets: HTTP ${r.status}`)
-  throw new TargetApiError(msg, r.status, body?.code, body?.field, body?.current)
+  return new TargetApiError(msg, r.status, body?.code, body?.field, body?.current)
+}
+
+// ---- downloads (T3: dossier and table export; members and the local API)
+
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,150}$/
+function saveAs(href: string, name: string) {
+  const a = document.createElement('a')
+  a.href = href
+  a.download = name
+  a.rel = 'noopener'
+  document.body.append(a)
+  a.click()
+  a.remove()
+}
+/** A GET that answers the file itself (Content-Disposition attachment): save it under the server's name. */
+async function download(mode: 'local' | 'member', path: string, fallback: string): Promise<void> {
+  const r = await send(mode, path)
+  if (!r.ok) {
+    const text = await r.text().catch(() => '')
+    let body = null
+    try {
+      body = JSON.parse(text)
+    } catch {
+      /* not JSON */
+    }
+    throw apiError(mode, r, text, body)
+  }
+  const m = /filename="?([^";]+)"?/i.exec(r.headers.get('content-disposition') ?? '')
+  const url = URL.createObjectURL(await r.blob())
+  saveAs(url, m && SAFE_NAME.test(m[1]) ? m[1] : fallback)
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** The dossier of one target (public view; hidden-note text is never in it). */
+export async function downloadDossier(id: string, fmt: 'html' | 'json'): Promise<void> {
+  const mode = snap.mode
+  if (!canWrite(mode)) throw new TargetApiError('Sign in as a member to download a dossier.', 401)
+  if (!/^[0-9a-z]{1,64}$/i.test(id)) throw new TargetApiError('not found', 404)
+  if (mode === 'local') return download('local', `/${id}/dossier.${fmt}`, `${id}.${fmt}`)
+  // the site writes the file to S3 (attachment) and answers its address
+  const out = await call<{ url: string; filename: string; bytes: number }>('member', `/${id}/dossier.${fmt}`)
+  const href = out.url?.startsWith('/data/catalog/targets/dossier/') ? linkImage('member', out.url) : null
+  if (!href) throw new TargetApiError('The dossier answer has an unexpected address.', 502)
+  saveAs(href, SAFE_NAME.test(out.filename ?? '') ? out.filename : `${id}.${fmt}`)
+}
+
+/** All targets as a table, current (the snapshot files can be about 6 minutes old). */
+export function downloadTable(fmt: 'csv' | 'votable'): Promise<void> {
+  const mode = snap.mode
+  if (!canWrite(mode)) return Promise.reject(new TargetApiError('Sign in as a member to export the current table.', 401))
+  return download(mode, `/export?format=${fmt}`, fmt === 'csv' ? 'targets.csv' : 'targets.vot')
 }
 const json = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 
@@ -252,6 +342,16 @@ export interface Draft {
   attach?: { kind: string; key: string; region?: string | null }[]
   /** Where the draft came from, for the form's title. */
   from?: string
+  /** The registry source of a target made from a candidate release (classifier design 9.2). */
+  source?: CandidateSource
+}
+export interface CandidateSource {
+  kind: 'candidate'
+  release: string
+  ra: number
+  dec: number
+  skycell: string
+  mast_file: string
 }
 export interface Filter {
   groups: Group[]

@@ -111,6 +111,8 @@ export default defineConfig(({ mode }) => {
           '/data/catalog/renders.json': { target: cloudApiTarget, changeOrigin: true, secure: true },
           // the public target snapshot (src/targets.ts, signed-out mode)
           '/data/catalog/targets': { target: cloudApiTarget, changeOrigin: true, secure: true },
+          // the public candidate releases (src/candidates.ts)
+          '/data/catalog/candidates': { target: cloudApiTarget, changeOrigin: true, secure: true },
           '/data/skybox': { target: cloudApiTarget, changeOrigin: true, secure: true },
           // member files (FITS, analysis) through the site's signed route; the signature covers the site's own URL
           '/members': { target: cloudApiTarget, changeOrigin: true, secure: true },

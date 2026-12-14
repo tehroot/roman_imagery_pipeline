@@ -818,6 +818,61 @@ site publishes every 5 minutes under `/data/catalog/targets/` (Cache-Control
   automatic links with all 23 thumbnails loaded); member and local
   modes as in T1 (all writes mocked).
 
+### Target dossier, table export and analysis values, phase T3 (2026-12-14)
+
+Uses the backend's T3 routes (0bb2625). Members and the local API only; signed-out visitors keep the
+snapshot's `targets.csv` and `targets.vot`.
+
+- **Dossier** (target panel: "Dossier" for HTML, "JSON"). Site: `GET /api/targets/{id}/dossier.html|json`
+  answers `{url, filename, bytes}`; the app saves the same-origin file under
+  `/data/catalog/targets/dossier/` (S3 sends it as an attachment). The app accepts only that path. Local API:
+  `GET /targets/{id}/dossier.html|json` answers the file itself. The dossier is the public view: hidden-note
+  text is never in it.
+- **Table export** (list: "CSV", "VOTable" for members): `GET /api/targets/export?format=csv|votable`
+  (local `/targets/export`), all targets as they are now. The snapshot files can be about 6 minutes old.
+- The app saves a file under the server's name only if the name is plain (letters, digits, `_ . + -`);
+  else it uses `targets.csv`, `targets.vot` or `<id>.<ext>`.
+- **Measured values** on analysis links ("numbers"; also in the snapshot, so signed-out visitors see them): a
+  closed section with one column per band (sky, pixel RMS, 5σ point depth, 1σ surface-brightness depths,
+  sources) and the regions (excess ± error, SNR, μ, minus control). A link to one region shows only that
+  region. A manual link made on the site has values only if the C240 also linked that analysis.
+- Test (mocked, member and local): the downloads keep their names, an unsafe name falls back, an API error
+  shows in the panel, and the tables fit the 400 px panel.
+- Fix (found in the 0.12.0 live check): the target mode is set only after the health answer. Before, the
+  app started in local mode, and a signed-out visit sent 3 target calls to the local routes, which the site
+  refused (403), before it changed to public mode.
+
+### Candidates: the public candidate list (2026-12-14)
+
+The second view of the Targets tab ("Registry" | "Candidates"); spec `docs/classifier-design.md` 9.2 (decision
+C6). Read only, for all visitors. Code: `src/candidates.ts` (data), `src/CandidatePanel.tsx` (view).
+
+- Files: `/data/catalog/candidates/releases.json` (`{releases: [{name, date, status, reason}]}`; status
+  current, superseded, withdrawn, or draft locally) and `<release>/index.json`, `candidates.csv`, `img/*.png`.
+  The app loads releases.json when the view opens first (no load at start-up), with `cache: no-cache`; the
+  release files are immutable, so the normal browser cache applies. A 403 or 404 for releases.json shows
+  "No candidate list is published yet."
+- Default: the current release. With no current release the selector shows "Choose a release", and the map
+  shows no markers. A withdrawn release shows its reason, and has no "Make target".
+- Input checks: release names `cand-…` only; image paths `img/<name>.png` only; rows without finite RA, Dec
+  and rank are dropped.
+- Every view shows "Automatic ranking, not reviewed, not a classification." and the release footer:
+  release, date, program, filter, versions, the CC BY 4.0 licence of the list, and the credits. Each label
+  shows its source catalogue, tier, separation, and the source's own terms: `label_terms` attribution
+  and licence, for example "ESA/Gaia/DPAC, CC BY-NC 3.0 IGO" (the licence alone when there is no
+  attribution).
+- Candidate panel: the 224 px cutout and the full-resolution crop (click opens full size; north up, east
+  left), position, magnitude, rank and bin percentile, radius, marks, skycell, MAST file, the object id with
+  its detection version.
+- Map: one marker catalogue (triangle, `#c8f05a`, label `#rank`), "Show candidates on the map", legend line
+  "Candidates (not reviewed)". A click on a marker opens the candidate.
+- "Make target" (members, local API): a registry draft with the source
+  `{"kind": "candidate", release, ra, dec, skycell, mast_file}`. It needs the backend's candidate source
+  kind on the API that the app uses. Without it, the API refuses the save, and the form shows the error.
+- Dev proxy: `/data/catalog/candidates` to the site, as the target snapshot.
+- Test (mocked; the backend's sample folder served for any release name): current release, member Make
+  target (POST body checked), no current release with a withdrawn one, not published, bad release names.
+
 ### Member login (Phase 1c, first step: 2026-12-11)
 
 Members sign in with Cognito's hosted pages (password and TOTP; `docs/login-and-mfa.md`).

@@ -9,6 +9,7 @@ import { aladinWcs, boxCorners, fileUrl, type DataField, type RenderableCell, ty
 import type { Box, Region } from './batch'
 import type { SharedRender } from './gallery'
 import type { Region as AnalysisRegion } from './regions'
+import { COLOR as CAND_COLOR } from './candidates'
 import { GROUP_COLOR, GROUP_SHAPE, type Group, type Pos } from './targets'
 import type { Layers, Ring, RomanProduct, Selection, SkyData, ScheduleVisit } from './types'
 
@@ -194,6 +195,8 @@ interface Props {
   analysisRegions: { key: string; regions: AnalysisRegion[] }[]
   /** Registry targets: a marker per target (colour and shape by group), the polygon outline if any; closed ones dashed. */
   targets: { id: string; label: string; position: Pos; polygon: Pos[] | null; group: Group; closed: boolean }[]
+  /** The rows of the candidate release on show (automatic ranking, not reviewed). */
+  candidates: { release: string; rank: number; position: Pos; label: string }[]
   /** The "Mark target" tool: a click gives a point, a drag gives a box polygon (onMark). */
   markTool: boolean
   onMark: (m: { position?: Pos; polygon?: Pos[] } | null, why?: string) => void
@@ -291,7 +294,7 @@ function dropImageLayer(aladin: Any, name: string) {
   aladin.removeImageLayer(name)
 }
 
-export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, shared, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, boxTool, onBox, analysisRegions, targets, markTool, onMark, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
+export default function SkyView({ data, layers, survey, blend, sky, projection, initial, target, nowMs, imageryShown, imageryOpacity, imageryClean, clean, renders, shared, cells, fields, dynUrl, selectedObject, selectedCell, viewRef, regionMode, boxTool, onBox, analysisRegions, targets, candidates, markTool, onMark, onRegion, region, planTiles, exportImages, onSelect, onFov }: Props) {
   const divRef = useRef<HTMLDivElement>(null)
   const al = useRef<Any>(null)
   const objs = useRef<Record<string, Any>>({})
@@ -740,6 +743,10 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
         }),
       )
       Object.assign(objs.current, { targetOpen: tOpen, targetClosed: tClosed, targetMarks: tMarks })
+      // Candidate releases: one marker catalogue (a triangle, its own colour)
+      const cm = A.catalog({ name: 'Candidates (automatic ranking)', color: CAND_COLOR, sourceSize: 11, shape: 'triangle', displayLabel: true, labelColumn: 'label', labelColor: CAND_COLOR, labelFont: '600 11px Inter, system-ui, sans-serif' })
+      aladin.addCatalog(cm)
+      objs.current.candMarks = cm
 
       // Skybox renders: a dashed box per request (running or finished)
       const rb = A.graphicOverlay({ name: 'Skybox render boxes', color: COLORS.render, lineWidth: 2, lineDash: [6, 4] })
@@ -1385,6 +1392,14 @@ export default function SkyView({ data, layers, survey, blend, sky, projection, 
       tm[t.group].addSources([A.source(t.position[0], t.position[1], { label: t.label, __sel: sel })])
     }
   }, [ready, targets])
+
+  // ---- candidate release rows
+  useEffect(() => {
+    if (!ready) return
+    const cm = objs.current.candMarks
+    cm.removeAll()
+    cm.addSources(candidates.map((c) => A.source(c.position[0], c.position[1], { label: c.label, __sel: { kind: 'candidate', item: { release: c.release, rank: c.rank } } })))
+  }, [ready, candidates])
 
   // ---- stitched exports: one image layer per shown export PNG; a hidden export gives its layer back (as the renders)
   const exportLayers = useRef<Record<string, Any>>({})
