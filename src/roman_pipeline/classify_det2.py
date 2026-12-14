@@ -23,9 +23,11 @@ from pathlib import Path
 
 import numpy as np
 
-DET2 = {"version": "det-2", "base": "det-1 GPU detection (1.5 sigma, 5 px, box 128) with its segment map",
+# det-2.1 (owner decision 2026-12-14, from the contrast sweep): contrast 0.02 (det-2 was 0.005: 1:1 STScI share
+# 85.7 -> 84.6 %, fragments inside large parents -58 %).
+DET2 = {"version": "det-2.1", "base": "det-1 GPU detection (1.5 sigma, 5 px, box 128) with its segment map",
         "deblend": "photutils deblend_sources on the GPU matched-filter image, segments >= 200 px, 32 levels, "
-                   "contrast 0.005, exponential", "min_area_px": 200, "n_levels": 32, "contrast": 0.005,
+                   "contrast 0.02, exponential", "min_area_px": 200, "n_levels": 32, "contrast": 0.02,
         "rows": "parent (split, kept) + child (linked by parent_row) + single", "blend": "n_stsci_seg >= 2 (real segment)"}
 
 

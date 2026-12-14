@@ -547,6 +547,8 @@ def test_dossier_pair_numbers_and_privacy(store, monkeypatch):
     assert [f["name"] for f in d["classification"]["features"]] == ["Bridge", "Tidal tail"]
     an = next(x for x in d["links"] if x["kind"] == "analysis")
     assert an["numbers"]["bands"]["F146"]["sources"] == 592
+    api_an = next(x for x in call(store, "GET", f"/targets/{t['id']}", OTHER)[1]["links"] if x["kind"] == "analysis")
+    assert api_an["numbers"]["regions"][0]["name"] == "stream_ridge"       # the API (and the snapshot) carry them
     assert "private phone" not in out["body"].decode() and d["licence"] == "CC-BY-4.0"
     no_subs(out["body"].decode())
     # html: CSP, no script, data: thumbnail; a tiny budget leaves it out and says so
@@ -607,3 +609,15 @@ def test_lambda_export_and_dossier_delivery(store, monkeypatch):
     o = s3.get_object(Bucket="roman-test-dossier", Key=out["url"].lstrip("/"))
     assert o["ContentDisposition"] == 'attachment; filename="RJS_J043655.12-614848.0.html"'
     assert o["ContentType"].startswith("text/html") and b"data:image/png;base64," in o["Body"].read()
+
+
+def test_candidate_source_kind(store):
+    src = {"kind": "candidate", "release": "cand-r1", "ra": 50.546814, "dec": -37.164935, "skycell": "052m38x65y61",
+           "mast_file": "r01060_p_v01001001003001_052m38x65y61_f158_coadd.asdf"}
+    t = make(store, body={**PAIR, "source": src})
+    assert t["source"] == src and t["mine"]
+    assert call(store, "GET", f"/targets/{t['id']}", OTHER)[1]["target"]["source"]["release"] == "cand-r1"
+    for bad in ({**src, "release": "r1"}, {**src, "skycell": "x"}, {**src, "mast_file": "a.fits"}, {**src, "extra": 1},
+                {**src, "dec": 99}, {"kind": "classifier"}):
+        code, out = call(store, "POST", "/targets", OWNER, {**PAIR, "source": bad})
+        assert code == 400 and out["field"] == "source", bad

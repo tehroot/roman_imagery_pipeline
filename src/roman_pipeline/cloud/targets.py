@@ -225,6 +225,34 @@ def _check_components(comps) -> list:
     return out
 
 
+RELEASE_RE = re.compile(r"^cand-r[0-9]{1,4}$")
+SKYCELL_RE = re.compile(r"^[0-9]{3}[mp][0-9]{2}x[0-9]{2}y[0-9]{2}$")
+MAST_FILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}\.asdf$")
+
+
+def _check_source(src) -> dict:
+    """{"kind": "person"} (default) or, from the public candidate list (classifier design 9.2, C6),
+    {"kind": "candidate", "release", "ra", "dec", "skycell", "mast_file"}. The maker stays the owner."""
+    if src is None or src == {"kind": "person"}:
+        return {"kind": "person"}
+    if not isinstance(src, dict) or src.get("kind") != "candidate":
+        raise TargetError(400, 'source: {"kind": "person"} or {"kind": "candidate", ...}', field="source")
+    if set(src) != {"kind", "release", "ra", "dec", "skycell", "mast_file"}:
+        raise TargetError(400, "source candidate: kind, release, ra, dec, skycell, mast_file", field="source")
+    if not isinstance(src["release"], str) or not RELEASE_RE.fullmatch(src["release"]):
+        raise TargetError(400, "source.release: cand-r<n>", field="source")
+    try:
+        ra, dec = sg.check_point([src["ra"], src["dec"]])
+    except sg.GeomError as e:
+        raise TargetError(400, f"source: {e}", field="source") from None
+    if not isinstance(src["skycell"], str) or not SKYCELL_RE.fullmatch(src["skycell"]):
+        raise TargetError(400, "source.skycell: a Roman skycell name", field="source")
+    if not isinstance(src["mast_file"], str) or not MAST_FILE_RE.fullmatch(src["mast_file"]):
+        raise TargetError(400, "source.mast_file: a MAST .asdf file name", field="source")
+    return {"kind": "candidate", "release": src["release"], "ra": ra, "dec": dec, "skycell": src["skycell"],
+            "mast_file": src["mast_file"]}
+
+
 def _check_status(status, reason, dup) -> tuple[str, str | None, str | None]:
     v = vocab()
     if status not in v["statuses"]:
@@ -400,9 +428,7 @@ class TargetStore:
         if conf not in [c["code"] for c in vocab()["confidence"]]:
             raise TargetError(400, "confidence: candidate, probable or confirmed", field="confidence")
         status, reason, dup = _check_status(body.get("status", "new"), body.get("close_reason"), body.get("duplicate_of"))
-        source = body.get("source") or {"kind": "person"}
-        if source != {"kind": "person"}:
-            raise TargetError(400, 'source: only {"kind": "person"} through the API', field="source")
+        source = _check_source(body.get("source"))
         now = self.now()
         tid = _rand(12)
         meta = {"pk": f"t#{tid}", "sk": "meta", "id": tid, "designation": designation(*geo["position"]),
@@ -782,6 +808,8 @@ def view_link(link: dict, caller: dict | None, meta: dict, base: str = "site") -
     link = _plain(link)
     out = {k: link.get(k) for k in ("kind", "key", "where", "footprint", "filters", "programs", "region", "created",
                                     "auto", "removed", "added_by_display")}
+    if link.get("numbers"):
+        out["numbers"] = link["numbers"]          # analysis links: the summary made on the C240 (T3)
     kind, key = link.get("kind"), str(link.get("key") or "")
     image = key.split("/")[0] if kind in ("render", "fits", "analysis", "composite") else None
     if base == "local":

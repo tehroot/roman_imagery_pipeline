@@ -267,7 +267,39 @@ def run() -> dict:
         pe = sub["stsci_id"].map(st)
         point[np.asarray(idx)] = (sub["matched"] & pe.eq(False) & (sub["mag_ab"] <= ART["star_mag_max"])).to_numpy()
     gaia_star = obj["gaia_class"].eq("star").to_numpy() if "gaia_class" in obj.columns else np.zeros(len(obj), bool)
-    obj["known_star"] = gaia_star | point
+    # star-2: centred on a Gaia star (within r(G)) = a star; a Gaia star nearby = the soft near_star mark
+    from .classify_p0 import _decimal_year, _polygon
+
+    sreg = dict(db.execute("SELECT skycell, s_region FROM datasets WHERE program = ? AND optical_element = ? AND "
+                           "category = 'skycell'", [PROGRAM, FILTER]).fetchall())
+    centred = np.zeros(len(obj), bool)
+    near = np.zeros(len(obj), bool)
+    sdist = np.full(len(obj), np.nan)
+    sg_g = np.full(len(obj), np.nan)
+    for sc, idx in obj.groupby("skycell").groups.items():
+        tf = summ.set_index("skycell").loc[sc, "time_first"]
+        stars = gaia_stars(_polygon(sreg[sc]), _decimal_year(tf) if tf else 2026.5)
+        if not stars:
+            continue
+        S = SkyCoord(np.array([s_[0] for s_ in stars]) * u.deg, np.array([s_[1] for s_ in stars]) * u.deg)
+        G = np.array([s_[2] for s_ in stars])
+        sub = obj.loc[idx]
+        A = SkyCoord(sub["ra"].to_numpy() * u.deg, sub["dec"].to_numpy() * u.deg)
+        ia, ib, d2, _ = A.search_around_sky(S, 20 * u.arcsec)    # ia: stars, ib: objects
+        d = d2.arcsec
+        is_c = d <= np.array([_r_star(g) for g in G[ia]])
+        is_n = (G[ia] < STAR["near_g_max"]) & (d <= np.array([_r_near(g) for g in G[ia]]))
+        ii = np.asarray(idx)
+        np.logical_or.at(centred, ii[ib[is_c]], True)
+        np.logical_or.at(near, ii[ib[is_n]], True)
+        for k, j in zip(ib, range(len(ib))):
+            pos = ii[k]
+            if np.isnan(sdist[pos]) or d[j] < sdist[pos]:
+                sdist[pos], sg_g[pos] = d[j], G[ia[j]]
+    obj["star_centred"] = centred
+    obj["near_star"] = near & ~centred
+    obj["nearest_star_arcsec"], obj["nearest_star_g"] = sdist, sg_g
+    obj["known_star"] = gaia_star | point | centred
     # 1b. duplicates across skycell overlaps: the primary is in the skycell with the nearest centre
     t = time.time()
     C = SkyCoord(obj["ra"].to_numpy() * u.deg, obj["dec"].to_numpy() * u.deg)
@@ -351,13 +383,15 @@ def run() -> dict:
     p0top = {t["object_id"] for t in json.loads((P0 / "report.json").read_text())["top50_anomalies"]}
     cols = ["object_id", "skycell", "ra", "dec", "mag_ab", "size_px", "mag_bin", "anomaly_pct_bin", "anomaly_z",
             "anomaly_clean", "anomaly",
-            "blend", "matched", "ours_only", "stsci_only", "weight_ratio", "trail_len_frac", "shallow"]
+            "blend", "matched", "ours_only", "stsci_only", "weight_ratio", "trail_len_frac", "shallow", "near_star",
+            "nearest_star_arcsec", "nearest_star_g"]
     top_list = top[cols].to_dict("records")
     for t_ in top_list:
         t_["png"] = paths.get(t_["object_id"])
         t_["in_p0_top50"] = t_["object_id"] in p0top
     n = len(obj)
-    rep = {"versions": {"artefact": ART, "duplicate": DUP, "anomaly": ANOM2, "cutout": CUT["version"]}, "timing": T,
+    rep = {"versions": {"artefact": ART, "duplicate": DUP, "anomaly": ANOM2, "star": STAR, "cutout": CUT["version"]},
+           "timing": T,
            "counts": {"classified": n, "edge": int(obj["edge"].sum()), "masked": int(obj["masked"].sum()),
                       "low_weight": int(obj["low_weight"].sum()), "trail": int(obj["trail"].sum()),
                       "saturated": int(obj["saturated"].sum()), "sky_trail": int(obj["sky_trail"].sum()),
@@ -365,6 +399,7 @@ def run() -> dict:
                       "weight_step_gt3_info_only": int((obj["weight_step"] > 3).sum()),
                       "shallow_mark": int(obj["shallow"].sum()), "known_star": int(obj["known_star"].sum()),
                       "known_star_clean": int((obj["known_star"] & clean).sum()),
+                      "star_centred": int(obj["star_centred"].sum()), "near_star": int(obj["near_star"].sum()),
                       "artefact_any": int(obj["artefact"].sum()), "duplicate": int(obj["duplicate"].sum()),
                       "clean": int(clean.sum())},
            "p0_top50_now": {"artefact": int(obj[obj["object_id"].isin(p0top)]["artefact"].sum()),
@@ -386,8 +421,9 @@ def run() -> dict:
             continue
         x, y = (k % 10) * s, (k // 10) * (s + 14)
         sheet.paste(Image.open(t_["png"]).resize((s, s)), (x, y + 14))
-        d.text((x + 2, y), "%d m%.1f r%.0f p%.4f%s%s" % (k + 1, t_["mag_ab"], t_["size_px"], t_["anomaly_pct_bin"],
-                                                         " B" if t_["blend"] else "", " S" if t_["shallow"] else ""), fill=0)
+        d.text((x + 2, y), "%d m%.1f r%.0f p%.4f%s%s%s" % (k + 1, t_["mag_ab"], t_["size_px"], t_["anomaly_pct_bin"],
+                                                           " B" if t_["blend"] else "", " S" if t_["shallow"] else "",
+                                                           " *" if t_["near_star"] else ""), fill=0)
     sheet.save(OUT / "top50_sheet.png")
     return rep
 
@@ -527,3 +563,46 @@ def label_gate_bins(p0_dir: Path, out_dir: Path, mags: dict) -> dict:
            "labels_total": {c: sum(v["labels"] for v in d.values()) for c, d in stats.items()}}
     (out_dir / "label_gate_bins.json").write_text(json.dumps(res, indent=1))
     return res
+
+
+# --- star rule star-2 (owner decision 2026-12-14) -----------------------------------------------------------
+
+STAR = {"version": "star-2",
+        "radius": "r(G) = clip(0.5\" x 10^(0.2 (17 - G)), 0.5\", 8\")  (5\" at G = 12)",
+        "known_star": "a Gaia DR4 star (parallax or proper motion > 5 sigma, or G < 16) within r(G) of the object",
+        "near_star": "a Gaia star with G < 20 within r_near(G) = clip(8\" x 10^(0.2 (18 - G)), 5\", 20\"), and not "
+                     "centred on it: a soft mark, shown, never removed (owner decision 2026-12-14: #4, #5, #15, #21, #33 "
+                     "of the det-2 list are galaxies next to a star)",
+        "gaia_g_bright": 16.0, "near_g_max": 20.0}
+
+
+def _r_near(g: float) -> float:
+    return float(np.clip(8.0 * 10 ** (0.2 * (18.0 - g)), 5.0, 20.0))
+
+
+def _r_star(g: float) -> float:
+    return float(np.clip(0.5 * 10 ** (0.2 * (17.0 - g)), 0.5, 8.0))
+
+
+def gaia_stars(poly, year: float) -> list[tuple[float, float, float]]:
+    """Gaia DR4 stars in a skycell (ra, dec at the Roman epoch, G): parallax or proper motion > 5 sigma, or
+    G < 16 (bright sources are nearly all stars)."""
+    from .classify_p0 import _adql_circle, _f, _in_poly, _tap
+
+    rows = _in_poly(_tap("https://gea.esac.esa.int/tap-server/tap/sync",
+                         "SELECT ra, dec, ref_epoch, pmra, pmdec, pmra_error, pmdec_error, parallax, parallax_error, "
+                         "phot_g_mean_mag FROM gaiadr4.gaia_source WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), "
+                         f"{_adql_circle(poly)})"), poly)
+    out = []
+    for r in rows:
+        ra, dec, g = _f(r["ra"]), _f(r["dec"]), _f(r["phot_g_mean_mag"])
+        if ra is None or g is None:
+            continue
+        pmra, pmdec = _f(r["pmra"]) or 0.0, _f(r["pmdec"]) or 0.0
+        plx, eplx = _f(r["parallax"]), _f(r["parallax_error"])
+        pms = np.hypot(pmra / (_f(r["pmra_error"]) or 1e9), pmdec / (_f(r["pmdec_error"]) or 1e9))
+        if not ((plx is not None and eplx and plx / eplx > 5) or pms > 5 or g < STAR["gaia_g_bright"]):
+            continue
+        dt = year - (_f(r["ref_epoch"]) or 2017.5)
+        out.append((ra + pmra * dt / 3.6e6 / np.cos(np.radians(dec)), dec + pmdec * dt / 3.6e6, g))
+    return out

@@ -65,6 +65,10 @@ REF = {"version": "ref-1", "gaia": "gaiadr4.gaia_source (+ galaxy_candidates, qs
 
 # --- helpers ---------------------------------------------------------------------------------------
 
+class TapUnavailable(RuntimeError):
+    """A catalogue service answered, but not with data (maintenance page, outage)."""
+
+
 def _tap(url: str, query: str, timeout: int = 180, tries: int = 4) -> list[dict]:
     """A synchronous TAP query (CSV). 503 and 408 (the Gaia archive under load) are retried with backoff."""
     from urllib.error import HTTPError
@@ -74,7 +78,11 @@ def _tap(url: str, query: str, timeout: int = 180, tries: int = 4) -> list[dict]
         req = urllib.request.Request(url, data=data, headers={"User-Agent": "roman-imagery-pipeline/p0"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
+                ctype = r.headers.get("Content-Type", "")
                 txt = r.read().decode("utf-8", "replace")
+            if "csv" not in ctype and "text/plain" not in ctype:
+                # e.g. the Gaia archive's maintenance page (HTML, HTTP 200; seen 2026-12-14)
+                raise TapUnavailable(f"{url}: answer is {ctype or 'untyped'}, not CSV: {txt[:120]!r}")
             return list(csv.DictReader(io.StringIO(txt)))
         except HTTPError as e:
             if e.code not in (408, 429, 500, 502, 503, 504) or k == tries - 1:
@@ -479,6 +487,10 @@ def run(n_cells: int = 30, detector: str = "det-1", cells_from: Path | None = No
         missing = set(want) - {c["skycell"] for c in cells}
         if missing:
             raise RuntimeError(f"cells not found: {sorted(missing)}")
+    if detector == "det-2":
+        from .classify_det2 import DET2
+
+        detector = DET2["version"]                   # det-2.1 since 2026-12-14
     for c in cells:
         c["detection_version"] = detector
     T["select_s"] = round(time.time() - t, 1)
@@ -488,10 +500,10 @@ def run(n_cells: int = 30, detector: str = "det-1", cells_from: Path | None = No
     cfg.gpu.devices = list(A100S)
     t = time.time()
     det = run_gpu_detect(cfg, [Path(c["coadd"]) for c in cells], OUT / "det", DET["nsigma"], DET["npixels"], DET["box"],
-                         save_maps=detector == "det-2")
+                         save_maps=detector.startswith("det-2"))
     T["detection"] = {**det["timing"], "wall_s": round(time.time() - t, 1)}
     (OUT / "timing.json").write_text(json.dumps(T))
-    if detector == "det-2":
+    if detector.startswith("det-2"):
         from .classify_det2 import deblend_cell
 
         t = time.time()
@@ -653,7 +665,8 @@ def report(allr, per, refs, sizes, T: dict, work: Path) -> dict:
     rep = {"versions": {"detection": DET, "cutout": CUT, "selection": SEL, "encoder": ENC, "anomaly": ANOM, "reference": REF},
            "cells": [p["summary"] for p in per.values()], "timing": T, "counts": n, "sizes": sizes,
            "reference": {"per_cell": {k: {kk: v.get(kk) for kk in ("n_catalogue", "matched", "matched_shifted",
-                                                                   "completeness", "roman_epoch", "error", "seconds")}
+                                                                   "completeness", "roman_epoch", "error", "seconds",
+                                                                   "match_mags")}
                                       for k, v in refs.items()},
                          "coverage_by_mag": cov, "false_match_rate": fmr, "completeness": comp},
            "simbad_known_scores": known_scores, "top50_anomalies": top, "blends": blends,
@@ -732,8 +745,47 @@ def finish() -> dict:
     return rep
 
 
+def relabel(out_dir: Path) -> dict:
+    """Redo only the reference step of a finished run (det-2.1 on 2026-12-14: the Gaia archive was in
+    maintenance and NED down): reference_cell for each skycell, the labels merged into the object rows again,
+    and the reference part of report.json (with the match magnitudes for gate-2) replaced."""
+    import sqlite3
+
+    import pandas as pd
+
+    summ = pd.read_parquet(out_dir / "summary.parquet")
+    db = sqlite3.connect("file:/tank/roman/state/manifest.sqlite?mode=ro", uri=True)
+    sreg = dict(db.execute("SELECT skycell, s_region FROM datasets WHERE program = ? AND optical_element = ? AND "
+                           "category = 'skycell'", [PROGRAM, FILTER]).fetchall())
+    refs, t = {}, time.time()
+    for _, srow in summ.iterrows():
+        sc = srow["skycell"]
+        f = out_dir / "objects" / f"{sc}.parquet"
+        rows = pd.read_parquet(f)
+        rows = rows[[c for c in rows.columns if not c.startswith(("gaia_", "simbad_", "ned_"))
+                     and c not in ("tier", "z", "z_source")]]
+        refs[sc] = reference_cell(rows, {k: srow[k] for k in summ.columns if k != "seconds"}, _polygon(sreg[sc]))
+        lab = pd.DataFrame(refs[sc].get("labels") or [])
+        if len(lab):
+            rows = rows.merge(lab, on="object_id", how="left")
+        rows.to_parquet(f, index=False)
+    rep = json.loads((out_dir / "report.json").read_text())
+    rep["reference"]["per_cell"] = {k: {kk: v.get(kk) for kk in ("n_catalogue", "matched", "matched_shifted", "completeness",
+                                                                "roman_epoch", "error", "seconds", "match_mags")}
+                                    for k, v in refs.items()}
+    tot = {k: sum(v["matched"][k] for v in refs.values()) for k in ("gaia", "simbad", "ned")}
+    tsh = {k: sum(v["matched_shifted"][k] for v in refs.values()) for k in ("gaia", "simbad", "ned")}
+    rep["reference"]["false_match_rate"] = {k: (round(tsh[k] / tot[k], 4) if tot[k] else None) for k in tot}
+    rep["timing"]["reference_wall_s"] = round(time.time() - t, 1)
+    rep["timing"]["note"] = "reference step redone with relabel() (catalogue outage during the first run)"
+    (out_dir / "report.json").write_text(json.dumps(rep, indent=1, default=str))
+    return rep
+
+
 if __name__ == "__main__":
-    if "--finish" in sys.argv:
+    if "--relabel" in sys.argv:
+        out = relabel(Path(sys.argv[sys.argv.index("--relabel") + 1]))
+    elif "--finish" in sys.argv:
         out = finish()
     else:
         n = int(sys.argv[sys.argv.index("--cells") + 1]) if "--cells" in sys.argv else 30
