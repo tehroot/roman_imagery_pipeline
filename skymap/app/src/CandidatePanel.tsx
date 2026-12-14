@@ -10,6 +10,8 @@ import * as T from './targets'
 type Goto = (ra: number | null, dec: number | null, f?: number) => void
 
 const fixed = (v: number | null | undefined, n: number) => (v == null || !Number.isFinite(v) ? '–' : v.toFixed(n))
+/** The field of view for a candidate: 12 radii, at least 36″. */
+const candFov = (c: Candidate) => Math.max((c.radius_arcsec * 12) / 3600, 0.01)
 
 function marksOf(c: Candidate): string[] {
   const m = c.marks ?? ({} as Candidate['marks'])
@@ -67,7 +69,7 @@ export function CandidatesView({ goto }: { goto: Goto }) {
         ))}
       {ix?.loading && <p className="fine">Loading the release…</p>}
       {ix?.err && <p className="warn">{ix.err}</p>}
-      {d && !open && <CandidateList d={d} shown={s.shown} />}
+      {d && !open && <CandidateList d={d} shown={s.shown} goto={goto} />}
       {d && open && <CandidateCard d={d} c={open} withdrawn={rel?.status === 'withdrawn'} goto={goto} />}
       {d && s.open != null && !open && <p className="warn">Candidate #{s.open} is not in {d.release}.</p>}
       {d && <ReleaseInfo d={d} />}
@@ -75,7 +77,7 @@ export function CandidatesView({ goto }: { goto: Goto }) {
   )
 }
 
-function CandidateList({ d, shown }: { d: CandIndex; shown: boolean }) {
+function CandidateList({ d, shown, goto }: { d: CandIndex; shown: boolean; goto: Goto }) {
   const csv = C.csvUrl(d.release)
   return (
     <>
@@ -94,11 +96,21 @@ function CandidateList({ d, shown }: { d: CandIndex; shown: boolean }) {
         {d.candidates.map((c) => {
           const marks = marksOf(c)
           return (
-            <li key={c.rank}>
-              <button className="row-title" onClick={() => C.openCandidate(c.rank)}>
-                #{c.rank} · {fixed(c.mag_ab, 2)} AB · {fixed(c.radius_arcsec, 1)}″
-              </button>
-              <span className="row-meta">{[`mag bin ${c.mag_bin}`, c.labels?.length ? c.labels.map((l) => C.SOURCE_TEXT[l.source] ?? l.source).join(', ') : null, ...marks].filter(Boolean).join(' · ')}</span>
+            <li key={c.rank} className="render-row">
+              <div className="render-body">
+                <button
+                  className="row-title link-btn"
+                  title="Open the candidate and go to its position"
+                  onClick={() => {
+                    C.openCandidate(c.rank)
+                    goto(c.ra, c.dec, candFov(c))
+                  }}
+                >
+                  #{c.rank} · {fixed(c.mag_ab, 2)} AB · {fixed(c.radius_arcsec, 1)}″
+                </button>
+                <span className="row-meta">{T.sexagesimal([c.ra, c.dec])}</span>
+                <span className="row-meta">{[`mag bin ${c.mag_bin}`, c.labels?.length ? c.labels.map((l) => C.SOURCE_TEXT[l.source] ?? l.source).join(', ') : null, ...marks].filter(Boolean).join(' · ')}</span>
+              </div>
             </li>
           )
         })}
@@ -196,7 +208,7 @@ function CandidateCard({ d, c, withdrawn, goto }: { d: CandIndex; c: Candidate; 
         })}
       </ul>
       <span className="render-actions">
-        <button className="link-btn" onClick={() => goto(c.ra, c.dec, Math.max((c.radius_arcsec * 12) / 3600, 0.01))}>
+        <button className="link-btn" onClick={() => goto(c.ra, c.dec, candFov(c))}>
           Go to
         </button>
         {T.canWrite(mode) && !withdrawn && (

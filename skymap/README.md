@@ -866,6 +866,8 @@ C6). Read only, for all visitors. Code: `src/candidates.ts` (data), `src/Candida
 - Candidate panel: the 224 px cutout and the full-resolution crop (click opens full size; north up, east
   left), position, magnitude, rank and bin percentile, radius, marks, skycell, MAST file, the object id with
   its detection version.
+- List rows show the ICRS position; a click opens the candidate and goes to its position (field of view
+  12 radii, at least 36″), the same as a target row.
 - Map: one marker catalogue (triangle, `#c8f05a`, label `#rank`), "Show candidates on the map", legend line
   "Candidates (not reviewed)". A click on a marker opens the candidate.
 - "Make target" (members, local API): a registry draft with the source
