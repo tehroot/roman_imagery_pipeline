@@ -201,7 +201,7 @@ Conditions (owner, 2026-12-14):
 | 1 | Not reviewed | Every view of the list shows: "Automatic ranking, not reviewed, not a classification." It also shows the release name and the versions. A score or a rank is never called a discovery or a classification. |
 | 2 | Fixed, versioned releases | A release (`cand-r1`, `cand-r2`, …) is made once from one finished run and never changes. A new run gives a new release; the old releases stay readable. Each object is addressed by RA/Dec (ICRS, degrees), skycell and MAST file name; the internal object id is shown only as a version-bound detail, because it changes with the detection version. |
 | 3 | Credit | Each label shows its source catalogue and tier. The list page gives the acknowledgements for Roman data (STScI/MAST), Gaia DR4 (ESA/Gaia/DPAC), NED (NASA/IPAC) and SIMBAD (CDS, Harvard mirror). The terms of each catalogue are checked before the first release (section 15). Our list is CC BY 4.0, as targets-design D2. |
-| 4 | No public writes | Visitors only view. "Make target" is a member action through the existing registry (targets-design); the new target records the release name and the RA/Dec as its source. The list itself never writes to the registry. |
+| 4 | No public writes | Visitors only view. "Make target" is a member action through the existing registry (targets-design); the new target records its source as `{"kind": "candidate", "release", "ra", "dec", "skycell", "mast_file"}` (a new source kind; the API accepts only `person` today, `cloud/targets.py`). The person who makes the target stays its owner. The list itself never writes to the registry. |
 
 Release content (one folder for each release; static files, the same pattern as the target snapshot):
 
@@ -211,7 +211,7 @@ Release content (one folder for each release; static files, the same pattern as 
 | Candidate row | rank, magnitude bin, percentile in the bin, RA, Dec, skycell, MAST file name, AB magnitude, radius (px and arcsec), marks (`blend`, `shallow`, `near_star`, `ours_only`, `stsci_only`, parent/child), gated labels (source, type, tier, separation), image paths |
 | `candidates.csv` | The same rows as a table |
 | `img/` | For each candidate: the encoder cutout (224 × 224 PNG) and the full-resolution crop (PNG; side 6 × r, 160–1200 native px; asinh for each crop), as in the pilot gallery |
-| `releases.json` | One level up: the list of releases with name, date and status (`current`, `superseded`, `withdrawn`) |
+| `releases.json` | One level up: the list of releases, each with `name`, `date`, `status` (`current`, `superseded`, `withdrawn`) and `reason` (text; required for `withdrawn`). At most one release is `current`. If none is `current`, the layer shows the selector and the reasons, with no default markers. |
 
 - Location: S3 `data/catalog/candidates/<release>/`, served by the existing `/data/catalog/*` CloudFront route. No new route and no Lambda.
 - Size: about 100 images (a few MB) for each release of 50 candidates.
