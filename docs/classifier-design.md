@@ -1,6 +1,6 @@
 # Automated classification: design
 
-Status: DRAFT, revision 4.1 (2026-12-14). Revision 4.1: P1-9 decided (contrast 0.02), the star rule P1-10, gate-2 accepted. Revision 4 (2026-12-13): pilot P0 and the pilot-scale P1 steps are done on 30 skycells (section 13.1); the owner decisions P1-1 to P1-9 (section 2); detection version det-2 with deblending (section 5); cutout spec cut-1 values (section 6); the encoder input and the ranking (section 7); the label gate (section 10.1). Revision 3: C1, C4, and the Roman reference set (section 10.1, K6). Revision 2: scope K5 (novel and interesting objects only; no general morphology). The sweep (P1 at survey scale) is not built. No session builds anything until the owner gives the go.
+Status: DRAFT, revision 4.1 (2026-12-14). Revision 4.1: P1-9 decided (contrast 0.02, det-2.1), the star rule P1-10 (star-2), gate-2 accepted. Revision 4 (2026-12-13): pilot P0 and the pilot-scale P1 steps are done on 30 skycells (section 13.1); the owner decisions P1-1 to P1-9 (section 2); detection version det-2 with deblending (section 5); cutout spec cut-1 values (section 6); the encoder input and the ranking (section 7); the label gate (section 10.1). Revision 3: C1, C4, and the Roman reference set (section 10.1, K6). Revision 2: scope K5 (novel and interesting objects only; no general morphology). The sweep (P1 at survey scale) is not built. No session builds anything until the owner gives the go.
 
 Related: `docs/targets-design.md` (the target registry: section 4.2 candidate catalog, section 5 vocabulary, section 5.4 classifier scores).
 
@@ -39,8 +39,8 @@ Limits:
 | P1-6 | Artefact additions | `saturated` flag and a trail search once for each skycell on a binned image (art-2) | 2026-12-13 |
 | P1-7 | Known stars | Gaia DR4 stars and STScI point-like objects to AB 22 do not enter the anomaly list. Their rows and labels stay. | 2026-12-13 |
 | P1-8 | Shallow areas | A soft `shallow` mark (box weight 0.5–0.75 × the skycell median), shown in the list; the objects are not removed | 2026-12-13 |
-| P1-9 | Deblending contrast | A test of 0.005 / 0.01 / 0.02 / 0.05, scored by the STScI 1:1 match share and the fragment count inside large parents. Result on 30 skycells: STScI 1:1 share 85.7 / 85.2 / 84.6 / 83.3 %; children for each large parent (≥ 2,000 px) 8.5 / 5.7 / 3.6 / 1.8. **Decided: 0.02** (1.1 points less 1:1 share, 58 % fewer fragments in large parents). | 2026-12-14 |
-| P1-10 | Stars that P1-7 misses | A star is left out by a Gaia DR4 match radius that grows with the star's brightness (catches star-centred det-2 parents). A galaxy next to a bright star gets a soft `near_star` mark, shown in the list and not removed. Not chosen: removal of all objects within N px of a G < 17 star (removes real galaxies); neighbour masking in the cutouts (a new cutout version; possible later test). | 2026-12-14 |
+| P1-9 | Deblending contrast | A test of 0.005 / 0.01 / 0.02 / 0.05, scored by the STScI 1:1 match share and the fragment count inside large parents. Result on 30 skycells: STScI 1:1 share 85.7 / 85.2 / 84.6 / 83.3 %; children for each large parent (≥ 2,000 px) 8.5 / 5.7 / 3.6 / 1.8. **Decided: 0.02** (1.1 points less 1:1 share, 58 % fewer fragments in large parents); version det-2.1. | 2026-12-14 |
+| P1-10 | Stars that P1-7 misses (star-2) | Gaia DR4 (all sources within 6″) showed that the 5 spiked objects in the det-2 top 50 are galaxies, each with a star 4.8–7.5″ away: deblending put star and galaxy in one parent. An earlier sheet-based report called 2 of them star-centred; that was wrong. Rule: an object is a known star only when it is centred on a Gaia star, within r(G) = clip(0.5″ × 10^(0.2 (17 − G)), 0.5″, 8″); Gaia star = parallax or proper motion > 5σ, or G < 16. A soft `near_star` mark: a Gaia star with G < 20 within clip(8″ × 10^(0.2 (18 − G)), 5″, 20″); shown, never removed. All 5 objects stay ranked with `near_star`. Not chosen: removal of all objects within N px of a G < 17 star; neighbour masking in the cutouts (possible later test). Owner decision in the pipeline session. | 2026-12-14 |
 
 ## 3. What exists
 
@@ -291,7 +291,7 @@ Input: 30 F158 skycells of program 1060, the NGC 1316 / Fornax A field (RA 50.1�
 
 ## 15. Open items
 
-- The pilot run again with contrast 0.02 and the P1-10 star rule (needs big-dumb back after its move, unless a CPU-only re-deblend from the saved maps is possible).
+- The pilot run again with det-2.1 and star-2 (in work 2026-12-14). Its code waits for the owner's go.
 - The render daemon move to the A100s (section 11).
 - Done: the encoder loads through `timm` with no import of the GPL-3.0 Zoobot package (P0 constraint). `gpu.py` selects GPUs by UUID.
 - More disk on big-dumb for the full sweep (action item 4.3: a 2–4 TB NVMe).
