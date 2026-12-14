@@ -6,11 +6,15 @@ on:
     branches: [main]
     paths:
       - 'skymap/app/**'
+      # the target vocabulary that the app bundles (src/targets.ts)
+      - 'src/roman_pipeline/cloud/targets_vocab.json'
       - '.github/workflows/skymap-*.yml'
       - '.github/scripts/skymap-*.sh'
   pull_request:
     paths:
       - 'skymap/app/**'
+      # the target vocabulary that the app bundles (src/targets.ts)
+      - 'src/roman_pipeline/cloud/targets_vocab.json'
       - '.github/workflows/skymap-*.yml'
       - '.github/scripts/skymap-*.sh'
 

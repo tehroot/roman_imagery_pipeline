@@ -333,8 +333,9 @@ export default function App() {
   const renderMode: 'local' | 'member' | 'public' | null = !publicMode ? 'local' : cloudMode ? 'member' : publicRender ? 'public' : null
   // FITS of a render: the local API, or a cloud job for a signed-in member (not for anonymous visitors)
   const fitsMode: fits.FitsMode | null = renderMode === 'local' ? 'local' : member ? 'member' : null
-  // Target registry: the same API as the FITS and the analysis (local API, or the site for members)
-  useEffect(() => targets.setMode(fitsMode), [fitsMode])
+  // Target registry: the same API as the FITS and the analysis (local API, or the site for members); signed-out
+  // visitors read the public snapshot
+  useEffect(() => targets.setMode(fitsMode ?? 'public'), [fitsMode])
   const tSnap = targets.useTargets()
   const mapTargets = useMemo(
     () =>
@@ -1106,14 +1107,14 @@ export default function App() {
           </p>
         </header>
         <nav className="tabs" role="tablist" aria-label="Panel sections">
-          {TABS.filter(([k]) => (rendersTab || k !== 'renders') && (fitsMode != null || k !== 'targets')).map(([k, label]) => (
+          {TABS.filter(([k]) => (rendersTab || k !== 'renders')).map(([k, label]) => (
             <button key={k} role="tab" data-tab={k} aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>
               {label}
               {k === 'renders' && busy > 0 && <span className="tab-count">{busy}</span>}
             </button>
           ))}
         </nav>
-        <div className="tab-body" hidden={tab !== 'find' && !(!rendersTab && tab === 'renders') && !(fitsMode == null && tab === 'targets')}>
+        <div className="tab-body" hidden={tab !== 'find' && !(!rendersTab && tab === 'renders')}>
           <ObjectSearch goto={goto} select={select} />
           <DatasetsPanel goto={goto} />
           <DataPanel fields={fields} index={cellIndex} filters={renderFilters} titles={programTitle} goto={goto} publicMode={publicMode} />
@@ -1162,7 +1163,7 @@ export default function App() {
           )}
           <SharedList shared={shared} ctl={sharedCtl} goto={goto} select={select} fitsMode={fitsMode} />
         </div>
-        <div className="tab-body" hidden={tab !== 'targets' || fitsMode == null}>
+        <div className="tab-body" hidden={tab !== 'targets'}>
           <TargetsTab goto={goto} />
         </div>
         <div className="tab-body" hidden={tab !== 'coverage'}>
@@ -4685,8 +4686,11 @@ const Help = memo(function Help(p: {
           In the Targets tab, Mark target and then click on the map for a point, or drag a box for an area. In an analysis result, Attach to target links
           the render and the analysis (or one of its regions) to a target in the render, or makes a new target from a region. Only the member who made a
           target changes its class and status; all members can add notes, links and checks. Targets are open data under the CC BY 4.0 licence: before the
-          first change, a member accepts the licence once and then shows as an automatic contributor id, never by name or e-mail address. Members only
-          for now: signed-out visitors cannot see targets yet.
+          first change, a member accepts the licence once and then shows as an automatic contributor id, never by name or e-mail address.
+        </p>
+        <p>
+          Signed-out visitors see all targets, read only, from a copy that the site publishes every 5 minutes: a change shows within about 6 minutes.
+          The list has CSV and VOTable downloads with the licence and attribution lines.
         </p>
       </details>
       <details>

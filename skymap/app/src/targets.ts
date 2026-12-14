@@ -2,15 +2,22 @@
 //
 // Local API: /targets... through the dev proxy (the proxy adds the API token; the local API writes as its owner).
 // Site: /api/targets... with the member's access token. One handler serves both, so the answers are the same.
-// Signed-out visitors get nothing yet: the public snapshot is phase T1b.
+// Signed-out visitors (mode 'public', phase T1b): read only, from the snapshot that the site publishes every 5 minutes
+// under /data/catalog/targets/ (index.json = the signed-out ?visible=1 answer, t/<id>.json = the signed-out
+// GET /targets/{id} answer). The API's vocabulary route is for members only, so public mode uses the vocabulary file
+// of the server, bundled into the app at build time.
 //
 // The state is outside React (as src/fits.ts and src/analysis.ts): one snapshot object, replaced on each change.
 
 import { useSyncExternalStore } from 'react'
 import * as auth from './auth'
 import * as skybox from './skybox'
+// the server's vocabulary file (the same file that GET /targets/vocab answers from), for public mode
+import vocabRaw from '../../../src/roman_pipeline/cloud/targets_vocab.json?raw'
 
-export type TargetsMode = 'local' | 'member'
+export type TargetsMode = 'local' | 'member' | 'public'
+/** Local API and members write; public mode only reads the snapshot. */
+export const canWrite = (m: TargetsMode | null): m is 'local' | 'member' => m === 'local' || m === 'member'
 export type Group = 'extragalactic' | 'galactic' | 'artefact'
 export type Pos = [number, number]
 
@@ -120,7 +127,14 @@ export interface TargetCheck {
   time: number
   by_display: string | null
 }
-export interface TargetDetail {
+/** The licence lines of the public snapshot files. */
+export interface PublicInfo {
+  licence: string
+  licence_url: string
+  attribution: string
+  notice: string
+}
+export interface TargetDetail extends Partial<PublicInfo> {
   target: TargetMeta
   links: TargetLink[]
   checks: TargetCheck[]
@@ -167,7 +181,7 @@ export class TargetApiError extends Error {
 
 // ---- API calls
 
-async function call<T>(mode: TargetsMode, path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
+async function call<T>(mode: 'local' | 'member', path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
   const r = mode === 'local' ? await fetch(`${skybox.SKYBOX_URL}/targets${path}`, { ...init, signal }) : await auth.cloudFetch(`targets${path}`, init, signal)
   const text = await r.text().catch(() => '')
   let body: (T & { error?: string; code?: string; field?: string; current?: TargetMeta }) | null = null
@@ -183,6 +197,46 @@ async function call<T>(mode: TargetsMode, path: string, init: RequestInit = {}, 
   throw new TargetApiError(msg, r.status, body?.code, body?.field, body?.current)
 }
 const json = (method: string, body: unknown): RequestInit => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+
+// ---- the public snapshot (read only)
+
+const SNAPSHOT_BASE = new URL(`${import.meta.env.BASE_URL}data/catalog/targets/`, window.location.href).toString()
+export const SNAPSHOT_CSV = SNAPSHOT_BASE + 'targets.csv'
+export const SNAPSHOT_VOT = SNAPSHOT_BASE + 'targets.vot'
+
+async function snapshot<T>(file: string, signal?: AbortSignal): Promise<T> {
+  // no-cache: revalidate (the files change every 5 minutes; CloudFront keeps them 60 s)
+  const r = await fetch(SNAPSHOT_BASE + file, { cache: 'no-cache', signal })
+  const text = await r.text().catch(() => '')
+  if (r.ok) {
+    try {
+      return JSON.parse(text) as T
+    } catch {
+      /* an HTML page or a proxy error */
+    }
+  }
+  // S3 answers 403 (through CloudFront) or 404 for a file that is not there
+  throw new TargetApiError(r.ok ? `/data/catalog/targets/${file}: not JSON` : `/data/catalog/targets/${file}: HTTP ${r.status}`, r.ok ? 502 : r.status === 403 ? 404 : r.status)
+}
+
+/**
+ * A link's image (thumb_url, full_url) as the browser loads it. Site: a path under the app's own address
+ * (/data/catalog/targets/thumbs/..., /data/skybox/...). Local API: its /files/... through the proxy. Other
+ * addresses are not loaded.
+ */
+export function linkImage(mode: TargetsMode | null, u: string | null): string | null {
+  if (!u || !mode) return null
+  if (mode === 'local') return u.startsWith('/') ? skybox.apiUrl(u) : null
+  if (/^https:\/\//i.test(u)) return new URL(u).origin === window.location.origin ? u : null
+  return u.startsWith('/') ? new URL(u.slice(1), new URL(import.meta.env.BASE_URL, window.location.href)).toString() : null
+}
+
+let bundledVocab: Vocab | null = null
+function publicVocab(): Vocab {
+  // the API adds the server limits to its answer; the file has none (public mode has no forms)
+  bundledVocab ??= { ...(JSON.parse(vocabRaw) as Omit<Vocab, 'limits'>), limits: {} }
+  return bundledVocab
+}
 
 // ---- the store
 
@@ -222,6 +276,8 @@ export interface Snap {
   draft: Draft | null
   shown: boolean
   filter: Filter
+  /** Public mode: the licence lines and the time of the snapshot. */
+  info: (PublicInfo & { generated: number }) | null
 }
 
 const FILTER_KEY = 'skymap.targets.filter'
@@ -252,6 +308,7 @@ let snap: Snap = {
   draft: null,
   shown: localStorage.getItem(SHOWN_KEY) !== '0',
   filter: savedFilter(),
+  info: null,
 }
 const subs = new Set<() => void>()
 function put(p: Partial<Snap>) {
@@ -280,7 +337,7 @@ let loadSeq = 0
 export function setMode(mode: TargetsMode | null) {
   if (mode === snap.mode) return
   loadSeq++
-  put({ mode, vocab: null, vocabErr: null, list: [], listState: 'idle', listErr: null, me: null, meErr: null, details: {}, open: null, markTool: false, draft: null })
+  put({ mode, vocab: null, vocabErr: null, list: [], listState: 'idle', listErr: null, me: null, meErr: null, details: {}, open: null, markTool: false, draft: null, info: null })
   if (mode) void reload()
 }
 
@@ -289,6 +346,22 @@ export async function reload() {
   if (!mode) return
   const seq = ++loadSeq
   put({ listState: 'loading', listErr: null })
+  if (mode === 'public') {
+    try {
+      put({ vocab: publicVocab(), vocabErr: null })
+    } catch (e) {
+      put({ vocabErr: `The target categories did not load: ${errText(e)}` })
+    }
+    try {
+      const idx = await snapshot<{ targets: TargetCompact[]; generated: number } & PublicInfo>('index.json')
+      if (seq !== loadSeq) return
+      const { targets, generated, licence, licence_url, attribution, notice } = idx
+      put({ list: targets, listState: 'done', info: { generated, licence, licence_url, attribution, notice } })
+    } catch (e) {
+      if (seq === loadSeq) put({ listState: 'error', listErr: errText(e) })
+    }
+    return
+  }
   call<Vocab>(mode, '/vocab')
     .then((v) => seq === loadSeq && put({ vocab: v, vocabErr: null }))
     .catch((e: unknown) => seq === loadSeq && put({ vocabErr: e instanceof TargetApiError && e.code === 'vocab_pending' ? 'The target categories are waiting for approval.' : errText(e) }))
@@ -331,7 +404,7 @@ function licenceCheck(e: unknown) {
 
 export async function acceptLicence(): Promise<void> {
   const mode = snap.mode
-  if (!mode) return
+  if (!canWrite(mode)) return
   put({ me: await call<Me>(mode, '/me', json('PUT', { licence: LICENCE })), meErr: null })
 }
 
@@ -364,25 +437,27 @@ export async function loadDetail(id: string) {
   if (!mode) return
   putDetail(id, { ...snap.details[id], loading: true, err: undefined })
   try {
-    const d = await call<TargetDetail>(mode, `/${encodeURIComponent(id)}`)
+    if (mode === 'public' && !/^[0-9a-z]{1,64}$/i.test(id)) throw new TargetApiError('not found', 404)
+    const d = mode === 'public' ? await snapshot<TargetDetail>(`t/${id}.json`) : await call<TargetDetail>(mode, `/${encodeURIComponent(id)}`)
     putDetail(id, { d })
     upsert(d.target)
   } catch (e) {
-    putDetail(id, { ...snap.details[id], loading: false, err: e instanceof TargetApiError && e.status === 404 ? 'This target does not exist.' : errText(e) })
+    const gone = e instanceof TargetApiError && e.status === 404
+    putDetail(id, { ...snap.details[id], loading: false, err: gone ? (mode === 'public' ? 'This target is not in the public list. A new target shows within about 6 minutes.' : 'This target does not exist.') : errText(e) })
   }
 }
 
 export async function olderEvents(id: string) {
   const mode = snap.mode
   const d = snap.details[id]?.d
-  if (!mode || !d?.events_next) return
+  if (!canWrite(mode) || !d?.events_next) return
   const r = await call<{ events: TargetEvent[]; next: string | null }>(mode, `/${encodeURIComponent(id)}/events?cursor=${encodeURIComponent(d.events_next)}`)
   const cur = snap.details[id]?.d ?? d
   putDetail(id, { d: { ...cur, events: [...cur.events, ...r.events], events_next: r.next } })
 }
 
-function writeMode(): TargetsMode {
-  if (!snap.mode) throw new Error('Sign in first.')
+function writeMode(): 'local' | 'member' {
+  if (!canWrite(snap.mode)) throw new Error('Sign in first.')
   return snap.mode
 }
 
@@ -531,7 +606,7 @@ export const CLOSE_TEXT: Record<string, string> = {
 export function mapItems(s: Snap): TargetCompact[] {
   if (!s.shown) return []
   const f = s.filter
-  return s.list.filter((t) => f.groups.includes(groupOf(s.vocab, t.primary)) && f.statuses.includes(t.status) && (f.owner === 'all' || t.mine) && (!f.primary || t.primary === f.primary))
+  return s.list.filter((t) => f.groups.includes(groupOf(s.vocab, t.primary)) && f.statuses.includes(t.status) && (f.owner === 'all' || !canWrite(s.mode) || t.mine) && (!f.primary || t.primary === f.primary))
 }
 
 // ---- geometry: the checks of docs/targets-design.md 10.3 (port of src/roman_pipeline/cloud/skygeom.py)

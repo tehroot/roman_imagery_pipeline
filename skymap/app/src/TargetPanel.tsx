@@ -23,6 +23,24 @@ const primaryName = (v: Vocab | null, code: string) => T.primaryOf(v, code)?.nam
 const featureName = (v: Vocab | null, code: string) => T.featureOf(v, code)?.name ?? code
 const fmtDeg = ([ra, dec]: Pos) => `${ra.toFixed(6)}, ${dec >= 0 ? '+' : ''}${dec.toFixed(6)}`
 
+/** Public mode: the snapshot's notice, licence and attribution (they come with every snapshot file). */
+function PublicInfo({ info, generated }: { info: T.PublicInfo; generated?: number }) {
+  const url = /^https:\/\//.test(info.licence_url) ? info.licence_url : 'https://creativecommons.org/licenses/by/4.0/'
+  return (
+    <div className="tg-public">
+      <p className="fine">{info.notice}</p>
+      <p className="fine">
+        Licence:{' '}
+        <a href={url} target="_blank" rel="noreferrer">
+          {info.licence === T.LICENCE ? 'CC BY 4.0' : info.licence}
+        </a>
+        . Attribution: {info.attribution}.
+      </p>
+      {generated != null && <p className="fine">Published {T.fmtTime(generated)}. A change shows here within about 6 minutes.</p>}
+    </div>
+  )
+}
+
 /** The line that every target view carries (section 10.6): status, not peer reviewed, internal designation, licence. */
 function TargetNotice({ t }: { t: Pick<TargetCompact, 'status' | 'confidence'> }) {
   return (
@@ -54,10 +72,23 @@ function TargetList({ s, goto }: { s: T.Snap; goto: Goto }) {
   return (
     <>
       <p className="fine">Sky positions and areas that members marked for a closer look, with their class, notes, links and archive checks.</p>
+      {s.mode === 'public' && s.info && <PublicInfo info={s.info} generated={s.info.generated} />}
       <span className="render-actions">
-        <button className="action" onClick={() => T.setMarkTool(!s.markTool)} aria-pressed={s.markTool} disabled={!s.vocab}>
-          {s.markTool ? 'Marking: click or drag on the map (Esc cancels)' : 'Mark target'}
-        </button>
+        {T.canWrite(s.mode) && (
+          <button className="action" onClick={() => T.setMarkTool(!s.markTool)} aria-pressed={s.markTool} disabled={!s.vocab}>
+            {s.markTool ? 'Marking: click or drag on the map (Esc cancels)' : 'Mark target'}
+          </button>
+        )}
+        {s.mode === 'public' && (
+          <>
+            <a className="link-btn" href={T.SNAPSHOT_CSV} download>
+              CSV
+            </a>
+            <a className="link-btn" href={T.SNAPSHOT_VOT} download>
+              VOTable
+            </a>
+          </>
+        )}
         <button className="link-btn" onClick={() => void T.reload()} disabled={s.listState === 'loading'}>
           {s.listState === 'loading' ? 'Loading…' : 'Reload'}
         </button>
@@ -86,13 +117,15 @@ function TargetList({ s, goto }: { s: T.Snap; goto: Goto }) {
         ))}
       </div>
       <div className="tg-filter">
-        <label className="fine">
-          Made by{' '}
-          <select value={f.owner} onChange={(e) => T.setFilter({ owner: e.target.value as 'all' | 'mine' })}>
-            <option value="all">all members</option>
-            <option value="mine">me</option>
-          </select>
-        </label>
+        {T.canWrite(s.mode) && (
+          <label className="fine">
+            Made by{' '}
+            <select value={f.owner} onChange={(e) => T.setFilter({ owner: e.target.value as 'all' | 'mine' })}>
+              <option value="all">all members</option>
+              <option value="mine">me</option>
+            </select>
+          </label>
+        )}
         <label className="fine">
           Class{' '}
           <select value={f.primary} onChange={(e) => T.setFilter({ primary: e.target.value })}>
@@ -430,6 +463,7 @@ function TargetPanel({ id, goto }: { id: string; goto: Goto }) {
       {d && mode === 'edit' && <EditForm d={d} vocab={s.vocab} done={() => setMode('view')} />}
       {d && mode === 'close' && <CloseForm d={d} vocab={s.vocab} done={() => setMode('view')} />}
       {d && mode === 'view' && <TargetView d={d} vocab={s.vocab} goto={goto} edit={() => setMode('edit')} close={() => setMode('close')} />}
+      {d && s.mode === 'public' && d.licence && d.licence_url && d.attribution && d.notice && <PublicInfo info={{ licence: d.licence, licence_url: d.licence_url, attribution: d.attribution, notice: d.notice }} />}
     </div>
   )
 }
@@ -602,8 +636,12 @@ function CloseForm({ d, vocab, done }: { d: TargetDetail; vocab: Vocab | null; d
   )
 }
 
+const LINKS_SHOWN = 8
+
 function Links({ d, goto }: { d: TargetDetail; goto: Goto }) {
+  const mode = T.useTargets().mode
   const [err, setErr] = useState<string | null>(null)
+  const [all, setAll] = useState(false)
   const links = d.links.filter((l) => !l.removed)
   const removed = d.links.length - links.length
   const remove = async (kind: string, key: string) => {
@@ -617,32 +655,48 @@ function Links({ d, goto }: { d: TargetDetail; goto: Goto }) {
   return (
     <>
       <h4>Links</h4>
-      {!links.length && <p className="fine">No links. Use "Attach to target" in the analysis result of a render.</p>}
+      {!links.length && <p className="fine">{d.target.can_link ? 'No links. Use "Attach to target" in the analysis result of a render.' : 'No links.'}</p>}
       <ul className="list">
-        {links.map((l) => (
-          <li key={`${l.kind}/${l.key}`} className="tg-link">
-            <span>
-              {l.kind} <span className="mono">{l.key}</span>
-              {l.region ? `, region ${l.region}` : ''}
-            </span>
-            <span className="row-meta">
-              {[l.where.join(' and '), l.filters?.join(', '), l.auto ? 'automatic' : `by ${l.added_by_display ?? 'unknown'}`, T.fmtTime(l.created)].filter(Boolean).join(' · ')}
-            </span>
-            <span className="render-actions">
-              {l.footprint && (
-                <button className="link-btn" onClick={() => goto(l.footprint!.ra, l.footprint!.dec, (Math.max(l.footprint!.width, l.footprint!.height) / 60) * 1.4)}>
-                  Go to
-                </button>
+        {(all ? links : links.slice(0, LINKS_SHOWN)).map((l) => {
+          const thumb = T.linkImage(mode, l.thumb_url)
+          const full = T.linkImage(mode, l.full_url) ?? thumb
+          return (
+            <li key={`${l.kind}/${l.key}`} className={thumb ? 'tg-link tg-link-img' : 'tg-link'}>
+              {thumb && full && (
+                <a href={full} target="_blank" rel="noreferrer" className="tg-thumb" title="Open the image">
+                  <img src={thumb} alt={`Image of ${l.kind} ${l.key}`} loading="lazy" width={56} height={56} />
+                </a>
               )}
-              {l.can_remove && (
-                <button className="link-btn" onClick={() => void remove(l.kind, l.key)}>
-                  Remove
-                </button>
-              )}
-            </span>
-          </li>
-        ))}
+              <div className="tg-link-body">
+                <span>
+                  {l.kind} <span className="mono">{l.key}</span>
+                  {l.region ? `, region ${l.region}` : ''}
+                </span>
+                <span className="row-meta">
+                  {[l.where.join(' and '), l.filters?.join(', '), l.auto ? 'automatic' : `by ${l.added_by_display ?? 'unknown'}`, T.fmtTime(l.created)].filter(Boolean).join(' · ')}
+                </span>
+                <span className="render-actions">
+                  {l.footprint && (
+                    <button className="link-btn" onClick={() => goto(l.footprint!.ra, l.footprint!.dec, (Math.max(l.footprint!.width, l.footprint!.height) / 60) * 1.4)}>
+                      Go to
+                    </button>
+                  )}
+                  {l.can_remove && (
+                    <button className="link-btn" onClick={() => void remove(l.kind, l.key)}>
+                      Remove
+                    </button>
+                  )}
+                </span>
+              </div>
+            </li>
+          )
+        })}
       </ul>
+      {links.length > LINKS_SHOWN && (
+        <button className="link-btn" onClick={() => setAll(!all)}>
+          {all ? 'Show fewer links' : `Show all ${links.length} links`}
+        </button>
+      )}
       {removed > 0 && <p className="fine">{removed} removed link{removed > 1 ? 's' : ''} (in the timeline).</p>}
       {err && <p className="warn">{err}</p>}
     </>
@@ -888,7 +942,7 @@ export function AttachToTarget({ k, mode, analysisId, regionNames }: { k: string
   const [region, setRegion] = useState('')
   const [msg, setMsg] = useState<string | null>(null)
   useEffect(() => {
-    if (!open || !s.mode) return
+    if (!open || !T.canWrite(s.mode)) return
     let live = true
     // the render's outline: for the ?poly= search when the API does not know the render, and for its centre
     analysis
@@ -904,7 +958,7 @@ export function AttachToTarget({ k, mode, analysisId, regionNames }: { k: string
       live = false
     }
   }, [open, k, mode, s.mode])
-  if (!s.mode) return null
+  if (!T.canWrite(s.mode)) return null
   const centre: Pos | null = wcs ? [wcs.crval[0], wcs.crval[1]] : null
   const renderKind = k.startsWith('c') ? 'composite' : 'render'
   const links = (): { kind: string; key: string; region?: string | null }[] => [

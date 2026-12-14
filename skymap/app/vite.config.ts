@@ -3,7 +3,7 @@ import http from 'node:http'
 import https from 'node:https'
 import path from 'node:path'
 import react from '@vitejs/plugin-react'
-import { defineConfig, loadEnv, type Connect, type Plugin } from 'vite'
+import { defineConfig, loadEnv, searchForWorkspaceRoot, type Connect, type Plugin } from 'vite'
 
 const DEV_PORT = 5174
 const PREVIEW_PORT = 4174
@@ -109,6 +109,8 @@ export default defineConfig(({ mode }) => {
           '/api': { target: cloudApiTarget, changeOrigin: true, secure: true },
           // the shared renders catalogue and the render files of the site (src/gallery.ts; public files, no token)
           '/data/catalog/renders.json': { target: cloudApiTarget, changeOrigin: true, secure: true },
+          // the public target snapshot (src/targets.ts, signed-out mode)
+          '/data/catalog/targets': { target: cloudApiTarget, changeOrigin: true, secure: true },
           '/data/skybox': { target: cloudApiTarget, changeOrigin: true, secure: true },
           // member files (FITS, analysis) through the site's signed route; the signature covers the site's own URL
           '/members': { target: cloudApiTarget, changeOrigin: true, secure: true },
@@ -133,7 +135,14 @@ export default defineConfig(({ mode }) => {
     base: './',
     plugins: [react(), proxyGuard, noTokenInBuild(token), linkPreview(env.SITE_URL)],
     // loopback only: on another address, each device on that network could use the token through the proxy
-    server: { host: '127.0.0.1', port: DEV_PORT, strictPort: true, proxy },
+    server: {
+      host: '127.0.0.1',
+      port: DEV_PORT,
+      strictPort: true,
+      proxy,
+      // the server's target vocabulary, imported by src/targets.ts (outside the app folder): this one file only
+      fs: { allow: [searchForWorkspaceRoot(process.cwd()), path.resolve(import.meta.dirname, '../../src/roman_pipeline/cloud/targets_vocab.json')] },
+    },
     preview: { host: '127.0.0.1', port: PREVIEW_PORT, strictPort: true, proxy, headers: { 'Content-Security-Policy': previewCsp() } },
     // fonts stay separate files (Vite inlines small files as data: URLs): the CSP has font-src 'self', no data:
     build: { chunkSizeWarningLimit: 4000, assetsInlineLimit: (file: string) => (/\.woff2?$/.test(file) ? false : undefined) },

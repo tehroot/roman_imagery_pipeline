@@ -779,6 +779,45 @@ local API only: the public snapshot for signed-out visitors is phase T1b.
   `analysis 2716747e3c5ccceb/4bd3c4048c0f`). Member mode with mocked `/api`:
   the tab shows and the calls carry the token; signed out: no tab, no calls.
 
+### Targets for signed-out visitors, phase T1b (2026-12-12)
+
+Read-only Targets tab from the public snapshot (backend `b945ee4`), which the
+site publishes every 5 minutes under `/data/catalog/targets/` (Cache-Control
+60 s, so a change shows within about 6 minutes).
+
+- Mode `public` in `src/targets.ts`: `index.json` (the signed-out
+  `?visible=1` answer) for the list and the map, `t/<id>.json` (the signed-out
+  `GET /targets/{id}` answer) for the panel. No `/api/targets` call. A target
+  id that is not in the snapshot (S3 answers 403) shows "not in the public
+  list". The requests revalidate (`cache: 'no-cache'`).
+- Vocabulary: the API route is for members only, so public mode bundles the
+  server's file `src/roman_pipeline/cloud/targets_vocab.json` (repo root) at
+  build time (`?raw` import). The dev server allows that one file
+  (`server.fs.allow`), and the skymap CI runs when it changes. Codes are never
+  renamed or removed (D3); a new code shows as its code until the next app
+  release.
+- The list shows the snapshot's notice, the licence link, the attribution
+  (contributor ids only), the publish time, and download links for
+  `targets.csv` and `targets.vot`; the panel repeats the notice, licence and
+  attribution of that target's file. No write controls: Mark target, the
+  "Made by" filter and Attach to target show only for members and the local
+  API, and the flags in the snapshot are all false.
+- Link images (T2, backend `6d48b67`): each link with a `thumb_url` shows a
+  56 px thumbnail (512 px file, lazy) that opens `full_url`, else the
+  thumbnail. Site paths resolve against the app's address; local paths
+  (`/files/...`) go through the local API proxy; other addresses are not
+  loaded (`linkImage` in `src/targets.ts`). The panel shows 8 links, then
+  "Show all N links".
+- Dev server: `/data/catalog/targets` goes to the site (`CLOUD_API_PROXY`).
+- Tabs: with 7 tabs the last one ("Help") was cut off in the 400 px panel;
+  the tab padding is now 4 px (bar 11 px), which leaves 26 px free.
+- Test (dev server): signed out with a mocked snapshot (list, filters, panel
+  with a hidden note, links, downloads, a missing record, no write controls,
+  only snapshot calls); signed out against the live snapshot (read only; the
+  first real target shows with its notice and attribution, and its 23
+  automatic links with all 23 thumbnails loaded); member and local
+  modes as in T1 (all writes mocked).
+
 ### Member login (Phase 1c, first step: 2026-12-11)
 
 Members sign in with Cognito's hosted pages (password and TOTP; `docs/login-and-mfa.md`).
