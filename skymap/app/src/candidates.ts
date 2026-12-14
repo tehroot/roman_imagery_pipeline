@@ -19,7 +19,8 @@ export interface Release {
 export interface CandMarks {
   blend: boolean
   shallow: boolean
-  near_star: boolean
+  /** null: not computed in this release (never "no"). */
+  near_star: boolean | null
   ours_only: boolean
   stsci_only: boolean
   level: 'single' | 'parent' | 'child'
@@ -59,6 +60,10 @@ export interface CandIndex {
   release: string
   date: string
   notice: string
+  /** Known limits of this release, shown with the notice. */
+  release_notes?: string[]
+  /** Text when near_star is not computed, for example "not computed in this release". */
+  near_star?: string | null
   versions: Record<string, string | null>
   skycells: string[]
   program: number

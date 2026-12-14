@@ -470,3 +470,13 @@ a.action { text-decoration: none; }
   white-space: normal;
   max-width: 120px;
 }
+.cand-notice p {
+  margin: 0;
+}
+.cand-notice ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+}
+.cand-notice p + p {
+  margin-top: 4px;
+}

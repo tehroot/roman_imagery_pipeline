@@ -861,6 +861,8 @@ C6). Read only, for all visitors. Code: `src/candidates.ts` (data), `src/Candida
   shows its source catalogue, tier, separation, and the source's own terms: `label_terms` attribution
   and licence, for example "ESA/Gaia/DPAC, CC BY-NC 3.0 IGO" (the licence alone when there is no
   attribution).
+- `release_notes` (the known limits of a release) show under the not-reviewed notice. `marks.near_star` null
+  shows as "Near a star: not computed in this release" (the index's `near_star` text), never as "no".
 - Candidate panel: the 224 px cutout and the full-resolution crop (click opens full size; north up, east
   left), position, magnitude, rank and bin percentile, radius, marks, skycell, MAST file, the object id with
   its detection version.

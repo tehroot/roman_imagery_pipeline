@@ -27,9 +27,22 @@ export function CandidatesView({ goto }: { goto: Goto }) {
   const ix = s.release ? s.index[s.release] : undefined
   const d = ix?.d ?? null
   const open = d && s.open != null ? (d.candidates.find((c) => c.rank === s.open) ?? null) : null
+  const notes = (Array.isArray(d?.release_notes) ? d.release_notes : []).filter((n): n is string => typeof n === 'string' && n.length > 0)
   return (
     <div className="cand">
-      <p className="cand-notice">{C.NOT_REVIEWED}</p>
+      <div className="cand-notice">
+        <p>{C.NOT_REVIEWED}</p>
+        {d && notes.length > 0 && (
+          <>
+            <p>Known limits of {d.release}:</p>
+            <ul>
+              {notes.map((n, i) => (
+                <li key={i}>{n}</li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
       {s.relErr && <p className={s.relState === 'error' && s.relErr.startsWith('No candidate') ? 'fine' : 'warn'}>{s.relErr}</p>}
       {s.releases.length > 0 && (
         <label className="cand-release">
@@ -105,6 +118,7 @@ function CandidateCard({ d, c, withdrawn, goto }: { d: CandIndex; c: Candidate; 
     ['Rank', `#${c.rank} of ${d.candidates.length}; mag bin ${c.mag_bin}, percentile ${fixed(c.pct_in_bin * 100, 1)} in the bin`],
     ['Radius', `${fixed(c.radius_arcsec, 2)}″ (${fixed(c.radius_px, 1)} px)`],
     ['Marks', marks.length ? marks.join(', ') : 'none'],
+    ['Near a star', c.marks?.near_star === true ? 'yes' : c.marks?.near_star === false ? 'no' : typeof d.near_star === 'string' && d.near_star ? d.near_star : 'not computed'],
     ...(c.marks?.nearest_star_arcsec != null ? ([['Nearest star', `${fixed(c.marks.nearest_star_arcsec, 1)}″`]] as [string, string][]) : []),
     ['Skycell', c.skycell],
     ['MAST file', c.mast_file],
