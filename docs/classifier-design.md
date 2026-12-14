@@ -1,6 +1,6 @@
 # Automated classification: design
 
-Status: DRAFT, revision 4.1 (2026-12-14). Revision 4.1: P1-9 decided (contrast 0.02, det-2.1), the star rule P1-10 (star-2), gate-2 accepted. Revision 4 (2026-12-13): pilot P0 and the pilot-scale P1 steps are done on 30 skycells (section 13.1); the owner decisions P1-1 to P1-9 (section 2); detection version det-2 with deblending (section 5); cutout spec cut-1 values (section 6); the encoder input and the ranking (section 7); the label gate (section 10.1). Revision 3: C1, C4, and the Roman reference set (section 10.1, K6). Revision 2: scope K5 (novel and interesting objects only; no general morphology). The sweep (P1 at survey scale) is not built. No session builds anything until the owner gives the go.
+Status: DRAFT, revision 5 (2026-12-14). Revision 5: C6, the public candidate list (section 9.2). Revision 4.1: P1-9 decided (contrast 0.02, det-2.1), the star rule P1-10 (star-2), gate-2 accepted. Revision 4 (2026-12-13): pilot P0 and the pilot-scale P1 steps are done on 30 skycells (section 13.1); the owner decisions P1-1 to P1-9 (section 2); detection version det-2 with deblending (section 5); cutout spec cut-1 values (section 6); the encoder input and the ranking (section 7); the label gate (section 10.1). Revision 3: C1, C4, and the Roman reference set (section 10.1, K6). Revision 2: scope K5 (novel and interesting objects only; no general morphology). The sweep (P1 at survey scale) is not built. No session builds anything until the owner gives the go.
 
 Related: `docs/targets-design.md` (the target registry: section 4.2 candidate catalog, section 5 vocabulary, section 5.4 classifier scores).
 
@@ -40,6 +40,7 @@ Limits:
 | P1-7 | Known stars | Gaia DR4 stars and STScI point-like objects to AB 22 do not enter the anomaly list. Their rows and labels stay. | 2026-12-13 |
 | P1-8 | Shallow areas | A soft `shallow` mark (box weight 0.5–0.75 × the skycell median), shown in the list; the objects are not removed | 2026-12-13 |
 | P1-9 | Deblending contrast | A test of 0.005 / 0.01 / 0.02 / 0.05, scored by the STScI 1:1 match share and the fragment count inside large parents. Result on 30 skycells: STScI 1:1 share 85.7 / 85.2 / 84.6 / 83.3 %; children for each large parent (≥ 2,000 px) 8.5 / 5.7 / 3.6 / 1.8. **Decided: 0.02** (1.1 points less 1:1 share, 58 % fewer fragments in large parents); version det-2.1. | 2026-12-14 |
+| C6 | Public candidate list | Public, read-only "Candidates" layer in the sky map from the first release, under 4 conditions: "not reviewed" text, fixed versioned releases addressed by position, credit to each catalogue, no public writes (section 9.2). Each release needs the owner's go. | 2026-12-14 |
 | P1-10 | Stars that P1-7 misses (star-2) | Gaia DR4 (all sources within 6″) showed that the 5 spiked objects in the det-2 top 50 are galaxies, each with a star 4.8–7.5″ away: deblending put star and galaxy in one parent. An earlier sheet-based report called 2 of them star-centred; that was wrong. Rule: an object is a known star only when it is centred on a Gaia star, within r(G) = clip(0.5″ × 10^(0.2 (17 − G)), 0.5″, 8″); Gaia star = parallax or proper motion > 5σ, or G < 16. A soft `near_star` mark: a Gaia star with G < 20 within clip(8″ × 10^(0.2 (18 − G)), 5″, 20″); shown, never removed. All 5 objects stay ranked with `near_star`. Not chosen: removal of all objects within N px of a G < 17 star; neighbour masking in the cutouts (possible later test). Owner decision in the pipeline session. | 2026-12-14 |
 
 ## 3. What exists
@@ -189,6 +190,36 @@ candidate catalog → highest scores for each head, in batches
 
 Automatic creation starts for a class only after its test set (section 10) shows the purity threshold. Registry changes (status `retracted`, reasons, system contributors, the "no person has used it" check, a snapshot filter) are for the backend session at P3.
 
+### 9.2 Public candidate list (C6)
+
+The ranked candidate list is public and read-only, in the sky map, from the first release. This is stage 1 of C5, earlier than P3. It replaces the pilot rule "nothing public" for the released lists only (section 13).
+
+Conditions (owner, 2026-12-14):
+
+| # | Condition | Rule |
+|---|---|---|
+| 1 | Not reviewed | Every view of the list shows: "Automatic ranking, not reviewed, not a classification." It also shows the release name and the versions. A score or a rank is never called a discovery or a classification. |
+| 2 | Fixed, versioned releases | A release (`cand-r1`, `cand-r2`, …) is made once from one finished run and never changes. A new run gives a new release; the old releases stay readable. Each object is addressed by RA/Dec (ICRS, degrees), skycell and MAST file name; the internal object id is shown only as a version-bound detail, because it changes with the detection version. |
+| 3 | Credit | Each label shows its source catalogue and tier. The list page gives the acknowledgements for Roman data (STScI/MAST), Gaia DR4 (ESA/Gaia/DPAC), NED (NASA/IPAC) and SIMBAD (CDS, Harvard mirror). The terms of each catalogue are checked before the first release (section 15). Our list is CC BY 4.0, as targets-design D2. |
+| 4 | No public writes | Visitors only view. "Make target" is a member action through the existing registry (targets-design); the new target records the release name and the RA/Dec as its source. The list itself never writes to the registry. |
+
+Release content (one folder for each release; static files, the same pattern as the target snapshot):
+
+| File | Content |
+|---|---|
+| `index.json` | Release name, date, versions (detection, cutout, encoder, anomaly, artefact, star rule, label gate), input skycells, the not-reviewed text, credits, licence, and one row for each candidate |
+| Candidate row | rank, magnitude bin, percentile in the bin, RA, Dec, skycell, MAST file name, AB magnitude, radius (px and arcsec), marks (`blend`, `shallow`, `near_star`, `ours_only`, `stsci_only`, parent/child), gated labels (source, type, tier, separation), image paths |
+| `candidates.csv` | The same rows as a table |
+| `img/` | For each candidate: the encoder cutout (224 × 224 PNG) and the full-resolution crop (PNG; side 6 × r, 160–1200 native px; asinh for each crop), as in the pilot gallery |
+| `releases.json` | One level up: the list of releases with name, date and status (`current`, `superseded`, `withdrawn`) |
+
+- Location: S3 `data/catalog/candidates/<release>/`, served by the existing `/data/catalog/*` CloudFront route. No new route and no Lambda.
+- Size: about 100 images (a few MB) for each release of 50 candidates.
+- Withdrawal: a release with a serious fault gets status `withdrawn` and a reason in `releases.json`; its files stay. Single candidates are not edited inside a release; the next release corrects them.
+- Each release is published only after the owner's go for that release. The builder (pipeline session) makes the folder on the C240 first, for review.
+- UI (sky map session): a "Candidates" layer with a release selector (default: `current`), markers, and a panel with the two images, the marks, the labels with their source, the not-reviewed text and the versions. Signed-out visitors see it. Members also see "Make target".
+- First release: the det-2.1 run, after its label gate is done (Gaia and NED were unavailable on 2026-12-14).
+
 ## 10. Evaluation standard
 
 For each model version (encoder + head), before its scores are used:
@@ -258,7 +289,7 @@ The survey takes several years. The sweep must keep up with each data release, n
 - Measurements: time for each step (fetch, detection, cross-match, cutouts, inference); objects for each second on the A4500; counts of matched, ours-only, STScI-only and blend objects; output size for each skycell; scores of the SIMBAD-known objects.
 - Reference set: the share of each pilot skycell that Gaia DR4, SIMBAD/NED and spectroscopic labels cover, by magnitude bin; the false-match rate; whether the C240 reaches the CDS and Gaia hosts.
 - It sets: the size and brightness cut (section 5), the cutout size rule and the stretch values (section 6).
-- Nothing public: no candidate goes to the registry, to the site, or to a review platform.
+- Nothing public: no candidate goes to the registry, to the site, or to a review platform. Changed by C6 (2026-12-14): a released candidate list is public and read-only under the conditions of section 9.2. Everything else from the pilot stays private.
 
 ### 13.1 Pilot results (2026-12-13)
 
@@ -292,6 +323,7 @@ Input: 30 F158 skycells of program 1060, the NGC 1316 / Fornax A field (RA 50.1�
 ## 15. Open items
 
 - The pilot run again with det-2.1 and star-2 (in work 2026-12-14). Its code waits for the owner's go.
+- The terms of Gaia DR4, NED and SIMBAD for a public list of labels, checked before release `cand-r1` (section 9.2).
 - The render daemon move to the A100s (section 11).
 - Done: the encoder loads through `timm` with no import of the GPL-3.0 Zoobot package (P0 constraint). `gpu.py` selects GPUs by UUID.
 - More disk on big-dumb for the full sweep (action item 4.3: a 2–4 TB NVMe).
