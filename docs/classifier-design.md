@@ -1,6 +1,6 @@
 # Automated classification: design
 
-Status: DRAFT, revision 4 (2026-12-13). Revision 4: pilot P0 and the pilot-scale P1 steps are done on 30 skycells (section 13.1); the owner decisions P1-1 to P1-9 (section 2); detection version det-2 with deblending (section 5); cutout spec cut-1 values (section 6); the encoder input and the ranking (section 7); the label gate (section 10.1). Revision 3: C1, C4, and the Roman reference set (section 10.1, K6). Revision 2: scope K5 (novel and interesting objects only; no general morphology). The sweep (P1 at survey scale) is not built. No session builds anything until the owner gives the go.
+Status: DRAFT, revision 4.1 (2026-12-14). Revision 4.1: P1-9 decided (contrast 0.02), the star rule P1-10, gate-2 accepted. Revision 4 (2026-12-13): pilot P0 and the pilot-scale P1 steps are done on 30 skycells (section 13.1); the owner decisions P1-1 to P1-9 (section 2); detection version det-2 with deblending (section 5); cutout spec cut-1 values (section 6); the encoder input and the ranking (section 7); the label gate (section 10.1). Revision 3: C1, C4, and the Roman reference set (section 10.1, K6). Revision 2: scope K5 (novel and interesting objects only; no general morphology). The sweep (P1 at survey scale) is not built. No session builds anything until the owner gives the go.
 
 Related: `docs/targets-design.md` (the target registry: section 4.2 candidate catalog, section 5 vocabulary, section 5.4 classifier scores).
 
@@ -34,12 +34,13 @@ Limits:
 | P1-1 | Artefact filter before the ranking | Rule flags `edge`, `masked` (> 20 % of the box), `low_weight` (box median weight < 0.5 × the skycell median), `trail`, `saturated`; duplicates in skycell overlaps merged (section 6) | 2026-12-13 |
 | P1-2 | Ranking | Stratified list: the same number of objects from each 1-mag bin (≤ 17 to 24), by anomaly percentile inside the bin. A robust z inside magnitude × size bins was tried first and failed (faint blobs fill the list). | 2026-12-13 |
 | P1-3 | Overlapping sources | Our own detection with a segment map and deblending; split parents kept, children linked (section 5). Not the STScI segment maps (K2 stays). | 2026-12-13 |
-| P1-4 | Labels in dense fields | Automatic gate (section 10.1); no point-like type on an extended object; person review only for the labels that remain. The gate runs for each 1-mag bin. | 2026-12-13 |
+| P1-4 | Labels in dense fields | Automatic gate (section 10.1); no point-like type on an extended object; person review only for the labels that remain. The gate runs for each 1-mag bin (gate-2, accepted 2026-12-14). | 2026-12-13 |
 | P1-5 | Encoder input | Keep enc-1: 0–1 input, no ImageNet mean/std (section 7) | 2026-12-13 |
 | P1-6 | Artefact additions | `saturated` flag and a trail search once for each skycell on a binned image (art-2) | 2026-12-13 |
 | P1-7 | Known stars | Gaia DR4 stars and STScI point-like objects to AB 22 do not enter the anomaly list. Their rows and labels stay. | 2026-12-13 |
 | P1-8 | Shallow areas | A soft `shallow` mark (box weight 0.5–0.75 × the skycell median), shown in the list; the objects are not removed | 2026-12-13 |
-| P1-9 | Deblending contrast | A test of 0.005 / 0.01 / 0.02 / 0.05, scored by the STScI 1:1 match share and the fragment count inside large parents. The owner chooses the value from the result. | open |
+| P1-9 | Deblending contrast | A test of 0.005 / 0.01 / 0.02 / 0.05, scored by the STScI 1:1 match share and the fragment count inside large parents. Result on 30 skycells: STScI 1:1 share 85.7 / 85.2 / 84.6 / 83.3 %; children for each large parent (≥ 2,000 px) 8.5 / 5.7 / 3.6 / 1.8. **Decided: 0.02** (1.1 points less 1:1 share, 58 % fewer fragments in large parents). | 2026-12-14 |
+| P1-10 | Stars that P1-7 misses | A star is left out by a Gaia DR4 match radius that grows with the star's brightness (catches star-centred det-2 parents). A galaxy next to a bright star gets a soft `near_star` mark, shown in the list and not removed. Not chosen: removal of all objects within N px of a G < 17 star (removes real galaxies); neighbour masking in the cutouts (a new cutout version; possible later test). | 2026-12-14 |
 
 ## 3. What exists
 
@@ -95,7 +96,7 @@ Detection versions:
 | Version | Rule |
 |---|---|
 | det-1 | `rp gpu-detect` at 1.5σ, 5 pixels, background box 128. No segment map: a segment is the circle of the same area. No deblending. A repeat run gives the same objects (1e-11 px). |
-| det-2 | det-1 plus its segment map, then photutils `deblend_sources` on the matched-filter image for segments ≥ 200 pixels (32 levels, contrast 0.005). On the 30 pilot skycells: 58,910 split parents, 292,707 children; STScI matches 510k (det-1: 383k); STScI-only 74k (det-1: 173k). Large spirals split into arm and knot fragments: the contrast is open (P1-9). |
+| det-2 | det-1 plus its segment map, then photutils `deblend_sources` on the matched-filter image for segments ≥ 200 pixels (32 levels, contrast 0.005). On the 30 pilot skycells: 58,910 split parents, 292,707 children; STScI matches 510k (det-1: 383k); STScI-only 74k (det-1: 173k). At contrast 0.005, large spirals split into arm and knot fragments; the contrast is now 0.02 (P1-9). |
 
 ## 6. Cutout spec, version 1
 
@@ -226,7 +227,7 @@ Cross-match method (automatic, for each skycell footprint from its WCS):
 - The match also runs the other way: known objects inside the footprint with no detection of ours give the completeness of our detection.
 - Tools in the pilot: Gaia archive TAP (`gaiadr4.gaia_source`, galaxy and quasar candidate tables) with a CIRCLE query and a local cut to the footprint (a DR4 POLYGON query timed out); SIMBAD TAP on the Harvard mirror; NED TAP. CDS XMatch was not used: a CDS outage in December 2026. Only the sources inside each footprint are read; the DR4 epoch tables (62 TB) are not needed.
 - Egress: the LAB allow-list got the Gaia archive, SIMBAD mirror and NED hosts (firewall change 2026-12-12, owner go).
-- Label gate (P1-4): for each catalogue, each skycell and each 1-mag bin, the shifted match (1′) gives the chance-match rate. Labels are kept only where that rate is below 5 %. A point-like type (globular cluster, planetary nebula and similar) never labels an extended object (STScI `is_extended`). A rule by FWHM alone was tried and dropped 416 real Gaia stars, because the moment FWHM of a bright star includes the PSF wings. First result with the gate for each skycell only (det-2): Gaia 531 of 585 labels kept, SIMBAD 11 of 157, NED 1,318 of 11,019. The gate for each magnitude bin is to keep the bright NED galaxies in dense skycells.
+- Label gate (P1-4): for each catalogue, each skycell and each 1-mag bin, the shifted match (1′) gives the chance-match rate. Labels are kept only where that rate is below 5 %. A point-like type (globular cluster, planetary nebula and similar) never labels an extended object (STScI `is_extended`). A rule by FWHM alone was tried and dropped 416 real Gaia stars, because the moment FWHM of a bright star includes the PSF wings. First result with the gate for each skycell only (det-2): Gaia 531 of 585 labels kept, SIMBAD 11 of 157, NED 1,318 of 11,019. Gate-2 (accepted, P1-4): the 5 % test for each catalogue and each 1-mag bin, pooled over the skycells. Kept: Gaia 561 of 585, NED 4,900 of 11,019 (shift rate 0.7–2.3 % at AB 15–21, 3.8 % at 22, 9.7 % at 23, 25 % at 24), SIMBAD 6 of 157 (it passes only at AB 15–16 in this dense field).
 - Rules: each label records its source and tier; the test area is whole skycells or HEALPix cells kept aside (no split by object, because neighbours share depth, background and artefacts); each release of the set has a version, and every test result names it.
 - The set is published as open data (CC BY, targets-design D2).
 
@@ -274,7 +275,7 @@ Input: 30 F158 skycells of program 1060, the NGC 1316 / Fornax A field (RA 50.1�
 | Reference set (det-1, before the gate) | False-match rate: Gaia DR4 1.1 %, NED 9.6 %, SIMBAD 64 % (globular clusters and planetary nebulae of the NGC 1316 halo). Gaia stars G < 20 detected and matched: 72 %. Labelled share of classified objects: 93 % at AB 16–17, 52 % at 20–21, 10 % at 23–24, 1.3 % at 24–25. |
 | Top 50 (P0, anom-1) | Mostly the largest, brightest spirals and edge-on galaxies (rare in the field, not unusual), about 6 pairs, about 10 artefacts |
 | Top 50 (P1, anom-2) | Spiral and edge-on galaxies at every magnitude, about 10 pairs or close groups, 3 odd shapes; residual faults fixed by P1-6 |
-| Top 50 (det-2) | About 7 bright stars with spikes (fixed by P1-7), 4 shallow grainy backgrounds (P1-8), about 6 deblending fragments of large spirals (P1-9) |
+| Top 50 (det-2) | About 7 bright stars with spikes (P1-7 removed 1,680 known stars; the rest: P1-10), 4 shallow grainy backgrounds (P1-8), about 6 deblending fragments of large spirals (P1-9) |
 | Not found | NGC 1316 is in no top list: its halo merged into very large segments with det-1 |
 
 ## 14. Phases
@@ -290,8 +291,7 @@ Input: 30 F158 skycells of program 1060, the NGC 1316 / Fornax A field (RA 50.1�
 
 ## 15. Open items
 
-- The deblending contrast (P1-9): the test result goes to the owner.
-- The label gate for each magnitude bin (P1-4): kept counts to report.
+- The pilot run again with contrast 0.02 and the P1-10 star rule (needs big-dumb back after its move, unless a CPU-only re-deblend from the saved maps is possible).
 - The render daemon move to the A100s (section 11).
 - Done: the encoder loads through `timm` with no import of the GPL-3.0 Zoobot package (P0 constraint). `gpu.py` selects GPUs by UUID.
 - More disk on big-dumb for the full sweep (action item 4.3: a 2–4 TB NVMe).
