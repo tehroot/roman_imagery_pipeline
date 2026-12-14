@@ -45,14 +45,16 @@ CREDITS = [
     {"source": "SIMBAD", "text": "This research has made use of the SIMBAD database (CDS/SIMBAD), operated at CDS, "
                                  "Strasbourg, France; queried through the Harvard mirror."},
 ]
-# Checked 2026-12-14 (pipeline session). Open points are listed; the owner decides before cand-r1 goes public.
+# Checked 2026-12-14 (pipeline session). Owner decisions 2026-12-14: a licence for each part (Gaia-derived fields
+# "ESA/Gaia/DPAC, CC BY-NC 3.0 IGO"); gated SIMBAD labels included with "CDS/SIMBAD" while the dataset terms are
+# not confirmed (the open point stays until the CDS pages are back).
 LABEL_TERMS = {
-    "gaia": {"licence": "CC BY-NC 3.0 IGO", "url": "https://www.cosmos.esa.int/web/gaia-users/license",
+    "gaia": {"attribution": "ESA/Gaia/DPAC", "licence": "CC BY-NC 3.0 IGO", "url": "https://www.cosmos.esa.int/web/gaia-users/license",
              "open": "non-commercial: conflicts with CC BY 4.0 for Gaia-derived labels; the DR4 acknowledgement page and "
                      "the ESA archive terms could not be read (archive maintenance)"},
-    "ned": {"licence": "public domain (NED acknowledgements page)",
+    "ned": {"attribution": "NASA/IPAC NED", "licence": "public domain (NED acknowledgements page)",
             "url": "https://ned.ipac.caltech.edu/Documents/Overview/Acknowledgments", "open": None},
-    "simbad": {"licence": "CDS terms: cite CDS/SIMBAD; open licence, ODbL or CC-BY by dataset",
+    "simbad": {"attribution": "CDS/SIMBAD", "licence": "CDS terms: cite CDS/SIMBAD; open licence, ODbL or CC-BY by dataset",
                "url": "https://cds.unistra.fr/legals/",
                "open": "the SIMBAD dataset licence is not confirmed (CDS incident; acknowledgement page 404); ODbL would "
                        "add share-alike"},
@@ -88,8 +90,8 @@ def _labels(o) -> list[dict]:
                                 ("simbad", "simbad_type_gated2", "simbad_id", "simbad_sep_arcsec"),
                                 ("ned", "ned_type_gated2", "ned_name", "ned_sep_arcsec")):
         t = o.get(col)
-        if t is None or (isinstance(t, float) and np.isnan(t)):
-            continue
+        if t is None or (isinstance(t, float) and np.isnan(t)) or not str(t).strip():
+            continue                                   # no type (e.g. a NED object without a physical type)
         tier = "confirmed" if (src == "gaia" and t == "star") else "catalogue"
         sep = o.get(sepc)
         out.append({"source": src, "type": str(t), "tier": tier,
@@ -98,7 +100,8 @@ def _labels(o) -> list[dict]:
     return out
 
 
-def build(release: str, p0_dir: Path, p1_dir: Path, root: Path = ROOT) -> dict:
+def build(release: str, p0_dir: Path, p1_dir: Path, root: Path = ROOT, notes: list[str] | None = None) -> dict:
+    """notes: the release notes (known limits) shown by the view."""
     import sqlite3
 
     import pandas as pd
@@ -113,6 +116,8 @@ def build(release: str, p0_dir: Path, p1_dir: Path, root: Path = ROOT) -> dict:
     p1 = json.loads((p1_dir / "report.json").read_text())
     p0 = json.loads((p0_dir / "report.json").read_text())
     top = p1["top50"]
+    # near_star exists only with the star rule star-2: without it the field is null ("not computed"), never false
+    star2 = (p1["versions"].get("star") or {}).get("version") == "star-2"
     gated = pd.read_parquet(p1_dir / "labels_gated_bins.parquet").set_index("object_id")
     gate = json.loads((p1_dir / "label_gate_bins.json").read_text())["version"]
     summ = pd.read_parquet(p0_dir / "summary.parquet").set_index("skycell")
@@ -149,11 +154,12 @@ def build(release: str, p0_dir: Path, p1_dir: Path, root: Path = ROOT) -> dict:
                 "ra": round(float(t["ra"]), 7), "dec": round(float(t["dec"]), 7), "skycell": sc,
                 "mast_file": str(o["mast_file"]), "mag_ab": round(float(t["mag_ab"]), 3),
                 "radius_px": round(float(t["size_px"]), 2), "radius_arcsec": round(float(t["size_px"]) * PIX_ARCSEC, 3),
-                "marks": {"blend": bool(t["blend"]), "shallow": bool(t.get("shallow")), "near_star": bool(t.get("near_star")),
+                "marks": {"blend": bool(t["blend"]), "shallow": bool(t.get("shallow")),
+                          "near_star": bool(t.get("near_star")) if star2 else None,
                           "ours_only": bool(t["ours_only"]), "stsci_only": bool(t["stsci_only"]),
                           "level": level if isinstance(level, str) else "single",
                           "nearest_star_arcsec": (round(float(t["nearest_star_arcsec"]), 2)
-                                                  if t.get("nearest_star_arcsec") is not None
+                                                  if star2 and t.get("nearest_star_arcsec") is not None
                                                   and np.isfinite(t["nearest_star_arcsec"]) else None)},
                 "labels": _labels(merged),
                 "images": {"cutout": f"img/{n}_cutout.png", "crop": f"img/{n}_crop.png", "crop_side_px": side},
@@ -163,11 +169,15 @@ def build(release: str, p0_dir: Path, p1_dir: Path, root: Path = ROOT) -> dict:
     versions = {"detection": rows[0]["version_detail"]["detection_version"] if rows else None, "cutout": v1.get("cutout"),
                 "encoder": p0["versions"]["encoder"]["version"], "anomaly": v1["anomaly"]["version"],
                 "artefact": v1["artefact"]["version"], "duplicate": v1["duplicate"]["version"],
-                "star": (v1.get("star") or {}).get("version"), "label_gate": gate["version"]}
+                "star": (v1.get("star") or {}).get("version") or "star-1 (Gaia DR4 stars and STScI point-like objects "
+                                                                    "to AB 22 left out of the list)",
+                "label_gate": gate["version"]}
     index = {"release": release, "date": time.strftime("%Y-%m-%d", time.gmtime()), "notice": NOTICE,
              "versions": versions, "skycells": sorted(summ.index.tolist()), "program": PROGRAM, "filter": FILTER,
              "selection": "the 50 most unusual objects: 7 per 1-mag bin (<= 17 .. 24), by percentile inside the bin; "
                           "artefact candidates, duplicates and known stars left out; one object per parent family",
+             "near_star": "computed (star-2)" if star2 else "not computed in this release",
+             "release_notes": notes or [],
              "crop": CROP, "credits": CREDITS, "licence": OUR_LICENCE, "label_terms": LABEL_TERMS,
              "count": len(rows), "candidates": rows}
     (out / "index.json").write_text(json.dumps(index, indent=1))
@@ -181,7 +191,8 @@ def build(release: str, p0_dir: Path, p1_dir: Path, root: Path = ROOT) -> dict:
     for r in rows:
         m = r["marks"]
         w.writerow([r["rank"], r["mag_bin"], r["pct_in_bin"], r["ra"], r["dec"], r["skycell"], r["mast_file"], r["mag_ab"],
-                    r["radius_px"], r["radius_arcsec"], m["blend"], m["shallow"], m["near_star"], m["ours_only"],
+                    r["radius_px"], r["radius_arcsec"], m["blend"], m["shallow"],
+                    "not computed" if m["near_star"] is None else m["near_star"], m["ours_only"],
                     m["stsci_only"], m["level"],
                     "; ".join(f"{x['source']}:{x['type']} ({x['tier']}, {x['sep_arcsec']}\")" for x in r["labels"]),
                     r["images"]["cutout"], r["images"]["crop"], r["version_detail"]["object_id"],
@@ -238,7 +249,8 @@ def publish(release: str, bucket: str, root: Path = ROOT) -> dict:
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "build":
-        print(json.dumps(build(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])), indent=1))
+        notes = json.loads(Path(sys.argv[5]).read_text()) if len(sys.argv) > 5 else None
+        print(json.dumps(build(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), notes=notes), indent=1))
     elif cmd == "publish":
         import os
 
