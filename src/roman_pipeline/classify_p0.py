@@ -437,6 +437,9 @@ def reference_cell(rows, summary: dict, poly) -> dict:
             lab.setdefault("tier", "catalogue")
         if len(lab) > 1:
             labels.append(lab)
+    mag = ours["mag_ab"].to_numpy()
+    mags = {("shift" if sh else "true"): {k: [round(float(mag[i]), 3) for i in v] for k, v in
+                                          zip(("gaia", "simbad", "ned"), res[sh])} for sh in (False, True)}
     n_true = {k: len(v) for k, v in zip(("gaia", "simbad", "ned"), res[False])}
     n_shift = {k: len(v) for k, v in zip(("gaia", "simbad", "ned"), res[True])}
     # completeness: Gaia stars G < 20 and SIMBAD galaxies inside the footprint with a detection of ours
@@ -449,6 +452,7 @@ def reference_cell(rows, summary: dict, poly) -> dict:
             "matched": n_true, "matched_shifted": n_shift,
             "completeness": {"gaia_stars_g20": [star_found, len(stars)], "simbad_galaxies": [gal_found, len(gals)]},
             "seconds": {"queries": round(t_query, 1), "match": round(time.time() - t0 - t_query, 1)},
+            "match_mags": mags,
             "roman_epoch": round(year, 3)}
 
 
