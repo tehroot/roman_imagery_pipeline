@@ -140,7 +140,7 @@ def _decimal_year(iso: str) -> float:
 
 # --- 1. cells ------------------------------------------------------------------------------------------
 
-def select_cells(n: int) -> list[dict]:
+def select_cells(n: int, min_bytes: float = 400e6) -> list[dict]:
     """n F158 skycells of program 1060 on /tank: the NGC 1316 cell, then the most SIMBAD galaxies, then a
     spread in exposure time. Full-size coadds only."""
     import os
@@ -159,7 +159,7 @@ def select_cells(n: int) -> list[dict]:
         c[suf] = lp
         c[suf + "_name"], c[suf + "_size"] = fn, sz
     ok = [c for c in cells.values() if c.get("coadd") and c.get("cat") and os.path.exists(c["coadd"])
-          and os.path.getsize(c["coadd"]) > 400e6]
+          and os.path.getsize(c["coadd"]) > min_bytes]
     for c in ok:
         c["poly"] = _polygon(c["s_region"])
     lo_ra = min(a for c in ok for a, _ in c["poly"]) - 0.01
@@ -344,9 +344,13 @@ def reference_cell(rows, summary: dict, poly) -> dict:
     simbad = _tap("https://simbad.harvard.edu/simbad/sim-tap/sync",
                   "SELECT main_id, ra, dec, otype, coo_err_maj, rvz_redshift, rvz_type, rvz_qual, nbref FROM basic "
                   f"WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), {P})")
-    ned = _tap("https://ned.ipac.caltech.edu/tap/sync",
-               "SELECT prefname, prefphytype, ra, dec, uncmaja, z, zflag FROM NEDTAP.objdir "
-               f"WHERE 1 = CONTAINS(POINT('J2000', ra, dec), {P})")
+    try:
+        ned = _tap("https://ned.ipac.caltech.edu/tap/sync",
+                   "SELECT prefname, prefphytype, ra, dec, uncmaja, z, zflag FROM NEDTAP.objdir "
+                   f"WHERE 1 = CONTAINS(POINT('J2000', ra, dec), {P})", tries=2)
+        ned_ok = True
+    except Exception:  # noqa: BLE001 - NED down (2026-12-14): the cell gets no NED labels, marked as such
+        ned, ned_ok = [], False
     t_query = time.time() - t0
     year = _decimal_year(summary["time_first"]) if summary.get("time_first") else 2026.5
     # Labels are for the classified objects (with a cutout): matching the ~1 per arcsec2 faint detections
@@ -400,7 +404,7 @@ def reference_cell(rows, summary: dict, poly) -> dict:
     def match(cat, galaxy_rule):
         """For each catalogue entry: the nearest of our objects within its radius, or (galaxies) the object
         whose segment contains it. Returns {our row: entry}."""
-        if not cat:
+        if not cat or len(ours) == 0:            # a small edge cell can have no classified object
             return {}
         C = SkyCoord(np.array([e[0] for e in cat]) * u.deg, np.array([e[1] for e in cat]) * u.deg)
         idx, sep, _ = C.match_to_catalog_sky(A)
@@ -461,7 +465,7 @@ def reference_cell(rows, summary: dict, poly) -> dict:
             "completeness": {"gaia_stars_g20": [star_found, len(stars)], "simbad_galaxies": [gal_found, len(gals)]},
             "seconds": {"queries": round(t_query, 1), "match": round(time.time() - t0 - t_query, 1)},
             "match_mags": mags,
-            "roman_epoch": round(year, 3)}
+            "roman_epoch": round(year, 3), "ned_available": ned_ok}
 
 
 # --- the run -----------------------------------------------------------------------------------------------
@@ -745,7 +749,116 @@ def finish() -> dict:
     return rep
 
 
-def relabel(out_dir: Path) -> dict:
+def run_field(out_dir: Path, batch: int = 32, detector: str = "det-2", min_bytes: float = 400e6) -> dict:
+    """min_bytes=0 also takes the partial edge cells (owner decision 2026-12-14). Cells already in
+    out_dir/objects are skipped; the summary is merged."""
+    """All F158 skycells of the program with a full coadd on /tank (owner go 2026-12-14: the whole 1060 field),
+    in batches: for each batch, GPU detection with maps, CPU deblending, cross-match and cutouts, and the
+    encoder (A4500); the scratch on big-dumb and here is removed after each batch. No reference step (relabel()
+    later) and no anomaly ranking here: P1 ranks the whole field together on the clean set."""
+    import shutil
+
+    import pandas as pd
+
+    from .classify_det2 import DET2, deblend_cell
+    from .config import load_config
+    from .gpu import run_gpu_detect
+
+    global OUT
+    OUT = out_dir
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    OUT.mkdir(parents=True, exist_ok=True)
+    T = {"batches": []}
+    cells = select_cells(1000, min_bytes=min_bytes)
+    done = {f.stem for f in (OUT / "objects").glob("*.parquet")} if (OUT / "objects").exists() else set()
+    cells = [c for c in cells if c["skycell"] not in done]
+    log.info("field: %d cells to run (%d done before)", len(cells), len(done))
+    version = DET2["version"] if detector.startswith("det-2") else detector
+    for c in cells:
+        c["detection_version"] = version
+    cfg = load_config()
+    cfg.gpu.devices = list(A100S)
+    weights = (f"$(ls {REMOTE}/hf/hub/models--mwalmsley--zoobot-encoder-greyscale-convnext_nano/snapshots/*/pytorch_model.bin"
+               " | head -1)")
+    subprocess.run(["scp", "-q", str(Path(__file__).with_name("classify_encode.py")), f"{cfg.gpu.host}:{REMOTE}/classify_encode.py"],
+                   check=True)
+    summaries = []
+    (OUT / "objects").mkdir(exist_ok=True)
+    (OUT / "emb").mkdir(exist_ok=True)
+    for b0 in range(0, len(cells), batch):
+        chunk = cells[b0:b0 + batch]
+        tb = {"cells": len(chunk)}
+        t = time.time()
+        det = run_gpu_detect(cfg, [Path(c["coadd"]) for c in chunk], OUT / "det", DET["nsigma"], DET["npixels"], DET["box"],
+                             save_maps=True)
+        tb["detection_s"] = round(time.time() - t, 1)
+        tb["gpu_compute_s"] = det["timing"]["gpu_compute_s_sum"]
+        t = time.time()
+        with ProcessPoolExecutor(max_workers=8) as ex:
+            dres = list(ex.map(deblend_cell, [Path(c["coadd"]).name.rsplit(".", 1)[0] for c in chunk],
+                               [c["coadd"] for c in chunk], [c["cat"] for c in chunk], [str(OUT / "det")] * len(chunk)))
+        tb["deblend_s"] = round(time.time() - t, 1)
+        tb["children"] = sum(d["children"] for d in dres)
+        work = OUT / "work"
+        t = time.time()
+        with ProcessPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(process_cell, c, str(OUT / "det" / f"{Path(c['coadd']).name.rsplit('.', 1)[0]}_gpucat.parquet"),
+                              str(work)): c for c in chunk}
+            per = {futs[f]["skycell"]: f.result() for f in futs}
+        tb["crossmatch_cutouts_s"] = round(time.time() - t, 1)
+        t = time.time()
+        job = f"{REMOTE}/job-field-{time.strftime('%Y%m%d-%H%M%S')}"
+        tar = subprocess.Popen(["tar", "-C", str(work), "-cf", "-", "cells"], stdout=subprocess.PIPE)
+        subprocess.run(["ssh", cfg.gpu.host, f"mkdir -p {job} && tar -C {job} -xf -"], stdin=tar.stdout, check=True)
+        tar.wait()
+        r = subprocess.run(["ssh", cfg.gpu.host, f"CUDA_VISIBLE_DEVICES={A4500} {REMOTE}/.venv/bin/python "
+                            f"{REMOTE}/classify_encode.py {job} {weights}"], capture_output=True, text=True)
+        if r.returncode != 0:
+            subprocess.run(["ssh", cfg.gpu.host, f"rm -rf {job}"], check=False)
+            raise RuntimeError(f"encoder failed: {r.stderr[-2000:]}")
+        dl = subprocess.Popen(["ssh", cfg.gpu.host, f"cd {job} && tar -cf - emb timing.json"], stdout=subprocess.PIPE)
+        subprocess.run(["tar", "-C", str(work), "-xf", "-"], stdin=dl.stdout, check=True)
+        dl.wait()
+        subprocess.run(["ssh", cfg.gpu.host, f"rm -rf {job}"], check=False)
+        enc = json.loads((work / "timing.json").read_text())
+        tb["encoder_s"] = round(time.time() - t, 1)
+        tb["encoder_objects"], tb["objects_per_s"] = enc["objects"], enc["objects_per_s"]
+        for sc, pc in per.items():
+            rows = pc["rows"]
+            rows["anomaly"] = np.nan                     # field-wide ranking is P1's (anom-2 on the clean set)
+            rows["encoder_version"] = ENC["version"]
+            rows.to_parquet(OUT / "objects" / f"{sc}.parquet", index=False)
+            shutil.copyfile(work / "emb" / f"{sc}.npz", OUT / "emb" / f"{sc}.npz")
+            summaries.append(pc["summary"])
+        shutil.rmtree(work, ignore_errors=True)
+        T["batches"].append(tb)
+        log.info("batch %d/%d: %s", b0 // batch + 1, -(-len(cells) // batch), tb)
+        (OUT / "timing.json").write_text(json.dumps(T))
+    summ = pd.DataFrame([{**s_, "seconds": json.dumps(s_["seconds"]), "detection_version": version, "cutout_version": CUT["version"],
+                          "encoder_version": ENC["version"]} for s_ in summaries])
+    if (OUT / "summary.parquet").exists():
+        old = pd.read_parquet(OUT / "summary.parquet")
+        summ = pd.concat([old[~old["skycell"].isin(summ["skycell"]) if len(summ) else old], summ], ignore_index=True)
+        if (OUT / "timing.json").exists() and done:
+            T["earlier_runs_note"] = f"{len(done)} cells were run before; their timing is in the earlier report"
+    summ.to_parquet(OUT / "summary.parquet", index=False)
+    summaries = summ.to_dict("records")
+    counts = {"skycells": len(summ), "ours": int(summ["n_ours"].sum()), "matched": int(summ["n_matched"].sum()),
+              "ours_only": int(summ["n_ours_only"].sum()), "stsci_only": int(summ["n_stsci_only"].sum()),
+              "blend": int(summ["n_blend"].sum()), "cutouts": int(summ["n_cutouts"].sum())}
+    T["total"] = {k: round(sum(b_[k] for b_ in T["batches"]), 1) for k in ("detection_s", "deblend_s", "crossmatch_cutouts_s",
+                                                                         "encoder_s")}
+    if (OUT / "report.json").exists():
+        prev = json.loads((OUT / "report.json").read_text()).get("timing", {})
+        T["earlier"] = prev
+    rep = {"versions": {"detection": {**DET, "version": version}, "cutout": CUT, "encoder": ENC, "anomaly": ANOM, "reference": REF},
+           "cells": summaries, "timing": T, "counts": counts, "reference": {"per_cell": {}, "false_match_rate": {}},
+           "top50_anomalies": [], "blends": [], "note": "field run: no reference step yet (relabel), no ranking (P1)"}
+    (OUT / "report.json").write_text(json.dumps(rep, indent=1, default=str))
+    return rep
+
+
+def relabel(out_dir: Path, workers: int = 4, force: bool = False) -> dict:
     """Redo only the reference step of a finished run (det-2.1 on 2026-12-14: the Gaia archive was in
     maintenance and NED down): reference_cell for each skycell, the labels merged into the object rows again,
     and the reference part of report.json (with the match magnitudes for gate-2) replaced."""
@@ -757,24 +870,56 @@ def relabel(out_dir: Path) -> dict:
     db = sqlite3.connect("file:/tank/roman/state/manifest.sqlite?mode=ro", uri=True)
     sreg = dict(db.execute("SELECT skycell, s_region FROM datasets WHERE program = ? AND optical_element = ? AND "
                            "category = 'skycell'", [PROGRAM, FILTER]).fetchall())
-    refs, t = {}, time.time()
-    for _, srow in summ.iterrows():
+    # Resumable and tolerant (2026-12-14: the Gaia archive was slow after its maintenance, SIMBAD gave a 503):
+    # each finished cell goes to relabel_progress.json; a cell is tried 3 times, then recorded as an error and
+    # skipped; 4 cells at a time (a modest load on the public services).
+    from concurrent.futures import ThreadPoolExecutor
+
+    prog_f = out_dir / "relabel_progress.json"
+    refs = json.loads(prog_f.read_text()) if (prog_f.exists() and not force) else {}
+    refs = {k: v for k, v in refs.items() if not v.get("error")}
+    t = time.time()
+    lock = __import__("threading").Lock()
+
+    def one(srow):
         sc = srow["skycell"]
         f = out_dir / "objects" / f"{sc}.parquet"
         rows = pd.read_parquet(f)
         rows = rows[[c for c in rows.columns if not c.startswith(("gaia_", "simbad_", "ned_"))
                      and c not in ("tier", "z", "z_source")]]
-        refs[sc] = reference_cell(rows, {k: srow[k] for k in summ.columns if k != "seconds"}, _polygon(sreg[sc]))
-        lab = pd.DataFrame(refs[sc].get("labels") or [])
+        last = None
+        for k in range(3):
+            try:
+                ref = reference_cell(rows, {kk: srow[kk] for kk in summ.columns if kk != "seconds"}, _polygon(sreg[sc]))
+                break
+            except Exception as e:  # noqa: BLE001
+                last = e
+                time.sleep(60 * (k + 1))
+        else:
+            with lock:
+                refs[sc] = {"error": f"{type(last).__name__}: {str(last)[:200]}"}
+            return
+        lab = pd.DataFrame(ref.get("labels") or [])
         if len(lab):
             rows = rows.merge(lab, on="object_id", how="left")
         rows.to_parquet(f, index=False)
+        with lock:
+            refs[sc] = {k: v for k, v in ref.items() if k != "labels"}
+            prog_f.write_text(json.dumps(refs))
+            log.info("relabel %s done (%d of %d)", sc, len(refs), len(summ))
+
+    todo = [r for _, r in summ.iterrows() if r["skycell"] not in refs]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(one, todo))
+    prog_f.write_text(json.dumps(refs))
     rep = json.loads((out_dir / "report.json").read_text())
     rep["reference"]["per_cell"] = {k: {kk: v.get(kk) for kk in ("n_catalogue", "matched", "matched_shifted", "completeness",
-                                                                "roman_epoch", "error", "seconds", "match_mags")}
+                                                                "roman_epoch", "error", "seconds", "match_mags",
+                                                                "ned_available")}
                                     for k, v in refs.items()}
-    tot = {k: sum(v["matched"][k] for v in refs.values()) for k in ("gaia", "simbad", "ned")}
-    tsh = {k: sum(v["matched_shifted"][k] for v in refs.values()) for k in ("gaia", "simbad", "ned")}
+    good = [v for v in refs.values() if not v.get("error")]
+    tot = {k: sum(v["matched"][k] for v in good) for k in ("gaia", "simbad", "ned")}
+    tsh = {k: sum(v["matched_shifted"][k] for v in good) for k in ("gaia", "simbad", "ned")}
     rep["reference"]["false_match_rate"] = {k: (round(tsh[k] / tot[k], 4) if tot[k] else None) for k in tot}
     rep["timing"]["reference_wall_s"] = round(time.time() - t, 1)
     rep["timing"]["note"] = "reference step redone with relabel() (catalogue outage during the first run)"
@@ -783,6 +928,11 @@ def relabel(out_dir: Path) -> dict:
 
 
 if __name__ == "__main__":
+    if "--field" in sys.argv:
+        out = run_field(Path(sys.argv[sys.argv.index("--field") + 1]),
+                        min_bytes=0 if "--all-cells" in sys.argv else 400e6)
+        print(json.dumps({"timing": out["timing"]["total"], "counts": out["counts"]}))
+        sys.exit(0)
     if "--relabel" in sys.argv:
         out = relabel(Path(sys.argv[sys.argv.index("--relabel") + 1]))
     elif "--finish" in sys.argv:

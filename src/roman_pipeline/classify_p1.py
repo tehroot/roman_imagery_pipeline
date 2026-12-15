@@ -49,7 +49,10 @@ ART = {"version": "art-2", "masked_frac_max": 0.2, "weight_ratio_min": 0.5, "tra
        "shallow_max": 0.75,
        # owner decision 2026-12-13: known stars stay in the table but not in the anomaly list
        "star_mag_max": 22.0}
-DUP = {"version": "dup-1", "radius_arcsec": 0.3, "primary": "the skycell whose centre is nearest"}
+DUP = {"version": "dup-2", "radius_arcsec": 0.3,
+       "primary": "the copy with the higher exposure weight at the object (box median weight); within 10 %: the skycell "
+                  "whose centre is nearest (owner decision 2026-12-14: partial edge cells must not win over deep cells)",
+       "weight_tie": 0.10}
 ANOM2 = {"version": "anom-2", "knn": "the P0 method (32 whitened PCs, mean distance to 10 nearest) on the clean set",
          "rank": "top list: equal numbers per 1-mag bin (<= 17 together .. 24), by percentile inside the bin",
          "z_column": "robust z inside (1-mag bin, size quartile); bins < 100 objects: magnitude bin only (kept as a "
@@ -308,10 +311,16 @@ def run() -> dict:
     cell_ra = obj["skycell"].map(lambda s: meta[s][1]).to_numpy()
     cell_dec = obj["skycell"].map(lambda s: meta[s][2]).to_numpy()
     dist = SkyCoord(cell_ra * u.deg, cell_dec * u.deg).separation(C).deg
+    medw = summ.set_index("skycell")["median_weight"]
+    w_abs = (obj["weight_ratio"] * obj["skycell"].map(medw)).to_numpy()
     dup = np.zeros(len(obj), bool)
     dup_of = np.full(len(obj), None, object)
     for a, b in zip(i[cross], j[cross]):
-        lose, keep = (a, b) if dist[a] > dist[b] else (b, a)
+        wa, wb = w_abs[a], w_abs[b]
+        if np.isfinite(wa) and np.isfinite(wb) and max(wa, wb) > (1 + DUP["weight_tie"]) * max(min(wa, wb), 1e-12):
+            lose, keep = (a, b) if wa < wb else (b, a)          # the deeper copy wins
+        else:
+            lose, keep = (a, b) if dist[a] > dist[b] else (b, a)
         dup[lose] = True
         dup_of[lose] = obj["object_id"].iat[keep]
     obj["duplicate"], obj["duplicate_of"] = dup, dup_of
@@ -443,10 +452,13 @@ GATE = {"version": "gate-1", "max_shift_rate": 0.05,
         "extended_fwhm_px": 5.0,
         "extended": "STScI is_extended for objects matched to STScI (moment FWHM of bright stars includes the PSF "
                     "wings); FWHM > 5 px otherwise"}
-POINT_SIMBAD = {"GlC", "Gl?", "PN", "PN?", "*", "**", "EB*", "dS*", "Pe*", "RR*", "V*", "LP*", "WD*", "BD*", "Y*O",
+POINT_SIMBAD = {"GlC", "Gl?", "Cl*", "Cl?", "OpC", "As*", "PN", "PN?", "*", "**", "EB*", "dS*", "Pe*", "RR*", "V*", "LP*", "WD*", "BD*", "Y*O",
                 "HB*", "RG*", "AB*", "C*", "S*", "Ce*", "Mi*", "sg*", "s*b", "s*r", "s*y", "HS*", "PM*", "HV*", "No*",
                 "CV*", "XB*", "LXB", "HXB", "ULX", "SN*"}
-POINT_NED = {"*", "**", "PN", "GlC", "WD*", "V*", "Nova", "SN"}
+# Stellar and star-cluster types in NED's spelling ("*Cl" star cluster, "*Ass" stellar association). cand-r1 kept a
+# NED "*Cl" on a 4" galaxy because "*Cl" was missing here (fixed 2026-12-14, for cand-r2).
+POINT_NED = {"*", "**", "PN", "GlC", "WD*", "V*", "Nova", "SN", "*Cl", "*Ass", "OpC", "Cl*", "C*", "!*", "!**", "!V*",
+             "!PN", "!Nova", "!WD*"}
 
 
 def label_gate(p0_dir: Path, out_dir: Path) -> dict:

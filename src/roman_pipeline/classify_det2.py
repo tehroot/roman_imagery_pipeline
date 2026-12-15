@@ -54,9 +54,12 @@ def deblend_cell(name: str, coadd: str, stsci_cat: str, out_dir: str, n_processe
     areas = segm.areas
     large = segm.labels[areas >= DET2["min_area_px"]]
     t1 = time.time()
-    deb = deblend_sources(conv, segm, 5, labels=large,                    # parts >= 5 px, as detection n_levels=DET2["n_levels"],
-                          contrast=DET2["contrast"], mode="exponential", relabel=True, n_processes=n_processes,
-                          progress_bar=False)
+    if len(large) == 0:                     # nothing to deblend (small edge cells): the segment map as it is
+        deb = segm.copy()
+    else:
+        deb = deblend_sources(conv, segm, 5, labels=large,                # parts >= 5 px, as detection n_levels=DET2["n_levels"],
+                              contrast=DET2["contrast"], mode="exponential", relabel=True, n_processes=n_processes,
+                              progress_bar=False)
     t_deb = time.time() - t1
     dl = deb.labels
     parent_of = ndi.maximum(seg, labels=deb.data, index=dl).astype(np.int64)     # parent segment of each part

@@ -176,6 +176,12 @@ def build(release: str, p0_dir: Path, p1_dir: Path, root: Path = ROOT, notes: li
              "versions": versions, "skycells": sorted(summ.index.tolist()), "program": PROGRAM, "filter": FILTER,
              "selection": "the 50 most unusual objects: 7 per 1-mag bin (<= 17 .. 24), by percentile inside the bin; "
                           "artefact candidates, duplicates and known stars left out; one object per parent family",
+             "coverage": {"skycells": sorted(summ.index.tolist()), "count": int(len(summ)),
+                          "of_program": int(db.execute("SELECT COUNT(DISTINCT skycell) FROM datasets WHERE program = ? AND "
+                                                       "optical_element = ? AND category = 'skycell'",
+                                                       [PROGRAM, FILTER]).fetchone()[0]),
+                          "rule": "of_program = the program's skycells with the release filter; polygons from "
+                                  "/data/catalog/renderable.json by name"},
              "near_star": "computed (star-2)" if star2 else "not computed in this release",
              "release_notes": notes or [],
              "crop": CROP, "credits": CREDITS, "licence": OUR_LICENCE, "label_terms": LABEL_TERMS,
