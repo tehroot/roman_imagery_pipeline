@@ -38,13 +38,25 @@ from .classify_p0 import CUT, FILTER, PROGRAM, _stretch
 log = logging.getLogger("roman_pipeline.classify_p1")
 P0 = Path("/tank/roman/products/classify/p0")
 OUT = Path("/tank/roman/products/classify/p1")
-ART = {"version": "art-2", "masked_frac_max": 0.2, "weight_ratio_min": 0.5, "trail_len_frac": 0.5,
+ART = {"version": "art-3", "masked_frac_max": 0.2, "weight_ratio_min": 0.5, "trail_len_frac": 0.5,
        "trail_axis_ratio": 8.0, "trail_nsigma": 3.0, "trail_min_px": 30,
        # P1-A (owner go 2026-12-13): a bright compact object with masked pixels near its centre
        "sat_radius_px": 3, "sat_mag_max": 21.0, "sat_size_max_px": 15.0,
        # P1-B: trails found once per skycell on an 8 x 8 binned image (fragments joined by a Hough transform)
        "sky_trail_bin": 8, "sky_trail_nsigma": 2.5, "sky_trail_frag_ratio": 4.0, "sky_trail_frag_len": 10,
        "sky_trail_min_len": 60, "sky_trail_gap": 10,
+       # art-3 (owner decision 2026-12-15, from the cand-r2 review: ranks 24/44/45/46 sat on missed trails):
+       # (A) Hough pieces of one trail (angle within 2 deg, offset within 3 binned px) are joined into one line
+       #     from the first to the last piece, plus a margin of 10 binned px at each end;
+       # (B) a thin straight component alone counts as a trail: >= 24 binned px (10.6") long, axis ratio >= 10,
+       #     and not peaked in the middle like a galaxy (the median of the 2 inner quarters <= 2 x the median
+       #     of the 2 outer quarters; a trail can fade towards one end, see cand-r2 rank 44)
+       "sky_trail_join_deg": 2.0, "sky_trail_join_off": 3.0, "sky_trail_margin": 10,
+       "sky_trail_comp_len": 24, "sky_trail_comp_ratio": 10.0, "sky_trail_comp_peak": 2.0,
+       # (A2) each joined line is followed outwards in steps of 4 binned px while the median contrast over the
+       #      next 8 binned px stays above 1.5 sigma: the brightest of 3 px across the line minus the median of
+       #      the pixels 4-6 binned px to both sides (so a smooth halo, e.g. NGC 1316, does not carry it on)
+       "sky_trail_follow_step": 4, "sky_trail_follow_win": 8, "sky_trail_follow_nsigma": 1.5,
        # owner decision 2026-12-13: a soft mark, shown in the list, never removed (P1 #7 stays)
        "shallow_max": 0.75,
        # owner decision 2026-12-13: known stars stay in the table but not in the anomaly list
@@ -100,7 +112,7 @@ def _trail(box: np.ndarray, sky: float, rms: float) -> tuple[bool, float]:
     return found, float(best)
 
 
-def skycell_trails(data: np.ndarray, sky: float) -> list[tuple[float, float, float, float]]:
+def skycell_trails(data: np.ndarray, sky: float, tagged: bool = False) -> list:
     """Trails of one skycell, as line segments in full-resolution pixels (x0, y0, x1, y1). The image is
     binned 8 x 8 (noise / 8), thresholded at 2.5 sigma; thin fragments (axis ratio >= 4, >= 10 binned
     px) are kept and joined by a probabilistic Hough transform; a line counts when it is >= 60 binned
@@ -120,6 +132,7 @@ def skycell_trails(data: np.ndarray, sky: float) -> list[tuple[float, float, flo
     mask = np.nan_to_num(binned, nan=0.0) > ART["sky_trail_nsigma"] * sig
     lab, n = ndi.label(mask, structure=np.ones((3, 3), bool))
     keep = np.zeros_like(mask)
+    comp_lines = []
     for k, sl in enumerate(ndi.find_objects(lab), start=1):
         if sl is None:
             continue
@@ -131,11 +144,106 @@ def skycell_trails(data: np.ndarray, sky: float) -> list[tuple[float, float, flo
             continue
         if 4 * np.sqrt(ev[0]) >= ART["sky_trail_frag_len"] and np.sqrt(ev[0] / max(ev[1], 1e-6)) >= ART["sky_trail_frag_ratio"]:
             keep[sl] |= lab[sl] == k
-    if not keep.any():
-        return []
-    lines = probabilistic_hough_line(keep, threshold=20, line_length=ART["sky_trail_min_len"],
-                                     line_gap=ART["sky_trail_gap"], rng=0)
-    return [(x0 * b + b / 2, y0 * b + b / 2, x1 * b + b / 2, y1 * b + b / 2) for (x0, y0), (x1, y1) in lines]
+        # (B) a long, thin component that is not peaked in the middle is a trail by itself
+        L, ratio = 4 * np.sqrt(ev[0]), np.sqrt(ev[0] / max(ev[1], 1e-6))
+        if L >= ART["sky_trail_comp_len"] and ratio >= ART["sky_trail_comp_ratio"]:
+            vals = binned[sl][lab[sl] == k]
+            ax = np.linalg.eigh(np.cov(np.vstack([xx, yy])))[1][:, -1]
+            t = (xx - xx.mean()) * ax[0] + (yy - yy.mean()) * ax[1]
+            q = np.digitize(t, np.quantile(t, [0.25, 0.5, 0.75]))
+            med = [float(np.median(vals[q == i])) for i in range(4) if (q == i).any()]
+            if len(med) == 4 and min(med) > 0 and (med[1] + med[2]) <= ART["sky_trail_comp_peak"] * (med[0] + med[3]):
+                cx, cy = xx.mean() + sl[1].start, yy.mean() + sl[0].start
+                comp_lines.append(((cx - ax[0] * L / 2, cy - ax[1] * L / 2), (cx + ax[0] * L / 2, cy + ax[1] * L / 2)))
+    lines = [(ln, "component") for ln in comp_lines]
+    if keep.any():
+        lines += [(ln, "hough") for ln in probabilistic_hough_line(keep, threshold=20, line_length=ART["sky_trail_min_len"],
+                                                                   line_gap=ART["sky_trail_gap"], rng=0)]
+    out = []
+    for ln, src in _join_lines(lines):
+        f = _follow(binned, sig, ln)
+        out.append(((f[0][0] * b + b / 2, f[0][1] * b + b / 2, f[1][0] * b + b / 2, f[1][1] * b + b / 2), src))
+    return [seg for seg, _ in out] if not tagged else out
+
+
+def _follow(binned: np.ndarray, sig: float, line) -> tuple:
+    """art-3 (A2): extend a line at both ends while the trail continues on the binned image."""
+    H, W = binned.shape
+    p0, p1 = np.asarray(line[0], float), np.asarray(line[1], float)
+    d = (p1 - p0) / max(np.hypot(*(p1 - p0)), 1e-9)
+    n = np.array([-d[1], d[0]])
+    img = np.nan_to_num(binned, nan=0.0)
+    step, win, thr = ART["sky_trail_follow_step"], ART["sky_trail_follow_win"], ART["sky_trail_follow_nsigma"] * sig
+
+    def on_line(q, dv):
+        v = []
+        for k in range(win):
+            c = q + dv * k
+            best = -np.inf
+            for o in (-1, 0, 1):
+                x, y = int(round(c[0] + n[0] * o)), int(round(c[1] + n[1] * o))
+                if 0 <= x < W and 0 <= y < H:
+                    best = max(best, img[y, x])
+            side = []
+            for o in (-6, -5, -4, 4, 5, 6):
+                x, y = int(round(c[0] + n[0] * o)), int(round(c[1] + n[1] * o))
+                if 0 <= x < W and 0 <= y < H:
+                    side.append(img[y, x])
+            if np.isfinite(best) and side:
+                v.append(best - float(np.median(side)))
+        return float(np.median(v)) if len(v) >= win // 2 else -np.inf
+
+    ends = []
+    for start, sgn in ((p1, 1.0), (p0, -1.0)):
+        q = start.copy()
+        dd = d * sgn
+        for _ in range(int(np.hypot(H, W) / step)):
+            nxt = q + dd * step
+            if on_line(nxt, dd) <= thr:
+                break
+            q = nxt
+        ends.append(q)
+    return tuple(ends[1]), tuple(ends[0])
+
+
+def _join_lines(lines: list) -> list:
+    """art-3 (A): join pieces of one trail (same angle within sky_trail_join_deg, offset of the lines within
+    sky_trail_join_off) into one segment from the first to the last piece, extended by sky_trail_margin."""
+    tags = [ln[1] if len(ln) == 2 and isinstance(ln[1], str) else "" for ln in lines]
+    lines = [ln[0] if len(ln) == 2 and isinstance(ln[1], str) else ln for ln in lines]
+    keep_i = [i for i, (p0, p1) in enumerate(lines) if np.hypot(*np.subtract(p1, p0)) > 0]
+    segs = [(np.asarray(lines[i][0], float), np.asarray(lines[i][1], float)) for i in keep_i]
+    tags = [tags[i] for i in keep_i]
+    used = [False] * len(segs)
+    out = []
+    for i, (a0, a1) in enumerate(segs):
+        if used[i]:
+            continue
+        used[i] = True
+        d = (a1 - a0) / np.hypot(*(a1 - a0))
+        n = np.array([-d[1], d[0]])
+        group = [a0, a1]
+        src = {tags[i]}
+        changed = True
+        while changed:
+            changed = False
+            for j, (b0, b1) in enumerate(segs):
+                if used[j]:
+                    continue
+                e = (b1 - b0) / np.hypot(*(b1 - b0))
+                ang = np.degrees(np.arccos(min(1.0, abs(float(d @ e)))))
+                off = max(abs(float((b0 - a0) @ n)), abs(float((b1 - a0) @ n)))
+                if ang <= ART["sky_trail_join_deg"] and off <= ART["sky_trail_join_off"]:
+                    used[j] = True
+                    group += [b0, b1]
+                    src.add(tags[j])
+                    changed = True
+        t = [float((g - a0) @ d) for g in group]
+        m = ART["sky_trail_margin"]
+        seg = (tuple(a0 + d * (min(t) - m)), tuple(a0 + d * (max(t) + m)))
+        src.discard("")
+        out.append((seg, "+".join(sorted(src))) if src else seg)
+    return out
 
 
 def _seg_box(seg, x, y, side) -> bool:

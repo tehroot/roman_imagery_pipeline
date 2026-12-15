@@ -1,0 +1,47 @@
+import numpy as np
+
+from roman_pipeline import classify_p1 as P
+
+
+def test_join_lines_joins_collinear_pieces():
+    out = P._join_lines([((0, 0), (10, 0)), ((30, 0.5), (50, 0.5)), ((0, 20), (10, 20))])
+    assert len(out) == 2
+    (x0, y0), (x1, y1) = out[0]
+    m = P.ART["sky_trail_margin"]
+    assert abs(x0 + m) < 1e-6 and abs(x1 - (50 + m)) < 1e-6
+
+
+def test_join_lines_keeps_crossing_lines_apart():
+    out = P._join_lines([((0, 0), (10, 0)), ((5, -5), (5, 5))])
+    assert len(out) == 2
+
+
+def test_thin_even_component_is_a_trail():
+    rng = np.random.default_rng(0)
+    img = rng.normal(0, 1, (2000, 2000)).astype(np.float32)
+    yy = np.arange(400, 1000)
+    img[yy, 1000] += 12                       # a 1 px trail, 600 px long (75 binned px)
+    img[yy, 1001] += 12
+    tr = P.skycell_trails(img, 0.0)
+    assert any(abs(x0 - x1) < 40 and abs(y1 - y0) > 300 for x0, y0, x1, y1 in tr)
+
+
+def test_round_galaxy_is_not_a_trail():
+    rng = np.random.default_rng(1)
+    img = rng.normal(0, 1, (2000, 2000)).astype(np.float32)
+    y, x = np.mgrid[:2000, :2000]
+    img += 30 * np.exp(-np.hypot(x - 1000, y - 1000) / 40)
+    assert P.skycell_trails(img, 0.0) == []
+
+
+def test_fading_trail_is_a_trail_and_edge_on_galaxy_is_not():
+    rng = np.random.default_rng(2)
+    img = rng.normal(0, 1, (2000, 2000)).astype(np.float32)
+    yy = np.arange(400, 700)
+    img[yy, 1000] += np.linspace(20, 6, len(yy))     # fades along its length (300 px = 37 binned px)
+    img[yy, 1001] += np.linspace(20, 6, len(yy))
+    assert any(abs(y1 - y0) > 200 for x0, y0, x1, y1 in P.skycell_trails(img, 0.0))
+    img = rng.normal(0, 1, (2000, 2000)).astype(np.float32)
+    y, x = np.mgrid[:2000, :2000]
+    img += 40 * np.exp(-np.abs(y - 1000) / 40 - np.abs(x - 1000) / 3)    # thin (~25"), centrally peaked
+    assert P.skycell_trails(img, 0.0) == []
