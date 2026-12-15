@@ -71,6 +71,17 @@ ANOM2 = {"version": "anom-2", "knn": "the P0 method (32 whitened PCs, mean dista
                      "column; not used for the list)", "min_bin": 100}
 
 
+def family_ids(object_ids, parent_id) -> list[str]:
+    """One family per det-2 parent: a child's family is its parent's id; a parent, a single or an STScI-only
+    object is its own family. (Bug until 2026-12-15: parent_id is NaN for non-children and NaN is truthy, so
+    "pid or o" gave NaN and every non-child fell into ONE family; cand-r1 was chosen almost only from children.)"""
+    out = []
+    for o in object_ids:
+        p = parent_id.get(o)
+        out.append(p if isinstance(p, str) and p else o)
+    return out
+
+
 def _box(arr: np.ndarray, x: float, y: float, side: int, fill=np.nan) -> np.ndarray:
     H, W = arr.shape
     x0, y0 = int(round(x)) - side // 2, int(round(y)) - side // 2
@@ -471,7 +482,7 @@ def run() -> dict:
     # det-2: a parent and its dominant part look alike; the list keeps one object per family
     if "parent_id" in obj.columns:
         pid = obj.set_index("object_id")["parent_id"]
-        cl["family"] = [pid.get(o) or o for o in cl["object_id"]]
+        cl["family"] = family_ids(cl["object_id"], pid)
     else:
         cl["family"] = cl["object_id"]
     top = (cl.sort_values("anomaly_pct_bin", ascending=False).drop_duplicates("family").groupby("mag_bin").head(per)

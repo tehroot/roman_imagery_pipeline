@@ -45,3 +45,10 @@ def test_fading_trail_is_a_trail_and_edge_on_galaxy_is_not():
     y, x = np.mgrid[:2000, :2000]
     img += 40 * np.exp(-np.abs(y - 1000) / 40 - np.abs(x - 1000) / 3)    # thin (~25"), centrally peaked
     assert P.skycell_trails(img, 0.0) == []
+
+
+def test_family_ids_keep_singles_apart():
+    import pandas as pd
+
+    pid = pd.Series({"a": np.nan, "b": None, "p": np.nan, "c1": "p", "c2": "p", "s": ""})
+    assert P.family_ids(["a", "b", "p", "c1", "c2", "s"], pid) == ["a", "b", "p", "p", "p", "s"]
