@@ -64,3 +64,26 @@ def test_stsci_inside_ours(tmp_path, monkeypatch):
     obj = pd.DataFrame({"object_id": ["c1:s1", "c1:s2", "c1:s3"], "skycell": "c1", "stsci_only": True,
                         "x": [110.0, 300.0, 501.0], "y": [105.0, 300.0, 500.0], "size_px": [5.0, 5.0, 5.0]})
     assert P.stsci_inside_ours(obj) == {"c1:s1"}      # s3 sits on a smaller object: not "inside"
+
+
+def _exp(name, filt, det, ra, dec, t):
+    import pandas as pd  # noqa: F401
+
+    h = 0.06
+    poly = [(ra - h, dec - h), (ra + h, dec - h), (ra + h, dec + h), (ra - h, dec + h)]
+    return {"name": name, "filter": filt, "detector": det, "ra": ra, "dec": dec, "t": t, "poly": poly}
+
+
+def test_persistence_predicted_one_dither_step_away():
+    import pandas as pd
+
+    exp = pd.DataFrame([_exp("e1", P.FILTER, "D1", 50.0, -37.0, 0), _exp("e2", P.FILTER, "D1", 50.0, -37.0, 300),
+                        _exp("e3", P.FILTER, "D1", 50.03, -37.04, 600),
+                        _exp("x1", P.FILTER, "D2", 50.03, -37.04, 600),           # other detector: no after-image
+                        _exp("e9", P.FILTER, "D1", 50.06, -37.08, 600 + 4000)])   # too late
+    pred = P.persistence_predictions(exp, stars=[(50.01, -37.01, 11.1), (50.0, -37.0, 16.0)])
+    assert set(pred["to"]) == {"e3"} and set(pred["from"]) == {"e1", "e2"}
+    assert abs(pred["ra"].iat[0] - 50.04) < 1e-9 and abs(pred["dec"].iat[0] + 37.05) < 1e-9
+    assert abs(pred["r_arcsec"].iat[0] - 2.8) < 1e-9
+    obj = pd.DataFrame({"ra": [50.04, 50.04 + 10 / 3600], "dec": [-37.05, -37.05]})
+    assert P.persistence_flags(obj, pred).tolist() == [True, False]

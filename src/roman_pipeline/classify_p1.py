@@ -38,7 +38,7 @@ from .classify_p0 import CUT, FILTER, PROGRAM, _stretch
 log = logging.getLogger("roman_pipeline.classify_p1")
 P0 = Path("/tank/roman/products/classify/p0")
 OUT = Path("/tank/roman/products/classify/p1")
-ART = {"version": "art-3", "masked_frac_max": 0.2, "weight_ratio_min": 0.5, "trail_len_frac": 0.5,
+ART = {"version": "art-4", "masked_frac_max": 0.2, "weight_ratio_min": 0.5, "trail_len_frac": 0.5,
        "trail_axis_ratio": 8.0, "trail_nsigma": 3.0, "trail_min_px": 30,
        # P1-A (owner go 2026-12-13): a bright compact object with masked pixels near its centre
        "sat_radius_px": 3, "sat_mag_max": 21.0, "sat_size_max_px": 15.0,
@@ -57,6 +57,15 @@ ART = {"version": "art-3", "masked_frac_max": 0.2, "weight_ratio_min": 0.5, "tra
        #      next 8 binned px stays above 1.5 sigma: the brightest of 3 px across the line minus the median of
        #      the pixels 4-6 binned px to both sides (so a smooth halo, e.g. NGC 1316, does not carry it on)
        "sky_trail_follow_step": 4, "sky_trail_follow_win": 8, "sky_trail_follow_nsigma": 1.5,
+       # art-4 (owner decision 2026-12-16, cand-r2 rank 26): detector persistence. A Gaia star brighter than
+       # G 14 on a detector in an earlier exposure (any filter, <= 30 min before) leaves an after-image at the
+       # same detector pixel; in a later F158 exposure at another pointing that pixel looks at
+       # star + (centre_k - centre_j). Disc radius 2.8" at G 11.1 (rank 26, measured), scaled by
+       # 10^(0.2 (11.1 - G)), clipped to 1-6". An object closer than the radius + 1" is flagged only when it is
+       # flat like an after-image: mean inside 0.3 R / mean inside R < 1.6 on the coadd (rank 26: 0.90; visible
+       # discs 1.16-1.42; galaxies near a predicted disc 2.2-8.1, field sample 2026-12-16).
+       "pers_g_max": 14.0, "pers_window_s": 1800, "pers_r_ref": 2.8, "pers_g_ref": 11.1, "pers_r_min": 1.0,
+       "pers_r_max": 6.0, "pers_pad": 1.0, "pers_same_pointing_arcsec": 2.0, "pers_conc_max": 1.6,
        # owner decision 2026-12-13: a soft mark, shown in the list, never removed (P1 #7 stays)
        "shallow_max": 0.75,
        # owner decision 2026-12-13: known stars stay in the table but not in the anomaly list
@@ -468,7 +477,16 @@ def run() -> dict:
         dup_of[lose] = obj["object_id"].iat[keep]
     obj["duplicate"], obj["duplicate_of"] = dup, dup_of
     T["duplicates_s"] = round(time.time() - t, 1)
-    obj["artefact"] = obj["edge"] | obj["masked"] | obj["low_weight"] | obj["trail"] | obj["saturated"] | obj["sky_trail"]
+    t = time.time()
+    pred = persistence_predictions()
+    pred.to_parquet(OUT / "persistence_predictions.parquet", index=False)
+    near = persistence_flags(obj, pred)
+    obj["persistence_conc"] = np.nan
+    obj.loc[near, "persistence_conc"] = concentration(obj[near])
+    obj["persistence"] = near & (obj["persistence_conc"] < ART["pers_conc_max"]).to_numpy()
+    T["persistence_s"] = round(time.time() - t, 1)
+    obj["artefact"] = (obj["edge"] | obj["masked"] | obj["low_weight"] | obj["trail"] | obj["saturated"] | obj["sky_trail"]
+                       | obj["persistence"])
     clean = ~obj["artefact"] & ~obj["duplicate"]
     # 2. kNN score on the clean set, then the binned robust z
     t = time.time()
@@ -552,6 +570,8 @@ def run() -> dict:
            "counts": {"classified": n, "edge": int(obj["edge"].sum()), "masked": int(obj["masked"].sum()),
                       "low_weight": int(obj["low_weight"].sum()), "trail": int(obj["trail"].sum()),
                       "saturated": int(obj["saturated"].sum()), "sky_trail": int(obj["sky_trail"].sum()),
+                      "persistence": int(obj["persistence"].sum()), "persistence_predictions": int(len(pred)),
+                      "persistence_near_not_flat": int((near & ~obj["persistence"].to_numpy()).sum()),
                       "skycells_with_trails": int(obj.groupby("skycell")["n_trails_skycell"].first().gt(0).sum()),
                       "weight_step_gt3_info_only": int((obj["weight_step"] > 3).sum()),
                       "shallow_mark": int(obj["shallow"].sum()), "known_star": int(obj["known_star"].sum()),
@@ -742,6 +762,119 @@ def _r_near(g: float) -> float:
 
 def _r_star(g: float) -> float:
     return float(np.clip(0.5 * 10 ** (0.2 * (17.0 - g)), 0.5, 8.0))
+
+
+def _exposures() -> "object":
+    """All detector exposures of the program (every filter): name, filter, detector, centre, time, polygon."""
+    import sqlite3
+
+    import pandas as pd
+
+    from .classify_p0 import _polygon
+
+    db = sqlite3.connect("file:/tank/roman/state/manifest.sqlite?mode=ro", uri=True)
+    rows = db.execute("SELECT name, optical_element, detector, ra, dec, start_time, s_region FROM datasets WHERE "
+                      "program = ? AND category = 'detector' AND start_time IS NOT NULL", [PROGRAM]).fetchall()
+    df = pd.DataFrame(rows, columns=["name", "filter", "detector", "ra", "dec", "start", "s_region"])
+    df["t"] = pd.to_datetime(df["start"]).astype("int64") / 1e9
+    df["poly"] = [_polygon(r) for r in df["s_region"]]
+    return df.sort_values("t").reset_index(drop=True)
+
+
+def persistence_predictions(exp=None, stars=None) -> "object":
+    """art-4: predicted persistence discs in the F158 exposures (ra, dec, r_arcsec, g, from, to).
+    exp/stars can be given (tests); otherwise from the manifest and one Gaia query (G < pers_g_max)."""
+    import pandas as pd
+
+    from .classify_p0 import _in_poly
+
+    exp = _exposures() if exp is None else exp
+    if stars is None:
+        stars = _bright_stars(exp)
+    out = []
+    for det, g in exp.groupby("detector"):
+        g = g.sort_values("t")
+        for _, k in g[g["filter"] == FILTER].iterrows():
+            prev = g[(g["t"] < k["t"]) & (g["t"] >= k["t"] - ART["pers_window_s"])]
+            for _, j in prev.iterrows():
+                dra = (k["ra"] - j["ra"]) * np.cos(np.radians(k["dec"]))
+                ddec = k["dec"] - j["dec"]
+                if np.hypot(dra, ddec) * 3600 < ART["pers_same_pointing_arcsec"]:
+                    continue                    # same pointing: the after-image lies under the star itself
+                on = _in_poly([{"ra": a, "dec": b, "g": m} for a, b, m in stars], j["poly"])
+                for st in on:
+                    pra = st["ra"] + (k["ra"] - j["ra"])
+                    pdec = st["dec"] + ddec
+                    if not _in_poly([{"ra": pra, "dec": pdec}], k["poly"]):
+                        continue
+                    r = float(np.clip(ART["pers_r_ref"] * 10 ** (0.2 * (ART["pers_g_ref"] - st["g"])),
+                                      ART["pers_r_min"], ART["pers_r_max"]))
+                    out.append({"ra": pra, "dec": pdec, "r_arcsec": r, "g": st["g"], "star_ra": st["ra"],
+                                "star_dec": st["dec"], "from": j["name"], "to": k["name"], "dt_s": k["t"] - j["t"]})
+    return pd.DataFrame(out, columns=["ra", "dec", "r_arcsec", "g", "star_ra", "star_dec", "from", "to", "dt_s"])
+
+
+def _bright_stars(exp) -> list[tuple[float, float, float]]:
+    from .classify_p0 import _f, _tap
+
+    ra0 = float(np.degrees(np.arctan2(np.sin(np.radians(exp["ra"])).mean(), np.cos(np.radians(exp["ra"])).mean())))
+    dec0 = float(exp["dec"].mean())
+    rad = float(np.max(np.hypot((exp["ra"] - ra0) * np.cos(np.radians(dec0)), exp["dec"] - dec0))) + 0.15
+    rows = _tap("https://gea.esac.esa.int/tap-server/tap/sync",
+                "SELECT ra, dec, phot_g_mean_mag FROM gaiadr4.gaia_source WHERE phot_g_mean_mag < "
+                f"{ART['pers_g_max']} AND 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra0}, {dec0}, {rad}))")
+    return [(_f(r["ra"]), _f(r["dec"]), _f(r["phot_g_mean_mag"])) for r in rows if _f(r["ra"]) is not None]
+
+
+def concentration(rows) -> np.ndarray:
+    """Mean surface brightness inside 0.3 R over the mean inside R (R = the object's equal-area radius, >= 3 px),
+    on the coadd minus the cell's sky. About 1 for a flat after-image; a galaxy is centrally peaked."""
+    import sqlite3
+
+    import pandas as pd
+    import roman_datamodels as rdm
+
+    out = pd.Series(np.nan, index=rows.index)
+    if not len(rows):
+        return out.to_numpy()
+    summ = pd.read_parquet(P0 / "summary.parquet").set_index("skycell")
+    db = sqlite3.connect("file:/tank/roman/state/manifest.sqlite?mode=ro", uri=True)
+    for sc, g in rows.groupby("skycell"):
+        path = db.execute("SELECT f.local_path FROM datasets d JOIN files f ON f.dataset = d.name WHERE d.skycell = ? AND "
+                          "d.program = ? AND d.optical_element = ? AND f.suffix = 'coadd'", [sc, PROGRAM, FILTER]).fetchone()[0]
+        with rdm.open(path) as m:
+            data = np.array(m.data, dtype=np.float32)
+        sky = float(summ.loc[sc, "sky_mjy_sr"])
+        for k, r in g.iterrows():
+            R = max(float(r["size_px"]), 3.0)
+            box = _box(data, float(r["x"]), float(r["y"]), int(6 * R) // 2 * 2 + 2) - sky
+            h = box.shape[0] / 2
+            yy, xx = np.mgrid[:box.shape[0], :box.shape[1]]
+            d = np.hypot(xx - h + 0.5, yy - h + 0.5)
+            with np.errstate(invalid="ignore"):
+                inner, whole = np.nanmean(box[d < 0.3 * R]), np.nanmean(box[d < R])
+            out[k] = inner / whole if whole > 0 else np.nan
+    return out.to_numpy()
+
+
+def persistence_flags(obj, pred) -> np.ndarray:
+    """An object whose centre is closer than r_arcsec + pers_pad to a predicted disc (the position test only;
+    run() adds the flatness test)."""
+    from scipy.spatial import cKDTree
+
+    flag = np.zeros(len(obj), bool)
+    if not len(pred) or not len(obj):
+        return flag
+
+    def xyz(ra, dec):
+        ra, dec = np.radians(np.asarray(ra, float)), np.radians(np.asarray(dec, float))
+        return np.column_stack([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)])
+
+    tree = cKDTree(xyz(obj["ra"], obj["dec"]))
+    for v, rr in zip(xyz(pred["ra"], pred["dec"]), pred["r_arcsec"]):
+        for i in tree.query_ball_point(v, np.radians((rr + ART["pers_pad"]) / 3600)):
+            flag[i] = True
+    return flag
 
 
 def gaia_stars(poly, year: float) -> list[tuple[float, float, float]]:
