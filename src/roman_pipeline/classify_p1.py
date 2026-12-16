@@ -71,6 +71,30 @@ ANOM2 = {"version": "anom-2", "knn": "the P0 method (32 whitened PCs, mean dista
                      "column; not used for the list)", "min_bin": 100}
 
 
+def stsci_inside_ours(obj) -> set:
+    """STScI-only objects that lie inside one of our parents or singles: closer to its centre than its
+    equal-area radius, and that object at least 2 x larger."""
+    import pandas as pd
+    from scipy.spatial import cKDTree
+
+    out = set()
+    st = obj[obj["stsci_only"]]
+    for sc, g in st.groupby("skycell"):
+        o = pd.read_parquet(P0 / "objects" / f"{sc}.parquet", columns=["source", "x", "y", "size_px", "level"])
+        o = o[(o["source"] == "ours") & o["level"].isin(["parent", "single"]) & (o["size_px"] > 0)]
+        if not len(o):
+            continue
+        tree = cKDTree(o[["x", "y"]].to_numpy())
+        rmax = float(o["size_px"].max())
+        for oid, x, y, r in zip(g["object_id"], g["x"], g["y"], g["size_px"]):
+            for k in tree.query_ball_point([x, y], rmax):
+                ro = float(o["size_px"].iat[k])
+                if np.hypot(o["x"].iat[k] - x, o["y"].iat[k] - y) < ro and ro >= 2 * max(float(r), 0.5):
+                    out.add(oid)
+                    break
+    return out
+
+
 def family_ids(object_ids, parent_id) -> list[str]:
     """One family per det-2 parent: a child's family is its parent's id; a parent, a single or an STScI-only
     object is its own family. (Bug until 2026-12-15: parent_id is NaN for non-children and NaN is truthy, so
@@ -474,6 +498,11 @@ def run() -> dict:
     cl = obj.loc[ci].copy()
     cl["anomaly_pct_bin"] = cl.groupby("mag_bin")["anomaly_clean"].rank(pct=True)
     cl = cl[~cl["known_star"]]                                   # the list leaves known stars out
+    # owner decision 2026-12-15 (cand-r2 review): an STScI-only object inside one of our larger objects (e.g. the
+    # core of a big elliptical) is left out of the list; its small cutout shows only a flat core
+    inside = stsci_inside_ours(obj)
+    obj["stsci_inside_ours"] = obj["object_id"].isin(inside)
+    cl = cl[~cl["object_id"].isin(inside)]
     obj["anomaly_pct_bin"] = np.nan
     obj.loc[ci, "anomaly_pct_bin"] = cl["anomaly_pct_bin"]
     obj.to_parquet(OUT / "scores.parquet", index=False)

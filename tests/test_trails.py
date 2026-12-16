@@ -52,3 +52,15 @@ def test_family_ids_keep_singles_apart():
 
     pid = pd.Series({"a": np.nan, "b": None, "p": np.nan, "c1": "p", "c2": "p", "s": ""})
     assert P.family_ids(["a", "b", "p", "c1", "c2", "s"], pid) == ["a", "b", "p", "p", "p", "s"]
+
+
+def test_stsci_inside_ours(tmp_path, monkeypatch):
+    import pandas as pd
+
+    (tmp_path / "objects").mkdir()
+    pd.DataFrame({"source": ["ours", "ours"], "x": [100.0, 500.0], "y": [100.0, 500.0], "size_px": [80.0, 3.0],
+                  "level": ["parent", "single"]}).to_parquet(tmp_path / "objects" / "c1.parquet")
+    monkeypatch.setattr(P, "P0", tmp_path)
+    obj = pd.DataFrame({"object_id": ["c1:s1", "c1:s2", "c1:s3"], "skycell": "c1", "stsci_only": True,
+                        "x": [110.0, 300.0, 501.0], "y": [105.0, 300.0, 500.0], "size_px": [5.0, 5.0, 5.0]})
+    assert P.stsci_inside_ours(obj) == {"c1:s1"}      # s3 sits on a smaller object: not "inside"
